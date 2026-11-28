@@ -91,6 +91,7 @@ preview is meant only for very weak machines. The app collects no telemetry.
 | SQ-048 | 1 | Platform | Windows and Linux get a complete set of default shortcuts, checked in a real window. | not started |
 | SQ-049 | 1 | Platform | Scrolling and zooming with a trackpad feel equally good on Mac, Windows and Linux. | not started |
 | SQ-050 | 1 | Community | A Discord channel for pre-release builds carries a pinned list of known problems, and every bug report gets a first answer within seven days. | not started |
+| SQ-215 | 1 | Playback | Clips cut by other tools inside a GOP play and export from their first frame on Mac and Windows hardware decoding too, as they now do with software decoding. | in progress |
 | SQ-200 | 1 | Color | The Program and Source viewers set the area around the picture apart from black video (a gray or checkerboard backdrop, switchable), so the frame edge is always visible. | not started |
 | SQ-201 | 1 | Platform | On Linux the main window keeps its rounded corners at small window sizes. | not started |
 | SQ-202 | 1 | Platform | On Linux (KDE Plasma) the installer and update window shows no gray veil outside its rounded corners. | not started |
