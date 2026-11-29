@@ -4,7 +4,7 @@ Sequence Studio is an open-source video editor for Mac, Windows and Linux, writt
 This page lists everything that is still planned, small things included, in one table sorted by priority.
 It has no dates and no version numbers: we ship when it works, and 1.0 comes only when the app is really finished.
 
-Last reviewed: 2026-11-27
+Last reviewed: 2026-11-29
 
 ## How to read the table
 
@@ -37,9 +37,8 @@ preview is meant only for very weak machines. The app collects no telemetry.
 | --- | --- | --- | --- | --- |
 | SQ-207 | 1 | Playback | Scrubbing 4K clips without hardware decoding shows a picture at once when jumping to a new spot, and the exact frame follows quickly. | in progress |
 | SQ-208 | 1 | Playback | The interface is redrawn only where it changes, so playback keeps an even frame rhythm in a large or maximized window. | in progress |
-| SQ-203 | 1 | Playback | Gyroflow stabilization is applied from the very first frame when playback starts or jumps, so the unstabilized picture never shows for a moment before the stabilized crop takes over. | in progress |
-| SQ-204 | 1 | Playback | Clips with Gyroflow stabilization play as smoothly as clips without it; the stabilization cost per frame is measured and kept off the playback path. | not started |
-| SQ-205 | 1 | Playback | Real phone footage (the Oppo Enco Buds and Oppo Reno 16F TikTok projects) plays butter-smooth in the Edit page at full quality: no dropped frames and even frame pacing, so it feels like normal footage. | in progress |
+| SQ-203 | 1 | Playback | Gyroflow stabilization is prepared in the background, so it never costs frames and is applied from the very first frame when playback starts or jumps; the unstabilized picture never shows. Being measured. | in progress |
+| SQ-204 | 1 | Playback | Clips with Gyroflow stabilization play as smoothly as clips without it; the stabilization cost per frame is measured and kept off the playback path. | in progress |
 | SQ-206 | 1 | Color | Playback stays smooth on the Color page while grading the same projects, also at full quality; today it stutters even at half quality. | in progress |
 | SQ-001 | 1 | Playback | A benchmark suite measures frame spacing, dropped frames, audio dropouts and start times, and rejects speed changes that slow playback. | in progress |
 | SQ-002 | 1 | Playback | A video with a graded 4K clip on top plays smoothly on the Mac, as the earlier Swift version did. | in progress |
@@ -95,6 +94,14 @@ preview is meant only for very weak machines. The app collects no telemetry.
 | SQ-200 | 1 | Color | The Program and Source viewers set the area around the picture apart from black video (a gray or checkerboard backdrop, switchable), so the frame edge is always visible. | not started |
 | SQ-201 | 1 | Platform | On Linux the main window keeps its rounded corners at small window sizes. | not started |
 | SQ-202 | 1 | Platform | On Linux (KDE Plasma) the installer and update window shows no gray veil outside its rounded corners. | not started |
+| SQ-221 | 1 | Playback | Playing the same range a second time is 100 % smooth with no late frames, on every project. | in progress |
+| SQ-222 | 1 | Playback | Playback on Windows is measured on a real PC with hardware video decoding, so it is as smooth as on Mac. | not started |
+| SQ-205 | 1 | Playback | Real phone footage (the Oppo Enco Buds and Oppo Reno 16F TikTok projects) plays butter-smooth in the Edit page at full quality: no dropped frames and even frame pacing, so it feels like normal footage. On Mac, 99 % or more of the frames now arrive on time. | done |
+| SQ-216 | 1 | Playback | 4K camera and phone footage plays more smoothly on Mac, Linux and Windows: fewer dropped frames and even frame pacing, and playing the same range a second time is smooth too. | done |
+| SQ-217 | 1 | Playback | Releasing a long scrub no longer hangs, and the still frame is sharp right away. | done |
+| SQ-218 | 1 | Playback | Title animations no longer stutter when they play a second time. | done |
+| SQ-219 | 1 | Platform | The Magic Mask models are included in the Linux package again. | done |
+| SQ-220 | 1 | Reliability | On smaller machines the app lowers the preview quality automatically when memory runs short instead of running out of memory; a Full quality you set yourself is kept. | done |
 | SQ-055 | 2 | Transcription | The speech model is chosen from measurements on real clips on Mac, Windows and Linux, not from guesses. | not started |
 | SQ-056 | 2 | Transcription | Transcription uses the GPU on Mac and PC, and a faster, more accurate model than the small default. | not started |
 | SQ-057 | 2 | Transcription | Word times are accurate to about one frame, with voice activity detection. | not started |
