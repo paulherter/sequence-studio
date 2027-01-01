@@ -60,8 +60,7 @@ fn soak() {
     let out = match AudioOut::open(OutputConfig::default(), Box::new(Sines { pos: 0.0, dir: 1.0 }), etx) {
         Ok(o) => o,
         Err(e @ (AudioOutError::NoDevice | AudioOutError::Build(_))) => {
-            eprintln!("SKIP soak: no usable audio output ({e})");
-            return;
+            sq_os::skip_test!("SKIP soak: no usable audio output ({e})");
         }
         Err(e) => panic!("open failed: {e}"),
     };

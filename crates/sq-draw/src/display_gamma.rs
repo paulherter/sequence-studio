@@ -8,7 +8,6 @@ use crate::software::RgbaImage;
 use sq_gpu::frames::GpuTexture;
 use sq_gpu::gpu::{Gpu, GpuError};
 use sq_gpu::layout::PixelFormat;
-use sq_gpu::pipelines::ComputePipeline;
 use std::sync::Arc;
 
 /// The gamma macOS decodes Rec.709 video with (Swift `ViewGamma.layerGamma`).
@@ -54,16 +53,14 @@ impl RgbaImage {
 /// directly, bit-identical to [`RgbaImage::mapped`] with [`video_to_srgb_lut`], without a CPU round trip.
 pub struct GpuDisplayGamma {
     gpu: Arc<Gpu>,
-    pipeline: Arc<ComputePipeline>,
     table: GpuTexture,
     gamma: Option<f32>,
 }
 
 impl GpuDisplayGamma {
     pub fn new(gpu: Arc<Gpu>) -> Result<GpuDisplayGamma, GpuError> {
-        let pipeline = gpu.compute_pipeline("DisplayGamma", "displayGamma", PixelFormat::Rgba8Unorm)?;
         let table = gpu.texture(256, 1, PixelFormat::R8Unorm);
-        Ok(GpuDisplayGamma { gpu, pipeline, table, gamma: None })
+        Ok(GpuDisplayGamma { gpu, table, gamma: None })
     }
 
     /// Queues `source` (an `Rgba8Unorm` composite) mapped for a display of `gamma` into `target` (same size,
@@ -73,10 +70,13 @@ impl GpuDisplayGamma {
             self.gpu.upload_texture(&self.table, &video_to_srgb_lut(gamma), 256);
             self.gamma = Some(gamma);
         }
+        // Asked for with the first picture, not in `new`: that runs on the main thread while the window opens, and a cold compile
+        // (0.7 s) held the whole app there. The start-up warm-up builds it first.
+        let pipeline = self.gpu.compute_pipeline("DisplayGamma", "displayGamma", PixelFormat::Rgba8Unorm)?;
         let mut cmds = self.gpu.commands();
         {
             let mut pass = cmds.compute();
-            pass.set_pipeline(&self.pipeline);
+            pass.set_pipeline(&pipeline);
             pass.set_input(source, 0)?;
             pass.set_input(&self.table, 1)?;
             pass.set_output(target);
@@ -95,8 +95,7 @@ mod tests {
     #[test]
     fn gpu_pass_equals_the_cpu_table() {
         let Ok(gpu) = Gpu::new() else {
-            eprintln!("skipped: no GPU adapter");
-            return;
+            sq_os::skip_test!("skipped: no GPU adapter");
         };
         let (w, h) = (256usize, 3usize);
         let mut pixels = Vec::with_capacity(w * h * 4);

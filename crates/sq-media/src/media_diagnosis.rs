@@ -180,11 +180,12 @@ impl MediaDiagnosis {
 
     /// Walks the top-level atoms of an MP4/MOV; returns "moov" when the file ends without a movie atom (an interrupted
     /// recording), `None` when it is present or the walk cannot tell.
+    #[deny(clippy::arithmetic_side_effects)] // class guard: untrusted atom sizes must use checked/saturating math
     pub fn missing_top_level_atom(path: &Path, size: u64) -> Option<&'static str> {
         let mut f = File::open(path).ok()?;
         let (mut offset, mut saw_mdat) = (0u64, false);
         for _ in 0..4096 {
-            if offset + 8 > size {
+            if offset.checked_add(8).is_none_or(|end| end > size) {
                 break;
             }
             f.seek(SeekFrom::Start(offset)).ok()?;
@@ -202,7 +203,7 @@ impl MediaDiagnosis {
             if len == 1 && b.len() >= 16 {
                 len = u64::from_be_bytes(b[8..16].try_into().ok()?);
             } else if len == 0 {
-                len = size - offset; // runs to the end of the file
+                len = size.saturating_sub(offset); // runs to the end of the file
             }
             if len < 8 {
                 return None;
@@ -307,5 +308,15 @@ mod tests {
         ImportNotes::note_audio_dropped(p, "ac-4");
         assert_eq!(ImportNotes::take_audio_dropped(p).as_deref(), Some("ac-4"));
         assert_eq!(ImportNotes::take_audio_dropped(p), None);
+    }
+
+    /// Found by fuzzing: a 64-bit atom size of u64::MAX saturates the offset, then `offset + 8` overflows.
+    #[test]
+    fn atom_size_u64_max_does_not_overflow_the_walk() {
+        let mut bytes = vec![0, 0, 0, 1];
+        bytes.extend_from_slice(b"free");
+        bytes.extend_from_slice(&[0xff; 8]);
+        let p = file("huge-atom.mp4", &bytes);
+        let _ = MediaDiagnosis::missing_top_level_atom(&p, bytes.len() as u64);
     }
 }

@@ -125,6 +125,7 @@ impl TimelineTranscription {
             }
         }
         let mut per_media: BTreeMap<Id, Vec<TranscriptWord>> = BTreeMap::new();
+        let mut languages: BTreeMap<Id, String> = BTreeMap::new();
         for (i, media) in order.iter().enumerate() {
             cancel.check()?;
             let Some(url) = urls.get(media) else { continue };
@@ -140,6 +141,7 @@ impl TimelineTranscription {
                 ids,
             )?;
             per_media.insert(*media, t.words);
+            languages.insert(*media, t.language);
         }
         let mut words: Vec<TranscriptWord> = Vec::new();
         // Clips that play the same recording at overlapping times (A1 + A2, overlapped clips) would give every word twice:
@@ -159,7 +161,19 @@ impl TimelineTranscription {
         }
         words.sort_by_key(|w| w.range.start);
         progress(1.0);
-        Ok(Transcript::new(&locale.bcp47(), words))
+        // Each file reports the language it was recognized in (with "auto" the engine finds it): the sequence has the one
+        // most of its words are in, on a tie the first file's.
+        let mut language = locale.bcp47();
+        let mut most = 0;
+        for media in &order {
+            let count = per_media.get(media).map_or(0, Vec::len);
+            if let Some(l) = languages.get(media)
+                && count > most
+            {
+                (language, most) = (l.clone(), count);
+            }
+        }
+        Ok(Transcript::new(&language, words))
     }
 
     /// One media file: from the file itself, or from the channels `map` names.

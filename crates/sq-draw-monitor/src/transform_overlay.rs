@@ -363,6 +363,18 @@ impl TransformOverlay {
         self.transform_hit(p, &g).is_some()
     }
 
+    /// A press at `p` meets the inside of the picture: no handle, crop edge, mask, point or path key lies there. The anchor
+    /// point counts as inside (it sits in the middle, right where a title stands; Option-drag moves it all the same).
+    pub(crate) fn takes_body(&self, p: CGPoint, r: CGRect) -> bool {
+        self.mask_tool.is_none()
+            && self.hits(p, r)
+            && self.point_hit(p, r).is_none()
+            && self.crop_edge(p, &self.geometry(r)).is_none()
+            && self.mask_hit(p, r).is_none()
+            && self.path_geometry(r).and_then(|path| path.hit_test(p, self.selected_key)).is_none()
+            && matches!(self.transform_hit(p, &self.geometry(r)), Some(Hit::Body | Hit::Anchor))
+    }
+
     // MARK: Hover cursor
 
     /// The pointer shape over the overlay at `p`, `None` when it is not on a handle (the monitor's own cursor stays).

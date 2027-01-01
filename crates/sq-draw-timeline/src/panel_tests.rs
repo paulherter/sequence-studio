@@ -31,16 +31,12 @@ pub(crate) fn session_over(tl: Timeline) -> EditorSession {
     EditorSession::new(project, deps)
 }
 
-/// The item selection the host hook last received.
-pub(crate) type Picked = Rc<RefCell<Option<(Id, BTreeSet<Id>)>>>;
-
-/// A panel of `w x h` points synced to a session, behind a host with an item selection hook.
+/// A panel of `w x h` points synced to a session, behind a host.
 pub(crate) struct Rig {
     pub p: TimelinePanel,
     pub s: EditorSession,
     pub host: TimelineHost,
     pub ui: UiCx,
-    pub picked: Picked,
 }
 
 impl Rig {
@@ -52,11 +48,7 @@ impl Rig {
     pub(crate) fn from_session(s: EditorSession, w: f32, h: f32) -> Rig {
         let mut p = TimelinePanel::new(DrawTheme::default());
         p.layout_px(Rect::new(0.0, 0.0, w, h), 1.0);
-        let picked = Rc::new(RefCell::new(None));
-        let mut host = TimelineHost::new();
-        let hook = Rc::clone(&picked);
-        host.item_selection = Some(Box::new(move |clip, items| *hook.borrow_mut() = Some((clip, items.clone()))));
-        let mut r = Rig { p, s, host, ui: UiCx::new(), picked };
+        let mut r = Rig { p, s, host: TimelineHost::new(), ui: UiCx::new() };
         r.sync();
         r
     }
@@ -215,7 +207,8 @@ mod item_lanes {
         let y = l.lane_y(0);
         let start = l.x(Time::new(5, 1)); // middle of "top"'s bar (2 s...4 s in the clip)
         l.r.down(start, y);
-        assert_eq!(*l.r.picked.borrow(), Some((l.graphic, BTreeSet::from([top]))));
+        let picked = l.r.s.graphic_layer_selection().map(|g| (g.clip, g.layers.clone()));
+        assert_eq!(picked, Some((l.graphic, BTreeSet::from([top]))), "monitor and Controls read the same pick");
         assert_eq!(l.r.s.selection(), &BTreeSet::from([l.graphic]));
         assert_eq!(l.r.p.item_selection().1, &BTreeSet::from([top]));
         let to = l.x(Time::new(8, 1));
@@ -458,6 +451,31 @@ mod transition_layer {
     }
 
     #[test]
+    fn an_adjustment_layer_dragged_over_a_clip_lands_on_the_track_above_and_on_an_empty_spot_in_place() {
+        use crate::EffectDrop;
+        let (mut r, _) = setup();
+        let ids = vec![sq_editor_session::EffectDragPayload::ADJUSTMENT_LAYER_ID.to_string()];
+        let five = Time::seconds(5);
+        let (v1, v2) = (r.tl().tracks[0].id, r.tl().tracks[1].id);
+        let y_of = |r: &Rig, t: Id| {
+            let row = r.p.rows().into_iter().find(|x| x.track == t).expect("row");
+            row.y + row.height / 2.0
+        };
+        let x = r.p.geometry.x(FD * 10);
+        // Over the V1 clip: the free spot on V2 above.
+        let y1 = y_of(&r, v1);
+        assert!(r.p.effect_drop_hover(&ids, x as f32, y1 as f32, five));
+        let Some(EffectDrop::Layer(l)) = r.p.effect_drop_take() else { panic!("layer target expected") };
+        assert_eq!((l.track, l.adjustment), (v2, true));
+        // On the empty spot of V2: V2 itself, no longer than the gap before the transition layer at frame 40.
+        let y2 = y_of(&r, v2);
+        assert!(r.p.effect_drop_hover(&ids, x as f32, y2 as f32, five));
+        let Some(EffectDrop::Layer(l)) = r.p.effect_drop_take() else { panic!("layer target expected") };
+        assert_eq!(l.track, v2);
+        assert!(l.start + l.duration <= FD * 40);
+    }
+
+    #[test]
     fn the_cut_marker_moves_the_cut_as_one_undo_step() {
         let (mut r, id) = setup();
         let row = r.p.rows().into_iter().find(|x| x.track == r.tl().tracks[1].id).expect("row");
@@ -507,7 +525,7 @@ fn clip_of(r: &Rig, track: usize) -> Clip {
 
 // MARK: Bands
 
-mod bands {
+pub(crate) mod bands {
     use super::*;
     use sq_core_model::SpeedKeys;
     use sq_core_model::fades_curve::FadeCurve;
@@ -521,7 +539,7 @@ mod bands {
     }
 
     /// V1 with one 100-frame clip, A1 with one; a 1000 x 400 pt panel synced to the session.
-    pub(super) fn setup() -> Rig {
+    pub(crate) fn setup() -> Rig {
         let mut v = Track::new(uid(1), TrackKind::Video);
         v.set_clips(vec![clip100(10, TrackKind::Video)]);
         let mut a = Track::new(uid(2), TrackKind::Audio);
@@ -530,7 +548,7 @@ mod bands {
     }
 
     /// The clip on track `i` and its drawn rectangle.
-    pub(super) fn target(r: &Rig, i: usize) -> (Clip, CGRect) {
+    pub(crate) fn target(r: &Rig, i: usize) -> (Clip, CGRect) {
         let tr = &r.tl().tracks[i];
         let c = tr.clips()[0].clone();
         let row = r.p.rows().into_iter().find(|x| x.track == tr.id).expect("row");

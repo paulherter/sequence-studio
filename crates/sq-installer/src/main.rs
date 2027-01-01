@@ -7,7 +7,7 @@
 use sq_draw::GlyphAtlas;
 use sq_installer::args::Args;
 use sq_installer::shots;
-use sq_setup_engine::{Version, payload};
+use sq_setup_engine::payload;
 
 /// Inter, carried inside the program: the setup has no fonts folder next to it.
 const INTER: &[u8] =
@@ -37,14 +37,14 @@ fn pack(args: &Args) -> Result<(), String> {
     let stub_len = payload::stub_len(&exe).map_err(|e| e.to_string())?;
     let mut stub = std::fs::read(&exe).map_err(|e| format!("{}: {e}", exe.display()))?;
     stub.truncate(usize::try_from(stub_len).map_err(|e| e.to_string())?);
-    let version = Version::parse(env!("CARGO_PKG_VERSION")).ok_or("the workspace version is not a version")?;
+    let version = sq_installer::build_version();
     payload::pack(&stub, stage, &version, out).map_err(|e| e.to_string())
 }
 
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--list-screens") {
-        println!("{}", shots::SCREENS.join("\n"));
+        sq_os::outln!("{}", shots::SCREENS.join("\n"));
         return std::process::ExitCode::SUCCESS;
     }
     let parsed = if args.iter().any(|a| a == "--shot") { Ok(Args::default()) } else { Args::parse(&args) };
@@ -56,7 +56,7 @@ fn main() -> std::process::ExitCode {
             return match GlyphAtlas::inter_bytes(INTER.to_vec()) {
                 Some(atlas) => sq_installer::windows::run(&a, atlas),
                 None => {
-                    eprintln!("sq-installer: the built-in font did not load");
+                    sq_os::errln!("sq-installer: the built-in font did not load");
                     std::process::ExitCode::FAILURE
                 }
             };
@@ -68,7 +68,7 @@ fn main() -> std::process::ExitCode {
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("sq-installer: {e}");
+            sq_os::errln!("sq-installer: {e}");
             std::process::ExitCode::FAILURE
         }
     }

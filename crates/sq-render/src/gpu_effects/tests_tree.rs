@@ -82,7 +82,9 @@ fn layer(f: SQFrame) -> RenderLayer {
 
 #[test]
 fn frame_blending_mixes_in_light() {
-    let Some(gpu) = gpu() else { return };
+    let Some(gpu) = gpu() else {
+        sq_os::skip_test!("no GPU adapter");
+    };
     let mut comp = ClipEffectHooks::compositor(&gpu).expect("compositor");
     let pictures = [gray(&gpu, 32, 24, 128), gray(&gpu, 32, 24, 0)];
     let mut l = layer(frame(0, 32, 24));
@@ -94,7 +96,9 @@ fn frame_blending_mixes_in_light() {
 
 #[test]
 fn optical_flow_measures_a_frame_pair_once() {
-    let Some(gpu) = gpu() else { return };
+    let Some(gpu) = gpu() else {
+        sq_os::skip_test!("no GPU adapter");
+    };
     let hooks = ClipEffectHooks::new(&gpu);
     let mut comp = GpuCompositor::with_hooks(&gpu, Arc::clone(&hooks) as _).expect("compositor");
     let pictures = [gray(&gpu, 32, 24, 100), gray(&gpu, 32, 24, 100)];
@@ -115,7 +119,9 @@ fn optical_flow_measures_a_frame_pair_once() {
 
 #[test]
 fn deflicker_pulls_a_dark_frame_toward_its_neighbors() {
-    let Some(gpu) = gpu() else { return };
+    let Some(gpu) = gpu() else {
+        sq_os::skip_test!("no GPU adapter");
+    };
     let mut comp = ClipEffectHooks::compositor(&gpu).expect("compositor");
     let pictures = [gray(&gpu, 32, 24, 80), gray(&gpu, 32, 24, 160), gray(&gpu, 32, 24, 160)];
     let plain = center(&gpu, &mut comp, layer(frame(0, 32, 24)), &pictures);

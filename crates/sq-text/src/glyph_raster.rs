@@ -717,7 +717,9 @@ mod tests {
     fn inter_letters_rasterize() {
         let font = GlyphRasterFont::inter(&test_fonts_root());
         assert!(font.is_some());
-        let Some(font) = font else { return };
+        let Some(font) = font else {
+            return;
+        }; // skip-ok: unreachable, asserted before
         let h = font.glyph_for('H');
         assert!(h != 0);
         assert!(font.advance(h) > 0);
@@ -743,7 +745,9 @@ mod tests {
     fn mac_system_font_loads_with_weights() {
         let font = GlyphRasterFont::mac_system_ui();
         assert!(font.is_some());
-        let (Some(font), Some(inter)) = (font, GlyphRasterFont::inter(&test_fonts_root())) else { return };
+        let (Some(font), Some(inter)) = (font, GlyphRasterFont::inter(&test_fonts_root())) else {
+            sq_os::skip_test!("not checked: let (Some(font), Some(inter)) = (font, GlyphRasterFont::inter(&test_fo");
+        };
         let h = font.glyph_for('H');
         assert!(h != 0);
         let bmp = font.rasterize(h, 20.0);
@@ -755,7 +759,9 @@ mod tests {
         );
         let semibold = font.instance_weight(600.0);
         assert!(semibold.is_some());
-        let Some(semibold) = semibold else { return };
+        let Some(semibold) = semibold else {
+            sq_os::skip_test!("not checked: let Some(semibold) = semibold");
+        };
         assert_ne!(semibold.coords, font.coords);
         assert_eq!(semibold.settings.get("opsz"), font.settings.get("opsz"));
         let ink = |f: &GlyphRasterFont| {

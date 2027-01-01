@@ -1,10 +1,10 @@
 // Swift: ShellTrim.swift
 //! Trim mode (TL-08 / TL-09) in the shared shell: the Mac `AppController.executeTrimModeCommand` and its Esc rule, written
-//! once for the Mac shared window and Windows. The hosts only show it (the two-up monitor, the bar under the timeline).
+//! once for the Mac shared window and Windows. No key, menu row or double-click turns it on: no host shows the mode yet (the
+//! two-up monitor, the bar under the timeline), and J / K / L would change a cut unseen.
 
 use crate::shell_host::{ShellCx, ShellHost};
 use sq_core_edit::playback::ShuttleKey;
-use sq_core_edit::timeline_trim_mode::TrimPoint;
 use sq_uikit::editor_command::EditorCommand;
 use sq_uikit::panel_id::PanelID;
 
@@ -37,10 +37,10 @@ impl ShellHost {
                 self.trim.step(cx.session, 1);
             }
             C::StepBackward5 => {
-                self.trim.step(cx.session, -10);
+                self.trim.step(cx.session, -sq_core_time::step_status::LARGE);
             }
             C::StepForward5 => {
-                self.trim.step(cx.session, 10);
+                self.trim.step(cx.session, sq_core_time::step_status::LARGE);
             }
             C::ToggleTrimType => self.trim.cycle_side(),
             C::ShuttleForward => {
@@ -56,11 +56,5 @@ impl ShellHost {
             _ => return false,
         }
         true
-    }
-
-    /// Opens Trim mode at an edit (a double-click on an edge, `TimelineEditorRequest.trimMode`).
-    pub fn enter_trim_mode(&mut self, cx: &mut ShellCx, p: TrimPoint, pointer_before: bool) {
-        cx.session.stop_playback();
-        self.trim.enter(p, None, pointer_before);
     }
 }

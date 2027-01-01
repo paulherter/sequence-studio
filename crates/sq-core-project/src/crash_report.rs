@@ -232,6 +232,7 @@ mod tests {
     #[test]
     fn render_contains_session_state_and_redacted_log() {
         let info = MarkerInfo {
+            run: None,
             pid: 9,
             started: Timestamp::from_unix_seconds(0.0),
             project_name: "P".into(),

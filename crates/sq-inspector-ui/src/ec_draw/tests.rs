@@ -180,7 +180,9 @@ fn motion_curve_row_has_the_edit_curve_button() {
         .find(|r| matches!(&r.kind, EffectRowKind::Property(EffectProperty::Fx { key, .. }) if key == ClipEffect::MOTION_CURVE_KEY))
         .cloned()
         .expect("curve row");
-    let EffectRowKind::Property(prop) = row.kind.clone() else { return };
+    let EffectRowKind::Property(prop) = row.kind.clone() else {
+        sq_os::skip_test!("not checked: let EffectRowKind::Property(prop) = row.kind.clone()");
+    };
     let g = ControlsGrid::new(420.0);
     let popup_w = (g.value_max_x() - ControlsGrid::RESET_WIDTH - ControlsGrid::GAP - ControlsGrid::VALUE_X)
         .min(Portable::POPUP_WIDTH);
@@ -759,7 +761,9 @@ fn ring_starts_animation_and_the_chevron_collapses() {
     click(&mut p, &mut m, &mut cx, ring_at);
     assert!(m.keyframe_control_state(&EffectProperty::Opacity).shows_navigation);
     let section = p.rows().iter().find(|r| matches!(r.kind, EffectRowKind::Section(_))).cloned().expect("section");
-    let EffectRowKind::Section(sec) = section.kind.clone() else { return };
+    let EffectRowKind::Section(sec) = section.kind.clone() else {
+        sq_os::skip_test!("not checked: let EffectRowKind::Section(sec) = section.kind.clone()");
+    };
     let chevron = CGPoint::new(ControlsGrid::HEADER_TOGGLE_MID_X, section.y + section.height / 2.0);
     assert_eq!(p.target_at(&m, chevron), Target::Chevron(sec.clone()));
     click(&mut p, &mut m, &mut cx, chevron);
@@ -1069,7 +1073,9 @@ fn color_group_disclosure_opens_and_its_box_enables() {
     let mut m = rows_model(c);
     let mut p = panel_of(&m, 420.0, 3000.0);
     let row = p.rows().iter().find(|r| matches!(r.kind, EffectRowKind::ColorGroup { .. })).cloned().expect("group");
-    let EffectRowKind::ColorGroup { effect, key: group } = row.kind.clone() else { return };
+    let EffectRowKind::ColorGroup { effect, key: group } = row.kind.clone() else {
+        sq_os::skip_test!("not checked: let EffectRowKind::ColorGroup  effect, key: group  = row.kind.clone()");
+    };
     let key = format!("{}.disclosure", EffectControlsDrawPanel::row_key(&row.kind));
     let gid = EffectControlsModel::color_group_id(effect, &group);
     let was_open = m.open_color_groups.contains(&gid);
@@ -1102,12 +1108,16 @@ fn curves_pick_a_channel_and_add_a_point_as_one_gesture() {
             .find(|r| matches!(&r.kind, EffectRowKind::ColorGroup { key, .. } if key.to_lowercase().contains("curve")))
             .cloned()
             .expect("curves group");
-        let EffectRowKind::ColorGroup { effect, key } = header.kind else { return };
+        let EffectRowKind::ColorGroup { effect, key } = header.kind else {
+            sq_os::skip_test!("not checked: let EffectRowKind::ColorGroup  effect, key  = header.kind");
+        };
         m.toggle_color_group(effect, &key);
         p.relayout(&m);
     }
     let row = p.rows().iter().find(|r| matches!(r.kind, EffectRowKind::Curves(_))).cloned().expect("curves row");
-    let EffectRowKind::Curves(effect) = row.kind.clone() else { return };
+    let EffectRowKind::Curves(effect) = row.kind.clone() else {
+        sq_os::skip_test!("not checked: let EffectRowKind::Curves(effect) = row.kind.clone()");
+    };
     let key = format!("{}.curves", EffectControlsDrawPanel::row_key(&row.kind));
     let (r, w) = p.widget(&m, &key).expect("widget");
     let top = p.row_top(&r);
@@ -1154,7 +1164,9 @@ fn eq_curve_drags_a_band_and_scroll_sets_q() {
         p.relayout(&m);
     }
     let row = p.rows().iter().find(|r| matches!(r.kind, EffectRowKind::EqCurve(_))).cloned().expect("eq row");
-    let EffectRowKind::EqCurve(effect) = row.kind.clone() else { return };
+    let EffectRowKind::EqCurve(effect) = row.kind.clone() else {
+        sq_os::skip_test!("not checked: let EffectRowKind::EqCurve(effect) = row.kind.clone()");
+    };
     let key = format!("{}.curve", EffectControlsDrawPanel::row_key(&row.kind));
     let (r, w) = p.widget(&m, &key).expect("widget");
     assert!(matches!(w.kind, WidgetKind::Surface(_)));
@@ -1659,7 +1671,9 @@ fn cut_name_tooltip_only_over_the_text() {
     let m = panel_model();
     let mut p = panel_of(&m, 420.0, 800.0);
     let row = p.rows().iter().find(|r| matches!(r.kind, EffectRowKind::Section(_))).cloned().expect("section");
-    let EffectRowKind::Section(sec) = row.kind.clone() else { return };
+    let EffectRowKind::Section(sec) = row.kind.clone() else {
+        sq_os::skip_test!("not checked: let EffectRowKind::Section(sec) = row.kind.clone()");
+    };
     let top = p.row_top(&row);
     p.cut_titles.insert(sec, ("A very long name".to_string(), CGRect::new(28.0, 0.0, 60.0, row.height)));
     let over = |x: f64| p.help(&m, CGPoint::new(x, top + row.height / 2.0));

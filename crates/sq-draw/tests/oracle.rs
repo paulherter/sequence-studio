@@ -227,8 +227,7 @@ fn software_and_wgpu_agree_on_the_three_g3_scenes() {
     let gpu = match Gpu::new() {
         Ok(g) => g,
         Err(e) => {
-            eprintln!("skipping the renderer oracle, no GPU adapter: {e}");
-            return;
+            sq_os::skip_test!("skipping the renderer oracle, no GPU adapter: {e}");
         }
     };
     eprintln!("adapter: {} ({:?})", gpu.info().name, gpu.info().backend);
@@ -275,8 +274,7 @@ fn software_and_wgpu_agree_on_the_three_g3_scenes() {
 #[test]
 fn dirty_rect_upload_keeps_the_page_in_step() {
     let Ok(gpu) = Gpu::new() else {
-        eprintln!("skipping the atlas upload test, no GPU adapter");
-        return;
+        sq_os::skip_test!("skipping the atlas upload test, no GPU adapter");
     };
     let a = atlas();
     let mut renderer = match WgpuRenderer::new(gpu, PixelFormat::Rgba8Unorm) {

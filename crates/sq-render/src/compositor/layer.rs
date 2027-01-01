@@ -15,6 +15,7 @@ use sq_core_model::{BlendMode, ClipTransform, MaskSource, SequenceFormat, VideoT
 use sq_core_time::{Id, Time};
 use sq_frame::sqframe::SQFrame;
 
+use super::kept_grades::PictureIdentity;
 use crate::color::ColorPipeline;
 use crate::effects::motion_blur_node::sample_transform;
 
@@ -150,6 +151,12 @@ pub enum Content {
 /// the anchor; the anchor lands on `canvas center + position`.
 #[derive(Clone)]
 pub struct RenderLayer {
+    /// Playing preview: the size the picture is converted and graded at (`work_size`); `None` = the texture's own.
+    pub work_size: Option<(i64, i64)>,
+    /// The graded picture is kept from the last frame at that size, and the layer's own planes were not warped.
+    pub grade_kept: bool,
+    /// Which picture this is, so that the graded one can be kept for the next frame; `None` = not known, graded each time.
+    pub picture: Option<PictureIdentity>,
     pub content: Content,
     pub transform: ClipTransform,
     /// Per-layer color stage slot. `None` = Rec.709 source: the compositor applies only the inverse BT.709 OETF
@@ -191,6 +198,9 @@ impl RenderLayer {
         RenderLayer {
             content,
             transform: ClipTransform::IDENTITY,
+            work_size: None,
+            grade_kept: false,
+            picture: None,
             color_pipeline: None,
             corner_radius: 0.0,
             native_size: None,
@@ -267,9 +277,9 @@ impl AdjustmentNode {
     pub fn covers_base(&self) -> bool {
         if self.opacity < 1.0
             || self.blend_mode != BlendMode::Normal
-            || self.transform != ClipTransform::IDENTITY
+            || !covers_canvas(&self.transform)
             || self.corner_radius != 0.0
-            || !self.motion_samples.is_empty()
+            || !self.motion_samples.iter().all(covers_canvas)
             || !self.effects.masks.is_empty()
         {
             return false;
@@ -287,6 +297,18 @@ impl AdjustmentNode {
                 )
         })
     }
+}
+
+/// Motion that still fills the canvas: centered, scale 1 or more on both axes, no rotation, tilt or anchor shift, so the
+/// scaled picture's edges lie outside the frame. Opacity is checked by the caller.
+// shortcut: a moved or off-anchor zoom is not recognized (needs the canvas size), upgrade when a zoom layer pans.
+fn covers_canvas(t: &ClipTransform) -> bool {
+    t.position == sq_core_time::Vec2::ZERO
+        && t.anchor == sq_core_time::Vec2::ZERO
+        && t.rotation == 0.0
+        && !t.is_tilted()
+        && t.scale.x >= 1.0
+        && t.scale.y >= 1.0
 }
 
 /// Tree form of a display frame: a leaf layer, or a nested-sequence group whose children are composited offscreen
@@ -320,6 +342,14 @@ pub enum RenderNode {
         format: SequenceFormat,
         first: Vec<RenderNode>,
         second: Vec<RenderNode>,
+    },
+    /// Motion blur: `picture` (a leaf layer or a group) drawn once per placement of `samples` (whose opacity holds the 1/n
+    /// share) and summed as premultiplied color into one transparent canvas-sized image, like a `Pair` with one side per
+    /// sample. The compositor renders the picture once (`SharedCopies`).
+    Shutter {
+        format: SequenceFormat,
+        picture: Box<RenderNode>,
+        samples: Vec<ClipTransform>,
     },
     /// Motion transition: `first` (outgoing) and `second` (incoming) are each composited into their own transparent
     /// canvas-sized image, then `render` moves, scales, smears and combines them into one image composited over what is below.
@@ -363,31 +393,26 @@ impl RenderNode {
     }
 
     /// W7.1 motion blur of one leaf layer: one copy per sub-frame transform, each at 1/n of the layer's opacity, summed as
-    /// premultiplied color in a transparent `format` image (a `Pair` whose second side holds all copies after the first:
-    /// that side is drawn additively), then composited with the layer's blend mode.
+    /// premultiplied color in a transparent `format` image (`Shutter`), then composited with the layer's blend mode.
     pub fn motion_blurred(layer: &RenderLayer, request: &LayerRequest, samples: &MotionBlurSamples) -> RenderNode {
         let n = samples.transforms.len();
-        let copies: Vec<RenderNode> = samples
+        let placed: Vec<ClipTransform> = samples
             .transforms
             .iter()
             .enumerate()
-            .map(|(i, s)| {
-                let mut l = layer.clone();
-                l.transform = match layer.sample_transforms.get(i) {
-                    Some(own) if layer.sample_transforms.len() == n => {
-                        let mut t = *own;
-                        t.opacity = t.opacity.clamp(0.0, 1.0) / n as f64;
-                        t
-                    }
-                    _ => sample_transform(s, &request.transform, &layer.transform, n),
-                };
-                l.blend_mode = BlendMode::Normal;
-                RenderNode::Layer(l)
+            .map(|(i, s)| match layer.sample_transforms.get(i) {
+                Some(own) if layer.sample_transforms.len() == n => {
+                    let mut t = *own;
+                    t.opacity = t.opacity.clamp(0.0, 1.0) / n as f64;
+                    t
+                }
+                _ => sample_transform(s, &request.transform, &layer.transform, n),
             })
             .collect();
-        let mut rest = copies;
-        let first = rest.remove(0);
-        let node = RenderNode::Pair { format: samples.format.clone(), first: vec![first], second: rest };
+        let mut l = layer.clone();
+        l.blend_mode = BlendMode::Normal;
+        let picture = Box::new(RenderNode::Layer(l));
+        let node = RenderNode::Shutter { format: samples.format.clone(), picture, samples: placed };
         if layer.blend_mode == BlendMode::Normal { node } else { RenderNode::Blended(Box::new(node), layer.blend_mode) }
     }
 
@@ -440,6 +465,49 @@ impl RenderNode {
         };
         a.draws_base = !transition_side && !a.covers_base();
         Some(RenderNode::Adjustment(a, below))
+    }
+}
+
+#[cfg(test)]
+impl RenderNode {
+    /// The tree with every `Shutter` as a `Pair` of separate copies, each rendering its own picture: what the compositor
+    /// drew before the copies shared one, and the reference it is compared with.
+    pub(crate) fn copies(&self) -> RenderNode {
+        let all = |v: &[RenderNode]| -> Vec<RenderNode> { v.iter().map(RenderNode::copies).collect() };
+        let mut out = self.clone();
+        match &mut out {
+            RenderNode::Shutter { format, picture, samples } => {
+                let mut copies: Vec<RenderNode> = samples
+                    .iter()
+                    .map(|s| {
+                        let mut copy = picture.copies();
+                        match &mut copy {
+                            RenderNode::Layer(l) => l.transform = *s,
+                            RenderNode::Group { transform, opacity, .. }
+                            | RenderNode::StyledGroup { transform, opacity, .. } => {
+                                *opacity = s.opacity;
+                                *transform = ClipTransform { opacity: 1.0, ..*s };
+                            }
+                            _ => {}
+                        }
+                        copy
+                    })
+                    .collect();
+                let first = vec![copies.remove(0)];
+                return RenderNode::Pair { format: format.clone(), first, second: copies };
+            }
+            RenderNode::Group { children, .. }
+            | RenderNode::StyledGroup { children, .. }
+            | RenderNode::Stencil { children, .. }
+            | RenderNode::PictureMatte { children, .. }
+            | RenderNode::Adjustment(_, children) => *children = all(children),
+            RenderNode::Pair { first, second, .. } | RenderNode::Transition { first, second, .. } => {
+                (*first, *second) = (all(first), all(second));
+            }
+            RenderNode::Blended(inner, _) => **inner = inner.copies(),
+            RenderNode::Layer(_) | RenderNode::PictureScope => {}
+        }
+        out
     }
 }
 
@@ -587,25 +655,44 @@ fn build(all: &[Item], depth: usize, force_normal: bool, under: &[RenderNode]) -
             && g.effects.keys().is_empty()
             && !pre.round_first
             && g.effects.masks.is_empty();
-        out.push(if plain {
-            RenderNode::Group {
-                format: g.format.clone(),
-                transform: t,
-                opacity,
-                corner_radius: g.corner_radius,
-                children: kids,
+        let group_node = |t: ClipTransform, opacity: f64, children: Vec<RenderNode>, blend_mode: BlendMode| {
+            if plain {
+                RenderNode::Group {
+                    format: g.format.clone(),
+                    transform: t,
+                    opacity,
+                    corner_radius: g.corner_radius,
+                    children,
+                }
+            } else {
+                RenderNode::StyledGroup {
+                    format: g.format.clone(),
+                    transform: t,
+                    opacity,
+                    corner_radius: g.corner_radius,
+                    children,
+                    effects: g.effects.clone(),
+                    blend_mode,
+                }
             }
-        } else {
-            RenderNode::StyledGroup {
-                format: g.format.clone(),
-                transform: t,
-                opacity,
-                corner_radius: g.corner_radius,
-                children: kids,
-                effects: g.effects.clone(),
-                blend_mode: group_blend,
+        };
+        // Motion blur of the nested clip: the group image drawn once per sub-frame transform at 1/n of the opacity, summed
+        // in the parent's canvas (as for a leaf layer), then blended as a whole.
+        match g.motion_blur.as_ref().filter(|m| m.transforms.len() > 1) {
+            Some(mb) => {
+                let n = mb.transforms.len();
+                let samples =
+                    mb.transforms.iter().map(|s| sample_transform(s, &g.transform, &g.transform, n)).collect();
+                let picture = Box::new(group_node(t, 1.0, kids, BlendMode::Normal));
+                let node = RenderNode::Shutter { format: mb.format.clone(), picture, samples };
+                out.push(if group_blend == BlendMode::Normal {
+                    node
+                } else {
+                    RenderNode::Blended(Box::new(node), group_blend)
+                });
             }
-        });
+            None => out.push(group_node(t, opacity, kids, group_blend)),
+        }
         i = j;
     }
     [mattes, out].concat()
@@ -757,6 +844,7 @@ mod tests {
                 RenderNode::Group { .. } => "group",
                 RenderNode::StyledGroup { .. } => "styled",
                 RenderNode::Pair { .. } => "pair",
+                RenderNode::Shutter { .. } => "shutter",
                 RenderNode::Transition { .. } => "transition",
                 RenderNode::Blended(..) => "blended",
                 RenderNode::Stencil { .. } => "stencil",
@@ -773,6 +861,33 @@ mod tests {
         assert_eq!(kinds(&tree), ["layer", "layer"]);
         // Unequal arrays pair up to the shorter one.
         assert_eq!(RenderNode::tree(&[request(1), request(2)], &[layer()]).len(), 1);
+    }
+
+    #[test]
+    fn a_nested_clip_with_motion_blur_draws_one_group_copy_per_sample() {
+        let mut a = request(1);
+        let mut g = group(50);
+        g.transform.opacity = 1.0;
+        let mut moved = g.transform;
+        moved.position = Vec2::new(10.0, 0.0);
+        g.motion_blur = Some(MotionBlurSamples {
+            format: format(64, 48),
+            transforms: vec![g.transform, moved],
+            local_times: vec![],
+        });
+        a.groups = vec![g];
+        let tree = RenderNode::tree(&[a], &[layer()]);
+        assert_eq!(kinds(&tree), ["shutter"]);
+        let tree = [tree[0].copies()];
+        assert_eq!(kinds(&tree), ["pair"]);
+        let RenderNode::Pair { first, second, .. } = &tree[0] else { panic!("pair expected") };
+        let (RenderNode::Group { opacity: o1, .. }, RenderNode::Group { transform, opacity: o2, .. }) =
+            (&first[0], &second[0])
+        else {
+            panic!("groups expected")
+        };
+        assert_eq!((*o1, *o2), (0.5, 0.5));
+        assert_eq!(transform.position, Vec2::new(10.0, 0.0));
     }
 
     #[test]
@@ -895,6 +1010,83 @@ mod tests {
         assert!(!moved.covers_base());
     }
 
+    fn zoom(scale: f64) -> ClipTransform {
+        let mut t = ClipTransform::IDENTITY;
+        t.scale = Vec2::new(scale, scale);
+        t
+    }
+
+    fn zoom_request(n: u128, scale: f64) -> LayerRequest {
+        let mut r = adjustment_request(n, ClipEffects::none());
+        r.transform = zoom(scale);
+        r
+    }
+
+    fn adj_layer() -> RenderLayer {
+        RenderLayer::adjustment(ClipTransform::IDENTITY, None)
+    }
+
+    #[test]
+    fn a_motion_only_adjustment_over_broll_and_text_is_one_node_with_both_below() {
+        let tree = RenderNode::tree(&[request(1), request(2), zoom_request(3, 1.1)], &[layer(), layer(), adj_layer()]);
+        assert_eq!(kinds(&tree), ["adjustment"]);
+        let RenderNode::Adjustment(a, under) = &tree[0] else { panic!("adjustment expected") };
+        assert_eq!(under.len(), 2);
+        assert!(!a.draws_base, "a 110 % zoom covers the canvas: one draw");
+        let tree = RenderNode::tree(&[request(1), zoom_request(3, 0.9)], &[layer(), adj_layer()]);
+        let RenderNode::Adjustment(a, _) = &tree[0] else { panic!("adjustment expected") };
+        assert!(a.draws_base, "90 % leaves the edges open: the base shows through");
+    }
+
+    /// A7: an Adjustment Layer inside a nested clip adjusts only the layers of that nested sequence; the outer layer
+    /// below the nested clip stays outside of its `below`. An outer layer above a nested one never reaches into it.
+    #[test]
+    fn an_adjustment_inside_a_nested_clip_reaches_only_the_inner_layers() {
+        let outer = request(1);
+        let mut inner = request(2);
+        inner.groups = vec![group(50)];
+        let mut adj = adjustment_request(3, blur());
+        adj.groups = vec![group(50)];
+        let tree = RenderNode::tree(&[outer, inner, adj], &[layer(), layer(), adj_layer()]);
+        assert_eq!(kinds(&tree), ["layer", "group"]);
+        let RenderNode::Group { children, .. } = &tree[1] else { panic!("group expected") };
+        assert_eq!(kinds(children), ["adjustment"]);
+        let RenderNode::Adjustment(_, under) = &children[0] else { panic!("adjustment expected") };
+        assert_eq!(under.len(), 1, "only the inner layer");
+        // The same layer on the outer level adjusts the nested clip and the outer layer together.
+        let mut inner = request(2);
+        inner.groups = vec![group(50)];
+        let flat =
+            RenderNode::tree(&[request(1), inner, adjustment_request(3, blur())], &[layer(), layer(), adj_layer()]);
+        assert_eq!(kinds(&flat), ["adjustment"]);
+        let RenderNode::Adjustment(_, under) = &flat[0] else { panic!("adjustment expected") };
+        assert_eq!(kinds(under), ["layer", "group"]);
+    }
+
+    #[test]
+    fn a_motion_adjustment_at_rest_is_no_node_and_samples_must_all_cover() {
+        let tree = RenderNode::tree(&[request(1), zoom_request(3, 1.0)], &[layer(), adj_layer()]);
+        assert_eq!(kinds(&tree), ["layer"]);
+        let mut a = AdjustmentNode {
+            transform: zoom(1.1),
+            opacity: 1.0,
+            corner_radius: 0.0,
+            effects: ClipEffects::none(),
+            blend_mode: BlendMode::Normal,
+            color_pipeline: None,
+            motion_samples: vec![zoom(1.0), zoom(1.2)],
+            draws_base: false,
+        };
+        assert!(a.covers_base());
+        a.motion_samples.push(zoom(0.95));
+        assert!(!a.covers_base());
+        let mut rotated = zoom(1.5);
+        rotated.rotation = 5.0;
+        a.motion_samples.clear();
+        a.transform = rotated;
+        assert!(!a.covers_base());
+    }
+
     #[test]
     fn motion_blur_sums_the_copies_in_a_pair_at_equal_opacity() {
         let mut l = layer();
@@ -908,7 +1100,7 @@ mod tests {
             transforms: vec![ClipTransform::IDENTITY, moved],
             local_times: vec![],
         };
-        let RenderNode::Blended(inner, mode) = RenderNode::motion_blurred(&l, &req, &samples) else {
+        let RenderNode::Blended(inner, mode) = RenderNode::motion_blurred(&l, &req, &samples).copies() else {
             panic!("blended expected")
         };
         assert_eq!(mode, BlendMode::Overlay);

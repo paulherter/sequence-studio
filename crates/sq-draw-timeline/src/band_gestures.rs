@@ -249,6 +249,7 @@ impl TimelinePanel {
         let name = d.name.clone();
         self.gesture = Some(Gesture::Band(Box::new(d)));
         let _ = self.timeline.replace_clip(c.clone()); // the preview; the session applies the same clip
+        self.preview_edited();
         let continues = self.line_step_open;
         self.line_step_open = true;
         vec![TimelineAction::ReplaceClip { clip: Box::new(c), base, undo_name: name, continues }]

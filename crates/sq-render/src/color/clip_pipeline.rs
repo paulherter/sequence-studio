@@ -48,6 +48,8 @@ pub trait LutProvider: Send + Sync {
     fn stamp(&self, _r: &LUTRef) -> Option<LutStamp> {
         None
     }
+    /// `media` has another file now: what was read from the old one is not served any more.
+    fn forget_media(&self, _media: Id) {}
 }
 
 /// Loads the bytes of a file by path.
@@ -94,6 +96,10 @@ impl CachingLutProvider {
 impl LutProvider for CachingLutProvider {
     fn stamp(&self, r: &LUTRef) -> Option<LutStamp> {
         if let LUTRef::File { path } = r { (self.stamp_reader)(path) } else { None }
+    }
+
+    fn forget_media(&self, media: Id) {
+        self.cache.lock().unwrap_or_else(PoisonError::into_inner).remove(&LUTRef::Embedded { media });
     }
 
     fn lut(&self, r: &LUTRef) -> Option<Arc<CubeLut>> {

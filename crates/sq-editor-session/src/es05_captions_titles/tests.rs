@@ -543,15 +543,31 @@ fn the_cta_card_pops_in_dips_when_pressed_and_comes_back() {
 }
 
 #[test]
-fn the_title_has_two_lines_sized_by_the_short_side_and_no_emoji() {
+fn the_title_is_one_text_sized_by_the_short_side_and_no_emoji() {
     let format = SequenceFormat::new(Time::new(1, 30));
     let short = format.display_width().min(format.height) as f64;
-    let parts = TitleBuilder::parts(&format);
-    assert_eq!(parts.len(), 2);
-    assert_eq!(parts[0].template.style.size, (short * 0.08).round());
-    assert_eq!(parts.iter().map(|p| p.direction).collect::<Vec<_>>(), [Some(270.0), Some(90.0)]);
-    assert!(parts[0].position.y < parts[1].position.y);
-    assert!(parts.iter().all(|p| !p.template.text.contains('\u{1F525}')), "no emoji in the default title");
+    let part = TitleBuilder::part(&format);
+    assert_eq!(part.template.style.size, (short * 0.08).round());
+    assert_eq!(part.template.text, TitleBuilder::PLACEHOLDER);
+    assert!(part.position.y < 0.0, "in the upper half");
+}
+
+/// Add Title at one place again and again: every title has a line of its own, all inside the frame.
+#[test]
+fn a_second_title_at_the_same_place_goes_one_line_down() {
+    let mut sess = session();
+    let store = LookStore::new(None, None, None, None);
+    let defaults = sq_library::library_folder_store::MemorySettings::default();
+    let mut clip = Vec::new();
+    for _ in 0..3 {
+        clip = sess.add_title(Some(s(0)), Time::seconds(6), &defaults, &store);
+    }
+    let t = sess.active_timeline().expect("sequence");
+    let doc = t.tracks.iter().find_map(|t| t.clip(clip[0])?.graphics().cloned()).expect("the Graphic");
+    let ys: Vec<f64> = doc.layers.iter().map(|l| l.animation.position.value_at_local(s(0)).y).collect();
+    let line = (TitleBuilder::part(&t.format).template.style.size * 1.25).round();
+    assert_eq!(ys, [ys[0], ys[0] + line, ys[0] + 2.0 * line]);
+    assert!(ys[2] < t.format.height as f64 / 2.0);
 }
 
 #[test]
@@ -618,7 +634,7 @@ fn a_project_look_is_deleted_unless_captions_carry_it() {
 }
 
 #[test]
-fn add_title_makes_one_graphic_clip_and_selects_its_first_line() {
+fn add_title_makes_one_graphic_clip_with_one_picked_text() {
     let mut sess = session();
     let store = LookStore::new(None, None, None, None);
     let defaults = sq_library::library_folder_store::MemorySettings::default();
@@ -628,6 +644,84 @@ fn add_title_makes_one_graphic_clip_and_selects_its_first_line() {
     assert_eq!(sess.graphic_layer_selection().map(|g| g.layers.len()), Some(1));
     assert!(sess.undo());
     assert!(sess.active_timeline().is_some_and(|t| t.tracks.iter().all(|tr| tr.clips().is_empty())));
+}
+
+#[test]
+fn add_title_joins_the_picked_graphic_under_the_playhead() {
+    let mut sess = session();
+    let store = LookStore::new(None, None, None, None);
+    let defaults = sq_library::library_folder_store::MemorySettings::default();
+    let first = sess.add_title(Some(s(0)), Time::seconds(6), &defaults, &store);
+    let again = sess.add_title(Some(s(1)), TitleBuilder::DEFAULT_DURATION, &defaults, &store);
+    assert_eq!(first, again, "no second layer");
+    let doc = sess.active_timeline().and_then(|t| t.tracks.iter().find_map(|t| t.clip(first[0])?.graphics().cloned()));
+    let doc = doc.expect("the Graphic");
+    assert_eq!(doc.layers.len(), 2);
+    assert_eq!(doc.layers[1].range, Some(TimeRange::new(s(1), s(3))));
+    assert_eq!(sess.graphic_layer_selection().map(|g| g.layers.contains(&doc.layers[1].id)), Some(true));
+    assert!(sess.undo());
+    let left = sess.active_timeline().and_then(|t| t.tracks.iter().find_map(|t| t.clip(first[0])?.graphics().cloned()));
+    assert_eq!(left.map(|d| d.layers.len()), Some(1), "one undo step");
+}
+
+#[test]
+fn a_locked_graphic_takes_no_text_and_nothing_is_overwritten() {
+    let mut sess = session();
+    let store = LookStore::new(None, None, None, None);
+    let defaults = sq_library::library_folder_store::MemorySettings::default();
+    let first = sess.add_title(Some(s(0)), Time::seconds(6), &defaults, &store);
+    let track = sess.active_timeline().and_then(|t| t.tracks.iter().find(|t| t.clip(first[0]).is_some())).map(|t| t.id);
+    sess.toggle_tracks(track.expect("its track"), crate::TrackToggle::Lock, false);
+    let second = sess.add_title(Some(s(1)), TitleBuilder::DEFAULT_DURATION, &defaults, &store);
+    assert_eq!(second.len(), 1);
+    assert_ne!(first, second);
+    let clips: usize = sess.active_timeline().map_or(0, |t| t.tracks.iter().map(|t| t.clips().len()).sum());
+    assert_eq!(clips, 2);
+}
+
+#[test]
+fn make_graphic_turns_several_texts_into_one_or_says_why_not() {
+    let mut sess = session();
+    let t = sq_text::text_template::TextTemplate::new("Name", "Hello", sq_text::text_style::TextStyle::default());
+    let a = sess.add_text_clip(&t, Some(s(0)), None, s(4), None, true).expect("a");
+    let b = sess.add_text_clip(&t, Some(s(2)), None, s(4), None, true).expect("b");
+    let count = |sess: &EditorSession| -> usize {
+        sess.active_timeline().map_or(0, |t| t.tracks.iter().map(|t| t.clips().len()).sum())
+    };
+    assert_eq!(count(&sess), 2);
+    sess.select([a, b].into(), BTreeSet::new());
+    sess.perform("Blend", None, |p| {
+        for tr in p.timelines.iter_mut().flat_map(|t| t.tracks.iter_mut()) {
+            if let Some(mut c) = tr.clip(b).cloned() {
+                c.blend_mode = sq_core_model::BlendMode::Screen;
+                tr.replace(c);
+            }
+        }
+    });
+    assert!(!sess.make_graphic());
+    assert_eq!(sess.last_error(), Some("Set the blend mode to Normal first."));
+    assert_eq!(count(&sess), 2);
+    sess.undo();
+    sess.select([a, b].into(), BTreeSet::new());
+    assert!(sess.make_graphic(), "{:?}", sess.last_error());
+    assert_eq!(count(&sess), 1);
+    assert_eq!(sess.single_selected_clip().and_then(|c| c.graphics().map(|d| d.layers.len())), Some(2));
+    sess.undo();
+    assert_eq!(count(&sess), 2, "one undo step");
+}
+
+/// A drop on a Graphic joins it, a drop beside it makes a text clip there.
+#[test]
+fn a_text_dropped_on_a_graphic_joins_it_and_elsewhere_makes_a_clip() {
+    let mut sess = session();
+    let t = sq_text::text_template::TextTemplate::new("Name", "Hello", sq_text::text_style::TextStyle::default());
+    let graphic = sess.add_graphics_clip(Some(s(0)), None, s(4), Vec::new(), true).expect("graphic");
+    let track = sess.active_timeline().and_then(|t| t.tracks.iter().find(|t| t.clip(graphic).is_some())).map(|t| t.id);
+    assert_eq!(sess.drop_text(&t, s(1), track, s(5)), Some(graphic));
+    let apart = sess.drop_text(&t, s(10), track, s(5)).expect("clip");
+    assert_ne!(apart, graphic);
+    let clip = sess.active_timeline().and_then(|t| t.tracks.iter().find_map(|t| t.clip(apart).cloned()));
+    assert_eq!(clip.and_then(|c| c.generator).map(|g| g.kind), Some("text".to_string()));
 }
 
 #[test]
@@ -698,7 +792,7 @@ fn a_template_from_the_selection_gets_text_and_style_slots_and_inserts_as_one_cl
     );
     assert_eq!(template.duration(), s(5));
     let depth = sess.undo_depth();
-    let Some(placed) = sess.insert_title_template(&template, Some(s(30))) else { panic!("not placed") };
+    let Some(placed) = sess.insert_title_template(&template, Some(s(30)), None) else { panic!("not placed") };
     assert_eq!(sess.undo_depth(), depth + 1);
     assert_eq!(sess.undo_name(), Some("Insert Title Template"));
     assert!(sess.selection().contains(&placed));

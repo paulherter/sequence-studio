@@ -4,6 +4,13 @@ pub mod app_folders;
 pub mod appearance;
 pub mod keyboard;
 pub mod paths;
+// Test support only (it lets a debugger attach to this process): never part of a production build.
+#[cfg(any(test, feature = "test-support"))]
+pub mod stacks;
+pub mod stdio;
+pub mod testskip;
+pub mod thread;
+pub mod trace;
 
 use std::ffi::OsString;
 use std::path::PathBuf;

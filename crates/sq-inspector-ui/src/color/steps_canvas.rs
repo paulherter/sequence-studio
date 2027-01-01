@@ -1193,7 +1193,9 @@ mod ported_tests {
         c.begin_drag(s[0], CGPoint::new(10.0, 10.0), &[s[0], s[1]], false);
         c.continue_drag(CGPoint::new(10.0, 110.0));
         let d = c.drag().cloned();
-        let Some(d) = d else { return };
+        let Some(d) = d else {
+            sq_os::skip_test!("not checked: let Some(d) = d");
+        };
         let moved = c.group_positions(&d);
         assert!(
             moved[&s[0]] == StepPosition { x: 0.0, y: 100.0 } && moved[&s[1]] == StepPosition { x: 150.0, y: 100.0 }

@@ -7,6 +7,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #else
+#include <pthread.h>
 #include <dlfcn.h>
 #include <unistd.h>
 #ifdef __APPLE__
@@ -36,6 +37,20 @@ struct sqort_session {
 static const OrtApi *api = NULL;
 static OrtEnv *env = NULL;
 static sqort_module module = NULL;
+
+/* One lock for the one-time load: threads that meet an unloaded runtime at the same moment (two analysis jobs, a transcription
+   next to a scene detection) used to see `api` set while the first thread was still inside CreateEnv, and opened a session
+   with env == NULL (SIGSEGV in CreateSession). `sqort_available` and `sqort_open` take the same lock, so the globals they
+   read are the ones the loader finished writing. */
+#ifdef _WIN32
+static SRWLOCK init_lock = SRWLOCK_INIT;
+#define INIT_LOCK() AcquireSRWLockExclusive(&init_lock)
+#define INIT_UNLOCK() ReleaseSRWLockExclusive(&init_lock)
+#else
+static pthread_mutex_t init_lock = PTHREAD_MUTEX_INITIALIZER;
+#define INIT_LOCK() pthread_mutex_lock(&init_lock)
+#define INIT_UNLOCK() pthread_mutex_unlock(&init_lock)
+#endif
 
 /* Releases a status nobody can act on (cleanup paths). */
 static void drop(OrtStatus *status) { if (status) api->ReleaseStatus(status); }
@@ -116,8 +131,8 @@ static void *load_beside_or_named(void) {
 }
 #endif
 
-int sqort_load(const char *dll, char *err, int cap) {
-    if (api) return 0;
+static int load_locked(const char *dll, char *err, int cap) {
+    if (api && env) return 0;
 #ifdef _WIN32
     wchar_t wide[1024];
     const char *path = (dll && dll[0]) ? dll : "onnxruntime.dll";
@@ -142,7 +157,19 @@ int sqort_load(const char *dll, char *err, int cap) {
     return 0;
 }
 
-int sqort_available(void) { return api != NULL; }
+int sqort_load(const char *dll, char *err, int cap) {
+    INIT_LOCK();
+    int rc = load_locked(dll, err, cap);
+    INIT_UNLOCK();
+    return rc;
+}
+
+int sqort_available(void) {
+    INIT_LOCK();
+    int ready = api != NULL && env != NULL;
+    INIT_UNLOCK();
+    return ready;
+}
 
 /* Builds the options and the session for one provider; 0 on success, the session in `s`. */
 static int create_session(sqort_session *s, const char *model, int provider, int device, int threads, char *err, int cap) {
@@ -183,7 +210,7 @@ static void release_partial(sqort_session *s) {
 }
 
 sqort_session *sqort_open(const char *model, int provider, int device, int threads, char *err, int cap) {
-    if (!api) { fail(err, cap, "onnxruntime is not loaded", NULL); return NULL; }
+    if (!sqort_available()) { fail(err, cap, "onnxruntime is not loaded", NULL); return NULL; }
     sqort_session *s = (sqort_session *)calloc(1, sizeof *s);
     s->provider = "cpu";
     OrtStatus *st = NULL;

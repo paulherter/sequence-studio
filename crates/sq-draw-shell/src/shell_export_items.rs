@@ -126,7 +126,6 @@ pub(crate) enum Act {
     SampleRate,
     AudioBitrate,
     BitDepth(Vec<i64>),
-    Normalize,
     AudioLoudness,
     LoudnessTarget,
     DeliveryTarget,
@@ -311,15 +310,17 @@ fn popup_s(titles: &[&str], selected: usize, enabled: bool, rebuild: bool, act: 
     popup(&titles.iter().map(|s| (*s).to_string()).collect::<Vec<_>>(), selected, enabled, rebuild, act)
 }
 
-fn check(title: &str, on: bool, enabled: bool, width: Width, rebuild: bool, act: Act) -> Item {
+/// A check box always rebuilds the rows: it draws the state it was built with, and the next click asks for the opposite
+/// of that, so one that kept its old state could never be switched back.
+fn check(title: &str, on: bool, enabled: bool, width: Width, act: Act) -> Item {
     let mut i = item(Kind::Check { title: l(title), on }, width, act);
-    (i.enabled, i.rebuild) = (enabled, rebuild);
+    i.enabled = enabled;
     i
 }
 
-fn switch(on: bool, enabled: bool, rebuild: bool, act: Act) -> Item {
+fn switch(on: bool, enabled: bool, act: Act) -> Item {
     let mut i = item(Kind::Switch { on }, Width::Fixed(34.0), act);
-    (i.enabled, i.rebuild) = (enabled, rebuild);
+    i.enabled = enabled;
     i
 }
 
@@ -613,12 +614,12 @@ impl Rows<'_> {
             }
             rows.push(row("Rate Control", items));
         }
-        let hardware = row(
-            "",
-            vec![check("Use hardware encoding", s.video.hardware_encoding, true, Width::Fit, false, Act::Hardware)],
-        );
+        // Only a computer with both kinds of encoder has something to choose here.
+        let hardware = m.offers_hardware_choice().then(|| {
+            row("", vec![check("Use hardware encoding", s.video.hardware_encoding, true, Width::Fit, Act::Hardware)])
+        });
         if s.video.constant_quality().is_some() {
-            rows.push(hardware);
+            rows.extend(hardware);
             rows.extend(self.encoder_speed_rows(mastering));
             rows.extend(self.color_space_rows());
             return (ess, rows);
@@ -655,8 +656,7 @@ impl Rows<'_> {
                 d.video.bitrate.max_bits_per_second().unwrap_or(d.video.bitrate.average_bits_per_second() * 3 / 2)
                     as f64
                     / 1_000_000.0;
-            let mut items =
-                vec![check("Limit", m.has_max_bitrate(), !mastering, Width::Fixed(96.0), true, Act::HasMax)];
+            let mut items = vec![check("Limit", m.has_max_bitrate(), !mastering, Width::Fixed(96.0), Act::HasMax)];
             items.extend(scrub(
                 m.max_bitrate_mbps(),
                 (0.5, 600.0),
@@ -670,7 +670,7 @@ impl Rows<'_> {
             ));
             rows.push(row("Max Bitrate", items));
         }
-        rows.push(hardware);
+        rows.extend(hardware);
         rows.extend(self.encoder_speed_rows(mastering));
         rows.extend(self.color_space_rows());
         (ess, rows)
@@ -814,7 +814,7 @@ impl Rows<'_> {
             (true, false) => "The loudness stays as it is in the sequence.",
             (true, true) => "Loudness is matched for the platform.",
         };
-        row("Audio", vec![target, switch(on, true, true, Act::IncludeAudio)]).high(64.0).hint(hint)
+        row("Audio", vec![target, switch(on, true, Act::IncludeAudio)]).high(64.0).hint(hint)
     }
 
     // MARK: Audio
@@ -866,7 +866,9 @@ impl Rows<'_> {
             let at = depths.iter().position(|d| *d == s.audio.pcm_bit_depth).unwrap_or(1);
             rows.push(row("Bit Depth", vec![popup(&titles, at, on, false, Act::BitDepth(depths))]));
         }
-        let mut norm = vec![check("", s.audio.loudness.is_some(), on, Width::Fit, true, Act::Normalize)];
+        // The Normalize checkbox is gone: loudness stays as it is in the sequence. Only a normalization that is already
+        // set (the Audio row's loudness popup) still shows its target.
+        let mut norm = Vec::new();
         if let Some(ln) = s.audio.loudness {
             norm.extend(scrub(
                 ln.target_lufs,
@@ -884,7 +886,9 @@ impl Rows<'_> {
             let at = m.delivery_target_index().map_or(0, |i| i + 1);
             norm.push(popup(&titles, at, on, true, Act::DeliveryTarget));
         }
-        rows.push(row("Normalize", norm));
+        if !norm.is_empty() {
+            rows.push(row("Normalize", norm));
+        }
         if !m.loudness_range_available() {
             rows.push(row(
                 "Loudness Range",
@@ -915,7 +919,7 @@ impl Rows<'_> {
                         .map(|(i, r)| {
                             let k = CutDownKey::new(plan.target_seconds, i);
                             let title = format!("{}\u{2013}{} s", secs(r.start), secs(r.end()));
-                            check(&title, m.is_cut_down_checked(k), true, Width::Fit, true, Act::CutCheck(k))
+                            check(&title, m.is_cut_down_checked(k), true, Width::Fit, Act::CutCheck(k))
                         })
                         .collect(),
                 )
@@ -1025,7 +1029,7 @@ impl Rows<'_> {
 
     fn cover_rows(&self) -> Vec<Row> {
         let m = self.model;
-        let on = switch(m.cover_image().is_some(), true, true, Act::CoverOn);
+        let on = switch(m.cover_image().is_some(), true, Act::CoverOn);
         let hint = "Also save a still as the thumbnail.";
         let Some(f) = m.cover_image() else { return vec![row("Cover image", vec![on]).high(48.0).hint(hint)] };
         let formats = [CoverImageFormat::Png, CoverImageFormat::Jpg];
@@ -1071,7 +1075,7 @@ impl Rows<'_> {
         if m.range_mode() == 3 && m.selected_clip_count() > 1 {
             rows.push(row(
                 "Files",
-                vec![check("One file per clip", m.one_file_per_clip(), true, Width::Fit, true, Act::OneFilePerClip)],
+                vec![check("One file per clip", m.one_file_per_clip(), true, Width::Fit, Act::OneFilePerClip)],
             ));
         }
         // The marks exist: show the range the export covers for the picked mode (Entire reads 0 to the sequence end),
@@ -1155,7 +1159,6 @@ impl Rows<'_> {
                     s.video.allows_frame_reordering && !b_lost,
                     !mastering && !b_lost,
                     Width::Fit,
-                    false,
                     Act::BFrames,
                 )],
             )
@@ -1168,7 +1171,6 @@ impl Rows<'_> {
                 s.video.preserves_alpha,
                 s.video.codec == VideoCodec::ProRes4444,
                 Width::Fit,
-                true,
                 Act::Alpha,
             )],
         ));
@@ -1184,25 +1186,11 @@ impl Rows<'_> {
         rows.extend(peak);
         rows.push(row(
             "Damaged Frames",
-            vec![check(
-                "Continue on damaged frames",
-                m.continue_on_damaged_frames(),
-                true,
-                Width::Fit,
-                false,
-                Act::Damaged,
-            )],
+            vec![check("Continue on damaged frames", m.continue_on_damaged_frames(), true, Width::Fit, Act::Damaged)],
         ));
         rows.push(row(
             "HDR to SDR",
-            vec![check(
-                "Adjust the conversion of HDR clips",
-                s.hdr_to_sdr.is_some(),
-                true,
-                Width::Fit,
-                true,
-                Act::HdrToSdr,
-            )],
+            vec![check("Adjust the conversion of HDR clips", s.hdr_to_sdr.is_some(), true, Width::Fit, Act::HdrToSdr)],
         ));
         if let Some(h) = s.hdr_to_sdr {
             rows.push(row(
@@ -1211,14 +1199,7 @@ impl Rows<'_> {
             ));
             rows.push(row(
                 "HDR Gamut",
-                vec![check(
-                    "Compress colors outside Rec.709",
-                    h.compresses_gamut,
-                    true,
-                    Width::Fit,
-                    false,
-                    Act::HdrGamut,
-                )],
+                vec![check("Compress colors outside Rec.709", h.compresses_gamut, true, Width::Fit, Act::HdrGamut)],
             ));
         }
         rows
@@ -1385,11 +1366,6 @@ pub(crate) fn apply(model: &mut ExportDialogModel, act: &Act, v: &Val) -> Outcom
         Act::BitDepth(depths) => {
             if let Some(d) = index.and_then(|i| depths.get(i)) {
                 model.edit(|s| s.audio.pcm_bit_depth = *d);
-            }
-        }
-        Act::Normalize => {
-            if let Some(b) = on {
-                model.set_normalize_loudness(b);
             }
         }
         Act::AudioLoudness => {

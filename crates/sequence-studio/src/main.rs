@@ -6,6 +6,7 @@
 
 mod a11y;
 mod applog;
+mod bench_frames;
 mod bench_project;
 mod bench_report;
 #[cfg(test)]
@@ -16,14 +17,21 @@ mod caption;
 #[cfg(not(target_os = "macos"))]
 mod caption_root;
 mod cli;
+mod content_pacing;
 mod crash;
 mod drag_pacing;
 #[cfg(test)]
 mod drag_tests;
+mod drive;
+mod drive_guard;
+mod edit_bench;
 mod error_window;
 mod export;
 mod export_cli;
+#[cfg(test)]
+mod export_ready_tests;
 mod export_scale;
+mod export_yuv;
 mod fault_inject;
 mod files;
 #[cfg(test)]
@@ -31,6 +39,7 @@ mod first_picture_tests;
 #[cfg(unix)]
 mod first_run;
 mod float_windows;
+mod frame_log;
 mod headless;
 #[cfg(test)]
 mod host_forwarding;
@@ -43,6 +52,9 @@ mod latency_log;
 mod live_resize;
 #[cfg(test)]
 mod locate_tests;
+mod loop_trace;
+#[cfg(test)]
+mod make_graphic_tests;
 mod meter_tap;
 #[cfg(test)]
 mod open_path_tests;
@@ -54,6 +66,7 @@ mod playback;
 mod png;
 mod preflight;
 mod present_check;
+mod present_dump;
 mod present_watch;
 mod probe;
 mod proxy;
@@ -61,6 +74,7 @@ mod proxy_host;
 #[cfg(test)]
 mod real_window_tests;
 mod resize_log;
+mod rss_log;
 #[cfg(test)]
 mod scrub_color_tests;
 #[cfg(test)]
@@ -70,10 +84,15 @@ mod start_marker;
 mod start_trace;
 mod surface;
 mod system_watch;
+mod update_autotest;
 mod use_pass;
 mod window_fit;
 #[cfg(test)]
 mod window_id_tests;
+mod window_play_log;
+mod window_scrub_log;
+mod workflow_bench;
+mod workflow_synth;
 
 use files::{DesktopFiles, connect_clipboard};
 use sq_app_hosts::{MonitorPicture, SOURCE_PICTURE_SLOT};
@@ -124,6 +143,47 @@ fn display_frame(window: &Window) -> Duration {
         .map_or(FRAME, |mhz| Duration::from_nanos(1_000_000_000_000 / u64::from(mhz)))
 }
 
+/// Mac: the window's drawables report when they reach the glass (`sq_platform_mac::install_glass_clock`).
+/// shortcut: Windows and Linux have no present timestamps yet (DXGI frame statistics, Wayland presentation-time).
+#[cfg(target_os = "macos")]
+fn install_glass(window: &winit::window::Window) -> bool {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(handle) = window.window_handle() else { return false };
+    let RawWindowHandle::AppKit(h) = handle.as_raw() else { return false };
+    let (a, b) = (playback::display_timing(), playback::display_timing());
+    sq_platform_mac::install_glass_clock(
+        h.ns_view.as_ptr().cast(),
+        move || a.note_acquired(),
+        move |seq, at| {
+            b.glass_report(seq, at);
+        },
+    )
+}
+
+/// The next present shows no earlier than `at` (Mac: `presentDrawable:atTime:`). shortcut: Windows and Linux present at
+/// once until their frame statistics feed `PresentSchedule` (DXGI present stats; Wayland `wp_presentation` + `wp_fifo`).
+#[cfg(target_os = "macos")]
+fn set_present_not_before(at: Option<Instant>) {
+    sq_platform_mac::set_present_not_before(at);
+}
+
+#[cfg(not(target_os = "macos"))]
+fn set_present_not_before(_at: Option<Instant>) {}
+
+/// The next present shows at the first vsync from `at` on: the present of a content-link tick, made for its target.
+#[cfg(target_os = "macos")]
+fn set_present_at(at: Option<Instant>) {
+    sq_platform_mac::set_present_at(at);
+}
+
+#[cfg(not(target_os = "macos"))]
+fn set_present_at(_at: Option<Instant>) {}
+
+#[cfg(not(target_os = "macos"))]
+fn install_glass(_window: &winit::window::Window) -> bool {
+    false
+}
+
 /// The next frame deadline on the display grid that started at `last`: one `frame` after it, or when the loop fell
 /// behind, the next grid point after `now` (late ticks are dropped, the phase is kept, no burst of catch-up frames).
 fn next_tick(last: Instant, now: Instant, frame: Duration) -> Instant {
@@ -157,9 +217,38 @@ mod retry_tests {
 
 /// Where the bundled fonts live: `SQ_FONTS`, then the package layouts (`sq_text::portable_font_match::discover_fonts_root`), then the source tree.
 fn fonts_root() -> PathBuf {
-    sq_text::portable_font_match::fonts_root().unwrap_or_else(|| {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../Packages/SQText/Sources/SQText/Resources/Fonts")
+    fonts_root_or_fallback(sq_text::portable_font_match::fonts_root(), cfg!(debug_assertions))
+}
+
+/// The folder found next to the program, else (debug builds only) the source tree. A release binary never reads the
+/// build tree it was compiled in: a copied bench binary whose tree was deleted would start without fonts. It names a
+/// missing folder instead, so the start refuses with `FontsMissing` and says where it looked.
+fn fonts_root_or_fallback(found: Option<PathBuf>, source_tree_allowed: bool) -> PathBuf {
+    found.unwrap_or_else(|| {
+        if source_tree_allowed {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../Packages/SQText/Sources/SQText/Resources/Fonts")
+        } else {
+            PathBuf::from("<no Fonts folder beside the program; set SQ_FONTS>")
+        }
     })
+}
+
+#[cfg(test)]
+mod fonts_root_tests {
+    use super::*;
+
+    #[test]
+    fn a_release_binary_without_a_fonts_folder_never_points_into_the_build_tree() {
+        let root = fonts_root_or_fallback(None, false);
+        assert!(!root.to_string_lossy().contains("Packages/SQText"), "points into the source tree: {}", root.display());
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn a_found_folder_always_wins_and_a_debug_build_keeps_the_source_tree() {
+        assert_eq!(fonts_root_or_fallback(Some(PathBuf::from("/x/Fonts")), false), PathBuf::from("/x/Fonts"));
+        assert!(fonts_root_or_fallback(None, true).to_string_lossy().contains("Packages/SQText"));
+    }
 }
 
 /// A new untitled project in a session without platform services; its state lives under `support`.
@@ -192,6 +281,9 @@ pub(crate) fn session_for(
     (session, picture)
 }
 
+/// Set once at start for the bench modes (`Mode::is_bench`): no proxy service is installed in the session.
+pub(crate) static NO_BACKGROUND_PROXY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// [`session_for`] that also says why the project could not be opened (`SQS-404`), so the window can tell the user.
 pub(crate) fn session_for_checked(
     project: Option<&Path>,
@@ -202,14 +294,17 @@ pub(crate) fn session_for_checked(
     let (mut session, picture) = untitled_session_with(support, wake);
     sq_app_hosts::apply_session_settings(support, &mut session);
     // The proxy service: its workers wake the window loop through the same slot the engines use.
-    session.set_auto_proxy(Some(Box::new(proxy_host::ProxyHost::new(
-        support,
-        Arc::new(move || {
-            if let Some(f) = slot.get() {
-                f();
-            }
-        }),
-    ))));
+    // Bench runs install none: a background transcode would skew their numbers (`NO_BACKGROUND_PROXY`).
+    if !NO_BACKGROUND_PROXY.load(std::sync::atomic::Ordering::Relaxed) {
+        session.set_auto_proxy(Some(Box::new(proxy_host::ProxyHost::new(
+            support,
+            Arc::new(move || {
+                if let Some(f) = slot.get() {
+                    f();
+                }
+            }),
+        ))));
+    }
     if project.is_some() {
         sq_core_time::milestones::begin("project open begins (command line)");
     }
@@ -219,10 +314,18 @@ pub(crate) fn session_for_checked(
     } else if let Some(path) = project
         && let Err(e) = session.open(path)
     {
-        eprintln!("cannot open {}: {e}", path.display());
+        sq_os::errln!("cannot open {}: {e}", path.display());
         failure = Some(StartFailure::new(StartCode::ProjectOpen, "opening the project", e.to_string()).with_path(path));
     }
     (session, picture, failure)
+}
+
+/// The page the window opens on: Edit, or Color with `SQ_START_PAGE=color` (real-window measurements on the Color page).
+fn start_page() -> sq_editor_session::WorkspacePage {
+    match std::env::var("SQ_START_PAGE").as_deref() {
+        Ok("color") => sq_editor_session::WorkspacePage::Color,
+        _ => sq_editor_session::WorkspacePage::Edit,
+    }
 }
 
 /// Puts the editing window (menu bar, panels) into `app` and launches it: an empty untitled session shows the start window.
@@ -236,7 +339,7 @@ pub(crate) fn add_root(
     page: sq_editor_session::WorkspacePage,
 ) -> MonitorPicture {
     add_root_with(app, clock, theme, support, picture, page, |root| Box::new(root)).unwrap_or_else(|e| {
-        eprintln!("{e}");
+        sq_os::errln!("{e}");
         MonitorPicture::default()
     })
 }
@@ -270,9 +373,14 @@ fn add_root_with(
                 let wake = tx.clone();
                 root.set_wake(Arc::new(move || wake.send(AppMessage::Post(Box::new(|_| {})))));
                 // The local Edit API (off until Preferences > Advanced turns it on) commits through the inbox.
-                root = root.with_edit_api(tx, support);
+                root = root.with_edit_api(tx, support).with_edit_api_perceive(sq_app_hosts::PerceiveBackend {
+                    render: Arc::new(export::render_still),
+                    probe: Arc::new(probe::FfmpegProbe::default()),
+                });
             }
             root.dock.set_page(page);
+            export::clear_leftovers(support);
+            sq_app_hosts::export_ready::keep_analyses_in(support.join("caches").join("Stabilization"));
             root.shell.enable_export(export::setup());
             #[cfg(target_os = "macos")]
             {
@@ -359,8 +467,38 @@ struct Shell {
     /// The status line last written to the log.
     status_logged: String,
     perf: perf::FramePerf,
+    /// `SQ_WINDOW_PLAYLOG`: the window plays and measures itself, then quits.
+    playlog: Option<window_play_log::WindowPlayLog>,
+    playlog_done: bool,
+    /// `SQ_WINDOW_SCRUBLOG`: the window scrubs and measures itself, then quits.
+    scrublog: Option<window_scrub_log::WindowScrubLog>,
+    /// Which glass slot each present takes; the engine picks frames for the next slot (`PresentSlots`).
+    present_slots: sq_playback::engine::PresentSlots,
+    /// When each present may show, from its slot and the learned vsync phase (`PresentSchedule`); the platform applies it.
+    present_schedule: sq_playback::engine::PresentSchedule,
+    /// The slot the newest present was made for, filed with its sequence number once the present returned.
+    scheduled_for: Option<i64>,
+    /// The display's content-rate link (playing: one present per link tick) and the tick this turn draws for:
+    /// the glass time of its frame and the link's interval.
+    content: content_pacing::ContentPacing,
+    link_target: Option<(i64, i64)>,
+    /// The newest glass time the display reported (a point of the real vsync grid).
+    last_glass_us: Option<i64>,
+    wake_proxy: EventLoopProxy<Wake>,
+    /// Presents made so far (their sequence number where the platform reports no glass times), and whether the Mac glass
+    /// clock runs (`install_glass`).
+    present_count: u64,
+    /// The newest present's sequence number (the glass sequence on the Mac), for the frame CSV.
+    last_seq: u64,
+    glass_tried: bool,
+    glass_on: bool,
+    /// `SQ_FRAME_CSV`: a row per displayed picture. `SQ_DRIVE`: the script that drives this window.
+    frame_log: frame_log::FrameLog,
+    drive: Option<drive::Driver>,
     /// The monitor picture generation the renderer holds.
     uploaded_generation: i64,
+    /// The Source picture generation (and float count) the renderers hold: the readback and upload run once per picture.
+    source_uploaded: (i64, usize),
     /// The last present found no drawable: the next loop turn draws again.
     retry_draw: bool,
     resize_log: resize_log::ResizeLog,
@@ -397,9 +535,18 @@ struct Shell {
     opened: Instant,
 }
 
+/// `WxH` in logical points, both positive and finite.
+fn parse_window_size(v: &str) -> Option<(f64, f64)> {
+    let (w, h) = v.split_once('x')?;
+    let (w, h) = (w.trim().parse::<f64>().ok()?, h.trim().parse::<f64>().ok()?);
+    (w.is_finite() && h.is_finite() && w >= 1.0 && h >= 1.0).then_some((w, h))
+}
+
 /// Size and position of the first window on the primary screen (`window_fit`).
 fn first_window_rect(el: &ActiveEventLoop) -> ((f64, f64), (i32, i32)) {
     const WANTED: (f64, f64) = (1440.0, 900.0);
+    // Measuring only: `SQ_WINDOW_SIZE=WxH` (logical points) replaces the wanted size; `fit_first_window` still clamps it to the screen.
+    let wanted = std::env::var("SQ_WINDOW_SIZE").ok().and_then(|v| parse_window_size(&v)).unwrap_or(WANTED);
     let monitor = el.primary_monitor().or_else(|| el.available_monitors().next());
     let scale = monitor.as_ref().map_or(1.0, |m| m.scale_factor());
     #[cfg(windows)]
@@ -411,8 +558,8 @@ fn first_window_rect(el: &ActiveEventLoop) -> ((f64, f64), (i32, i32)) {
         window_fit::WorkArea { x: p.x, y: p.y, width: s.width, height: s.height }
     });
     match area {
-        Some(area) => window_fit::fit_first_window(WANTED, scale, area),
-        None => (WANTED, (0, 0)),
+        Some(area) => window_fit::fit_first_window(wanted, scale, area),
+        None => (wanted, (0, 0)),
     }
 }
 
@@ -485,6 +632,7 @@ impl Shell {
 
         #[cfg(target_os = "macos")]
         let menu_proxy = proxy.clone();
+        let wake_proxy = proxy.clone();
         let proxy = proxy.clone();
         let task_proxy = proxy.clone();
         let wake_clock: Arc<dyn Clock> = Arc::clone(&clock) as Arc<dyn Clock>;
@@ -499,7 +647,9 @@ impl Shell {
         start_trace::mark("font atlas ready");
         let mut import = ProjectPanelDeps::headless();
         import.backend = Arc::new(probe::FfmpegProbe::default());
-        import.pool = Arc::new(WorkerPool::threads(IMPORT_PROBES));
+        // It only reads (probes, whether media files are there; an animated strip is written aside and renamed), so Quit
+        // never waits for a file on a sleeping or unplugged disk.
+        import.pool = Arc::new(WorkerPool::threads(IMPORT_PROBES).letting_go_after(sq_runtime::pool::QUIT_PATIENCE));
         import.probe_limit = IMPORT_PROBES;
         import.calendar = Rc::new(sq_editor_session::LocalCalendar);
         import.mono = Arc::clone(&clock) as Arc<dyn Clock>;
@@ -514,6 +664,7 @@ impl Shell {
                 monitor: None,
                 sampler: None,
                 magic: None,
+                audio_notices: Default::default(),
             },
             clock: wake_clock,
             atlas,
@@ -540,15 +691,8 @@ impl Shell {
         };
         #[cfg(target_os = "macos")]
         let wrap = |root| Box::new(root) as Box<dyn sq_app_shell::AppHost>;
-        let source_picture = add_root_with(
-            &app,
-            Arc::clone(&clock),
-            theme,
-            &support,
-            picture.clone(),
-            sq_editor_session::WorkspacePage::Edit,
-            wrap,
-        )?;
+        let source_picture =
+            add_root_with(&app, Arc::clone(&clock), theme, &support, picture.clone(), start_page(), wrap)?;
 
         start_trace::mark("UI built");
         #[cfg(target_os = "macos")]
@@ -585,7 +729,24 @@ impl Shell {
             cursor_scale: 0.0,
             status_logged: String::new(),
             perf: perf::FramePerf::new(),
+            playlog: window_play_log::WindowPlayLog::from_env(),
+            playlog_done: false,
+            scrublog: window_scrub_log::WindowScrubLog::from_env(),
+            present_slots: sq_playback::engine::PresentSlots::default(),
+            present_schedule: sq_playback::engine::PresentSchedule::default(),
+            scheduled_for: None,
+            content: content_pacing::ContentPacing::default(),
+            link_target: None,
+            last_glass_us: None,
+            wake_proxy,
+            present_count: 0,
+            last_seq: 0,
+            glass_tried: false,
+            glass_on: false,
+            frame_log: frame_log::FrameLog::from_env(),
+            drive: drive_from_env(),
             uploaded_generation: -1,
+            source_uploaded: (-1, 0),
             retry_draw: false,
             resize_log: resize_log::ResizeLog::default(),
             latency_log: latency_log::LatencyLog::default(),
@@ -988,18 +1149,209 @@ impl Shell {
     }
 
     /// One loop turn: inbox, tasks, a frame if the app wants one, the cursor. Returns when to wake next.
+    /// One loop turn; with `SQ_DRIVE` the script's due steps run first and its next step wakes the loop.
     fn turn(&mut self) -> ControlFlow {
+        self.drive_step();
+        let flow = self.turn_inner();
+        let due = self.drive.as_ref().and_then(|d| d.next_due(Instant::now()));
+        match (flow, due) {
+            (ControlFlow::Wait, Some(at)) => ControlFlow::WaitUntil(at),
+            (ControlFlow::WaitUntil(t), Some(at)) => ControlFlow::WaitUntil(t.min(at)),
+            (flow, _) => flow,
+        }
+    }
+
+    /// Applies the `SQ_DRIVE` steps that are due, once the first picture is up (the script's clock starts then).
+    fn drive_step(&mut self) {
+        use drive::Action;
+        if self.drive.is_none() || self.picture.size().is_none() {
+            return;
+        }
+        while let Some(action) = self.drive.as_mut().and_then(|d| d.poll(Instant::now())) {
+            match action {
+                Action::Play => {
+                    self.app.with(|a| {
+                        if !a.session().is_playing() {
+                            a.session_mut().play_pause();
+                        }
+                    });
+                }
+                Action::Pause => {
+                    self.app.with(|a| {
+                        if a.session().is_playing() {
+                            a.session_mut().play_pause();
+                        }
+                    });
+                }
+                Action::Seek(s) => {
+                    // shortcut: millisecond grid; the session snaps the playhead to its frame grid.
+                    let t = sq_core_time::time::Time::new((s * 1000.0).round() as i64, 1000);
+                    self.app.with(|a| a.session_mut().seek(t));
+                }
+                Action::Page { color } => sq_core_time::frame_trace::request_page(color),
+                Action::Mark(name) => {
+                    eprintln!("drive-mark {name}");
+                    if let Some(d) = self.surface.dump_mut() {
+                        d.mark(&name);
+                    }
+                }
+                Action::Quit => {
+                    eprintln!("{}", drive::covered_line());
+                    self.frame_log.finish();
+                    if let Some(d) = self.surface.dump_mut() {
+                        d.finish();
+                    }
+                    let g = playback::display_timing().glass_counts();
+                    eprintln!(
+                        "on glass: {} pictures, {} late (gap over 1.5 frames), {} refreshes with a stand-in, longest gap {:.1} ms",
+                        g.pictures, g.late, g.standin_refreshes, g.max_gap_ms
+                    );
+                    self.app.with(|a| a.request_quit());
+                }
+            }
+            self.app.with(App::set_needs_redraw);
+            self.window.request_redraw();
+        }
+    }
+
+    fn turn_inner(&mut self) -> ControlFlow {
         let turn_began = Instant::now();
         self.rate.report();
         if self.perf.autoplay(self.picture.get().is_some()) {
             self.app.with(|a| a.session_mut().play_pause());
         }
+        if let Some(log) = self.playlog.as_mut() {
+            let fps = self
+                .app
+                .with(|a| a.session().active_timeline().map(|t| t.format.frame_duration))
+                .flatten()
+                .map_or(30.0, |d| d.timescale() as f64 / d.value().max(1) as f64);
+            match log.step(self.picture.get().is_some(), fps) {
+                window_play_log::Step::Play => {
+                    // `SQ_WINDOW_PLAYLOG_START=<seconds>`: measure from another start point (the first frames after the jump are in the run).
+                    let start = std::env::var("SQ_WINDOW_PLAYLOG_START")
+                        .ok()
+                        .and_then(|v| v.parse::<i64>().ok())
+                        .filter(|s| *s > 0);
+                    let range = self.app.with(|a| {
+                        let t = a.session().active_timeline()?;
+                        let fd = t.format.frame_duration;
+                        let per_sec = fd.timescale() as f64 / fd.value().max(1) as f64;
+                        let d = t.duration();
+                        let frames = (d.value() as f64 / d.timescale().max(1) as f64 * per_sec).round() as i64;
+                        Some(((start.unwrap_or(0) as f64 * per_sec).round() as i64, frames - 1))
+                    });
+                    if let Some((s, e)) = range.flatten() {
+                        log.set_range(s, Some(e));
+                    }
+                    self.app
+                        .with(|a| {
+                            if let Some(secs) = start {
+                                a.session_mut().seek(sq_core_time::Time::new(secs, 1));
+                            }
+                            a.session_mut().play_pause()
+                        })
+                        .unwrap_or(())
+                }
+                window_play_log::Step::Quit => {
+                    let text = log.finish();
+                    sq_os::err!("{text}");
+                    self.app.with(|a| a.session_mut().play_pause());
+                    self.playlog_done = true;
+                }
+                window_play_log::Step::Abort => {
+                    let text = log.finish();
+                    sq_os::err!("{text}");
+                    self.playlog_done = true;
+                }
+                window_play_log::Step::Nothing => {}
+            }
+        }
+        if let Some(log) = self.scrublog.as_mut() {
+            let (fps, frames) = self
+                .app
+                .with(|a| {
+                    a.session().active_timeline().map(|t| {
+                        let d = t.format.frame_duration;
+                        let fps = d.timescale() as f64 / d.value().max(1) as f64;
+                        (
+                            fps,
+                            (t.duration().value() as f64 / t.duration().timescale().max(1) as f64 * fps).round() as i64,
+                        )
+                    })
+                })
+                .flatten()
+                .unwrap_or((30.0, 0));
+            // The calls are the ones a timeline drag makes (`sq-draw-timeline/src/session_bridge.rs`: BeginScrub, Scrub, EndScrub).
+            match log.step(self.picture.get().is_some(), fps, frames, self.display_frame) {
+                window_scrub_log::Action::Begin => self.app.with(|a| a.session_mut().begin_scrub()).unwrap_or(()),
+                window_scrub_log::Action::Scrub(frame) => self
+                    .app
+                    .with(|a| {
+                        let d = a
+                            .session()
+                            .active_timeline()
+                            .map_or(sq_core_time::Time::new(1, 30), |t| t.format.frame_duration);
+                        a.session_mut().scrub(sq_core_time::Time::new(frame * d.value(), d.timescale()))
+                    })
+                    .unwrap_or(()),
+                window_scrub_log::Action::Quit => {
+                    let text = log.finish();
+                    sq_os::err!("{text}");
+                    self.app.with(|a| a.session_mut().end_scrub());
+                    self.playlog_done = true;
+                }
+                window_scrub_log::Action::Abort => {
+                    let text = log.finish();
+                    sq_os::err!("{text}");
+                    self.playlog_done = true;
+                }
+                window_scrub_log::Action::Play => {
+                    self.app.with(|a| {
+                        a.session_mut().end_scrub();
+                        a.session_mut().play_pause();
+                    });
+                }
+                window_scrub_log::Action::QuitPlaying => {
+                    let text = log.finish();
+                    sq_os::err!("{text}");
+                    self.app.with(|a| {
+                        a.session_mut().play_pause();
+                    });
+                    self.playlog_done = true;
+                }
+                window_scrub_log::Action::Nothing => {}
+            }
+        }
         #[cfg(target_os = "macos")]
         self.menu.run_picked();
         self.follow_drag();
-        let may_draw = self.pacing.may_draw(Instant::now(), self.display_frame);
+        // Playing, the display is asked for the picture's rate and the window draws once per tick of that link, for the
+        // tick's glass time; without a link (or while it is silent) the timer below paces the draws.
+        let link_driven = self.follow_content_rate();
+        // A tick the turn before took and did not draw for stays (the newest wins).
+        if !link_driven {
+            self.link_target = None;
+        } else if let Some(tick) = self.content.take_tick(
+            Instant::now(),
+            self.last_glass_us,
+            i64::try_from(self.display_frame.as_micros()).unwrap_or(0),
+        ) {
+            self.link_target = Some(tick);
+        }
+        if let Some((target, interval)) = self.link_target {
+            playback::display_timing().set_next_slot(Some((target, interval)));
+        }
+        let may_draw = if link_driven {
+            self.link_target.is_some()
+        } else {
+            self.pacing.may_draw(Instant::now(), self.display_frame)
+        };
         let laid_out = Instant::now();
-        let (_, list) = self.app.turn_with(may_draw);
+        let (_, list) = {
+            let _held = loop_trace::hold("app.turn");
+            self.app.turn_with(may_draw)
+        };
         self.layout_took = laid_out.elapsed();
         self.log_if_slow(self.layout_took);
         self.follow_caret();
@@ -1056,45 +1408,121 @@ impl Shell {
             if let Some(g) = self.pointer.win_idle(input::modifiers(self.mods), scale, now) {
                 self.send_gesture(g);
             }
+            loop_trace::decide("gesture_wait", false, may_draw);
             return ControlFlow::WaitUntil(Instant::now() + self.display_frame);
         }
         let animating = self.app.with(|a| a.needs_redraw()).unwrap_or(false);
+        if animating && !may_draw && link_driven {
+            // The frame waits for the link's tick (its callback wakes the loop).
+            loop_trace::decide("link_wait", animating, may_draw);
+            return ControlFlow::WaitUntil(Instant::now() + self.content.watchdog());
+        }
         if animating && !may_draw {
             // A drag: the frame waits for its refresh and then draws the newest pointer position.
+            loop_trace::decide("drag_wait", animating, may_draw);
             return ControlFlow::WaitUntil(self.pacing.due(self.display_frame).unwrap_or_else(Instant::now));
         }
         if animating || std::mem::take(&mut self.retry_draw) {
             self.app.with(App::set_needs_redraw);
-            self.tick = next_tick(self.tick, Instant::now(), self.display_frame);
+            // Playing, the timer runs a little faster than the refresh: the present queue stays full and each draw waits
+            // for the vsync that frees its drawable, so the glass slot of every present is steady (`PresentSlots`).
+            let playing = self.app.with(|a| a.session().is_playing()).unwrap_or(false);
+            let seq_period = if playing { self.sequence_period() } else { None };
+            let period = if link_driven {
+                self.content.watchdog()
+            } else if let Some(seq) = seq_period {
+                seq
+            } else if playing {
+                let percent = if self.glass_on {
+                    sq_playback::engine::LOOP_PERIOD_SATURATED_PERCENT
+                } else {
+                    sq_playback::engine::LOOP_PERIOD_PERCENT
+                };
+                self.display_frame * percent as u32 / 100
+            } else {
+                self.display_frame
+            };
+            self.tick = next_tick(self.tick, Instant::now(), period);
             // The engine's display lead and frame phase lock read these ticks (winit has no present timestamps).
             playback::display_timing().tick(turn_began, self.display_frame, turn_began.elapsed());
+            loop_trace::decide("tick", animating, may_draw);
             return ControlFlow::WaitUntil(retry_deadline(self.retries, self.tick, Instant::now()));
         }
         match self.app.executor().next_deadline() {
             Some(at) => {
+                loop_trace::decide("deadline", animating, may_draw);
                 let now = self.clock.now();
                 ControlFlow::WaitUntil(Instant::now() + at.saturating_sub(now))
             }
-            None => ControlFlow::Wait,
+            None => {
+                loop_trace::decide("idle", animating, may_draw);
+                ControlFlow::Wait
+            }
         }
+    }
+
+    /// Asks the display for the rate the core wants (`content_rate::display_rate`) and says whether the content link
+    /// paces the presents now.
+    /// shortcut: the rate is the sequence rate at 1x; a shuttle speed above 1x still presents at the sequence rate.
+    fn follow_content_rate(&mut self) -> bool {
+        let playing = self.app.with(|a| a.session().is_playing()).unwrap_or(false);
+        let fd = self.app.with(|a| a.session().active_timeline().map(|t| t.format.frame_duration)).flatten();
+        let rate = if playing {
+            sq_core_edit::playback::PlaybackRate::FORWARD
+        } else {
+            sq_core_edit::playback::PlaybackRate::ZERO
+        };
+        let scrubbing = !self.live_resize.is_idle();
+        let want = fd.map_or(sq_playback::engine::content_rate::DisplayRate::Interactive, |fd| {
+            sq_playback::engine::content_rate::display_rate(fd, rate, scrubbing)
+        });
+        let proxy = self.wake_proxy.clone();
+        self.content.request(&self.window, want, move || {
+            let _ = proxy.send_event(Wake::Inbox);
+        });
+        self.content.drives(Instant::now())
+    }
+
+    /// `SQ_PACE_SEQ=1` (A/B, default off): the sequence's frame duration, so playback draws at the picture's rate instead
+    /// of every panel refresh. shortcut: the timer is not phase-locked to the playhead clock, only rate-matched; lock it
+    /// to the engine's frame phase if the A/B shows a gain.
+    fn sequence_period(&self) -> Option<Duration> {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("SQ_PACE_SEQ").is_ok_and(|v| v == "1")) {
+            return None;
+        }
+        let d = self.app.with(|a| a.session().active_timeline().map(|t| t.format.frame_duration)).flatten()?;
+        let secs = d.value() as f64 / d.timescale().max(1) as f64;
+        (secs > 0.0).then(|| Duration::from_secs_f64(secs).max(self.display_frame))
     }
 
     /// A held pointer that has moved starts the drag path of the surface and the release ends it; a click never switches and
     /// playback never takes it (its frames stay on the display's beat).
     fn follow_drag(&mut self) {
         let held = self.pointer.is_down().then(|| self.pointer.position());
+        // The scrub measurement holds and moves a pointer, so the drag present path is the one measured.
+        let held = held.or_else(|| self.scrublog.as_ref().and_then(|l| l.held_pointer()));
         let playing = self.app.with(|a| a.session().is_playing()).unwrap_or(false);
+        if self.surface.set_playing(playing) > std::time::Duration::ZERO {
+            self.window.request_redraw();
+        }
         if let Some(on) = self.pacing.update(held, playing) {
             let took = self.surface.set_interactive(on);
             if latency_log::on() {
-                eprintln!("latency-surface drag={} reconfigure={:.1}", u8::from(on), took.as_secs_f64() * 1e3);
+                sq_os::errln!("latency-surface drag={} reconfigure={:.1}", u8::from(on), took.as_secs_f64() * 1e3);
             }
             self.window.request_redraw();
         }
     }
 
     fn redraw(&mut self) {
+        let _phase = loop_trace::enter(loop_trace::Phase::Redraw);
         self.follow_drag();
+        if self.live_resize.is_idle() && self.link_target.is_none() && self.content.drives(Instant::now()) {
+            // Playing on the content link: the frame is drawn at the link's next tick, for its slot.
+            self.app.with(App::set_needs_redraw);
+            return;
+        }
         if !self.pacing.may_draw(Instant::now(), self.display_frame) && self.live_resize.is_idle() {
             // Too soon after the last frame of a drag: the loop turn draws at the refresh (`turn`).
             self.app.with(App::set_needs_redraw);
@@ -1112,7 +1540,10 @@ impl Shell {
         if self.pending.is_none() {
             self.app.with(App::set_needs_redraw);
             let laid_out = Instant::now();
-            self.pending = self.app.turn().1;
+            self.pending = {
+                let _held = loop_trace::hold("app.turn");
+                self.app.turn().1
+            };
             self.layout_took = laid_out.elapsed();
             self.log_if_slow(self.layout_took);
         }
@@ -1121,6 +1552,9 @@ impl Shell {
         let window = Arc::clone(&self.window);
         let surface = &mut self.surface;
         let began = Instant::now();
+        // The window play log's per-present columns (`SQ_WINDOW_PLAYLOG` only): the frame the pacer chose when this draw started.
+        let chosen_at_start = self.playlog.is_some().then(sq_playback::engine::frame_trace::chosen_frame).flatten();
+        let mut present_trace = None;
         // Upload only a new picture: the renderer keeps the texture, and a 30 fps clip is redrawn at 60 Hz or more.
         let generation = self.picture.generation();
         if generation != self.uploaded_generation {
@@ -1139,14 +1573,20 @@ impl Shell {
                 f.surface.set_picture(&self.picture);
             }
         }
-        surface.set_source_picture(&self.source_picture);
-        for f in &mut self.floats {
-            f.surface.set_source_picture(&self.source_picture);
-        }
-        if let Some(img) = self.source_picture.get() {
-            surface.set_image(SOURCE_PICTURE_SLOT, &img);
+        // The Source picture is read back and uploaded once per generation (or when a float window came or went),
+        // never per frame: `get` is a blocking GPU readback until the pixels are kept.
+        let source_key = (self.source_picture.generation(), self.floats.len());
+        if source_key != self.source_uploaded {
+            self.source_uploaded = source_key;
+            surface.set_source_picture(&self.source_picture);
             for f in &mut self.floats {
-                f.surface.set_image(SOURCE_PICTURE_SLOT, &img);
+                f.surface.set_source_picture(&self.source_picture);
+            }
+            if let Some(img) = self.source_picture.get() {
+                surface.set_image(SOURCE_PICTURE_SLOT, &img);
+                for f in &mut self.floats {
+                    f.surface.set_image(SOURCE_PICTURE_SLOT, &img);
+                }
             }
         }
         // Posters, source thumbnails and scope pictures the panels made during this frame.
@@ -1168,9 +1608,12 @@ impl Shell {
             let (x, y, w, h) = float_windows::canvas_region(f.rect, f64::from(scale));
             let region = sq_draw::Rect::new(x, y, w, h);
             let part = list.region(region);
-            let shown = self.app.with(|a| f.surface.present(&f.window, &part, a.atlas()));
+            let shown = {
+                let _held = loop_trace::hold("app.present");
+                self.app.with(|a| f.surface.present(&f.window, &part, a.atlas()))
+            };
             if let Some(Err(e)) = shown {
-                eprintln!("floating window draw failed: {e}");
+                sq_os::errln!("floating window draw failed: {e}");
             }
         }
         let inner = window.inner_size();
@@ -1179,8 +1622,108 @@ impl Shell {
         } else {
             list
         };
-        let drawn = self.app.with(|a| surface.present(&window, &list, a.atlas()));
+        // Playing, the present is made for the glass slot after the newest one: the system shows it no earlier than half a
+        // refresh before that slot's vsync (`PresentSchedule`), so it lands on its slot however early or late the turn was.
+        self.scheduled_for = None;
+        let link_target = self.link_target.take();
+        let link_driven = link_target.is_some() || self.content.drives(Instant::now());
+        if let Some((target, _)) = link_target {
+            // The present of a link tick shows at the tick's target: from half a refresh before it on, so the vsync at
+            // the target takes it however early the turn was done.
+            let at = playback::display_timing().at(target);
+            set_present_at(Some(at.checked_sub(self.display_frame / 2).unwrap_or(at)));
+        } else if !link_driven && self.glass_on && self.app.with(|a| a.session().is_playing()).unwrap_or(false) {
+            let timing = playback::display_timing();
+            let interval = timing.grid().map_or(i64::try_from(self.display_frame.as_micros()).unwrap_or(0), |g| g.1);
+            self.scheduled_for = self.present_slots.next_slot_us();
+            let not_before = self.present_schedule.not_before_us(self.scheduled_for, interval);
+            set_present_not_before(not_before.map(|us| timing.at(us)));
+        }
+        let drawn = {
+            let _held = loop_trace::hold("app.present");
+            self.app.with(|a| surface.present(&window, &list, a.atlas()))
+        };
+        set_present_at(None);
+        loop_trace::note_draw(surface.timing().acquire);
+        let drawn_ok = matches!(drawn, Some(Ok(true)));
+        // A UI frame that long stalls the picture too: the Auto quality governor cannot see it in the engine's counters.
+        if drawn_ok && began.elapsed() >= Duration::from_millis(250) {
+            let took = began.elapsed();
+            self.app.with(|a| a.session().note_present_stall(took));
+        }
+        let surface_occluded = surface.is_occluded();
+        let draw = match (drawn_ok, &drawn) {
+            (true, _) => window_play_log::Draw::Presented,
+            (_, Some(Err(_))) => window_play_log::Draw::Failed,
+            _ if surface_occluded => window_play_log::Draw::Occluded,
+            _ => window_play_log::Draw::NoDrawable,
+        };
         self.pacing.drew(Instant::now());
+        if drawn_ok {
+            // The glass sequence is the present sequence: the engine picks the frame of the next present's slot.
+            let timing = playback::display_timing();
+            if !self.glass_tried {
+                // The layer exists once a frame was presented; from here on its drawables report their glass times.
+                self.glass_tried = true;
+                self.glass_on = install_glass(&window);
+                self.frame_log.set_glass(self.glass_on);
+                if cfg!(target_os = "macos") && !self.glass_on {
+                    sq_os::errln!("glass clock: not installed (the slots stay on the model)");
+                }
+            }
+            let seq = if self.glass_on { timing.acquired().saturating_sub(1) } else { self.present_count };
+            self.present_count += 1;
+            self.last_seq = seq;
+            let (grid, interval) = match timing.grid() {
+                Some((vsync, interval)) => (Some(vsync), interval),
+                None => (None, i64::try_from(self.display_frame.as_micros()).unwrap_or(0)),
+            };
+            self.present_schedule.scheduled(seq, self.scheduled_for.take());
+            for (s, us) in timing.drain_glass() {
+                self.last_glass_us = Some(self.last_glass_us.map_or(us, |g| g.max(us)));
+                if !link_driven {
+                    self.present_slots.glass_seen(s, us, interval);
+                }
+                self.present_schedule.glass_seen(s, us, interval);
+                self.frame_log.glass(s, timing.at(us));
+                if let Some(d) = surface.dump_mut() {
+                    d.glass(s, timing.at(us));
+                }
+                if let Some(log) = self.playlog.as_mut() {
+                    log.glass(s, timing.at(us), us);
+                }
+            }
+            self.frame_log.presented(seq);
+            let returned_us = timing.micros(Instant::now());
+            if let Some((target, link_interval)) = link_target {
+                // The link named the slot: the next tick presents one link interval later.
+                let slot = self.present_slots.presented_on_link(seq, target, link_interval);
+                timing.set_next_slot(Some((target + link_interval, link_interval)));
+                timing.slot_tick(slot);
+            } else if !link_driven {
+                let slot = self.present_slots.presented(seq, returned_us, interval, grid);
+                timing.set_next_slot(self.present_slots.next_slot_us().map(|s| (s, interval)));
+                timing.slot_tick(slot);
+            }
+            if let Some(log) = self.playlog.as_mut() {
+                log.note_present(seq);
+                let start_us = timing.micros(began);
+                let spent = surface.timing();
+                let (pred_us, first_us) = self.present_slots.newest_slot().unzip();
+                present_trace = Some(window_play_log::PresentTrace {
+                    start_us,
+                    ret_us: returned_us,
+                    interval_us: interval,
+                    to_vsync_us: grid.map(|g| interval - (start_us - g).rem_euclid(interval.max(1))),
+                    first_us,
+                    pred_us,
+                    chosen: chosen_at_start,
+                    acquire_us: i64::try_from(spent.acquire.as_micros()).unwrap_or(0),
+                    draw_us: i64::try_from(spent.draw.as_micros()).unwrap_or(0),
+                    present_us: i64::try_from(spent.present.as_micros()).unwrap_or(0),
+                });
+            }
+        }
         if resize_log::on() {
             self.resize_log.frame(self.layout_took, surface.timing(), matches!(drawn, Some(Ok(true))));
         }
@@ -1216,7 +1759,7 @@ impl Shell {
         }
         match drawn {
             Some(Err(e)) => {
-                eprintln!("draw failed: {e}");
+                sq_os::errln!("draw failed: {e}");
                 if !self.first_frame_shown {
                     // An unbroken run of failures that lasts: the window never shows the app. Draw again soon to find
                     // out; the first draws of a cold start can fail before the surface is configured and heal.
@@ -1266,6 +1809,67 @@ impl Shell {
             })
             .unwrap_or(0.0);
         self.perf.frame(uploaded, began.elapsed(), self.picture.generation(), head);
+        if let Some(log) = self.playlog.as_mut() {
+            let shown = self
+                .app
+                .with(|a| playback::bench_shown(a.session().engine()))
+                .flatten()
+                .map(|p| p.value() as f64 / p.timescale().max(1) as f64);
+            log.frame(shown, began.elapsed().as_secs_f64() * 1e3, draw, present_trace);
+        }
+        if let Some(log) = self.scrublog.as_mut() {
+            let fps = self
+                .app
+                .with(|a| a.session().active_timeline().map(|t| t.format.frame_duration))
+                .flatten()
+                .map_or(30.0, |d| d.timescale() as f64 / d.value().max(1) as f64);
+            let (shown, exact) = self
+                .app
+                .with(|a| playback::bench_shown_exact(a.session().engine()))
+                .flatten()
+                .map_or((None, false), |(p, exact)| {
+                    (Some((p.value() as f64 / p.timescale().max(1) as f64 * fps).round() as i64), exact)
+                });
+            log.frame(shown, exact, draw == window_play_log::Draw::Presented, Instant::now());
+        }
+        if draw == window_play_log::Draw::Presented {
+            let fd = self.app.with(|a| a.session().active_timeline().map(|t| t.frame_duration())).flatten();
+            let playhead = self.app.with(|a| a.session().playhead());
+            if let (Some(fd), Some(playhead)) = (fd, playhead) {
+                let shown = self
+                    .app
+                    .with(|a| playback::in_window(a.session().engine()))
+                    .flatten()
+                    .map(|(p, _)| p.frame_index(fd));
+                let run = self.app.with(|a| a.session().engine().play_counts().run).unwrap_or(0);
+                let exact =
+                    self.app.with(|a| playback::in_window(a.session().engine())).flatten().is_none_or(|(_, e)| e);
+                if let Some(frame) = shown {
+                    playback::display_timing().note_shown(
+                        run,
+                        fd.value() as f64 / fd.timescale().max(1) as f64 * 1e3,
+                        self.last_seq,
+                        frame,
+                        !exact,
+                    );
+                }
+                if let Some(ticket) = surface.take_dump_ticket()
+                    && let Some(d) = surface.dump_mut()
+                {
+                    d.label(ticket, self.last_seq, shown.unwrap_or_else(|| playhead.frame_index(fd)));
+                }
+                self.frame_log.frame(
+                    self.last_seq,
+                    self.picture.generation(),
+                    playhead,
+                    fd,
+                    shown,
+                    self.display_frame,
+                    surface.timing().present,
+                    self.layout_took + began.elapsed(),
+                );
+            }
+        }
     }
 
     fn resized(&mut self, width: u32, height: u32) {
@@ -1475,16 +2079,16 @@ impl Shell {
         }
         self.alt.other();
         let held = input::modifiers(self.mods);
-        let Some((key, shift)) = input::event_key(&event, held) else { return };
+        if input::waits_for_letter(&event.logical_key, event.text.as_deref(), held, self.ime_area.is_some()) {
+            return;
+        }
+        let stroke = input::stroke_of(&event);
+        let layout = sq_os::keyboard::active();
+        let platform = sq_os::Platform::current();
         if pressed {
-            let (key, typed, mods) = input::press_shape(
-                sq_os::Platform::current(),
-                key,
-                event.text.as_deref(),
-                input::with_shift(held, shift),
-                self.alt.altgr_down(),
-            );
-            if !event.repeat && input::closes_window(sq_os::Platform::current(), key, mods) {
+            let shape = input::press(platform, &stroke, held, self.alt.altgr_down(), layout.as_deref());
+            let Some((key, typed, mods)) = shape else { return };
+            if !event.repeat && input::closes_window(platform, key, mods) {
                 self.app.with(|a| a.close_requested());
                 self.window.request_redraw();
                 return;
@@ -1497,6 +2101,7 @@ impl Shell {
                 a.ui_mut().key_repeat = false;
             });
         } else {
+            let Some((key, _)) = input::stroke_key(platform, &stroke, held, layout.as_deref()) else { return };
             self.app.with(|a| a.key_up(key));
         }
         self.window.request_redraw();
@@ -1527,6 +2132,13 @@ struct Handler {
     asked: bool,
 }
 
+/// Whether a script drives this run (window play log, no external opens): notices are logged, never shown.
+fn automated_run() -> bool {
+    ["SQ_WINDOW_PLAYLOG", "SQ_WINDOW_SCRUBLOG", "SQ_NO_EXTERNAL_OPEN"]
+        .iter()
+        .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
+}
+
 /// The panic the hook saw last, as a start failure.
 fn panic_failure() -> StartFailure {
     let (message, place) = crash::last_panic().unwrap_or_else(|| ("unknown panic".into(), "unknown".into()));
@@ -1540,6 +2152,11 @@ impl Handler {
             return;
         }
         if let Some(failure) = self.pending.pop_front() {
+            if !failure.is_fatal() && automated_run() {
+                // An unattended run never waits on a notice window: the log has it, the run goes on.
+                failure.record();
+                return self.advance(el);
+            }
             self.show(el, failure);
         } else if self.shell.is_none() {
             if self.ask_first_run(el) {
@@ -1622,7 +2239,8 @@ impl Handler {
     /// and the log (and a fatal failure ends the run).
     fn show(&mut self, el: &ActiveEventLoop, failure: StartFailure) {
         let screen = failure.record();
-        if failure.is_fatal() {
+        // Fatal: the start ends here. The interrupted-start report: told once, so a kill of this window must not tell it again.
+        if failure.is_fatal() || failure.code == StartCode::StartInterrupted {
             start_marker::clear(&paths::app_support_dir());
         }
         match error_window::ErrorWindow::open(el, screen.clone(), &fonts_root()) {
@@ -1676,8 +2294,26 @@ impl ApplicationHandler<Wake> for Handler {
         self.advance(el);
     }
 
+    fn new_events(&mut self, _el: &ActiveEventLoop, cause: winit::event::StartCause) {
+        use winit::event::StartCause;
+        match cause {
+            StartCause::Init => loop_trace::turn_begin("init", None),
+            StartCause::Poll => loop_trace::turn_begin("poll", None),
+            StartCause::ResumeTimeReached { requested_resume, .. } => {
+                loop_trace::turn_begin("timer", Some(requested_resume));
+            }
+            StartCause::WaitCancelled { .. } => loop_trace::turn_begin("event", None),
+        }
+    }
+
     fn user_event(&mut self, _el: &ActiveEventLoop, wake: Wake) {
         let _block = start_trace::block("user_event");
+        let _phase = loop_trace::enter(loop_trace::Phase::UserEvent);
+        // A double click on a project while the app is still starting: the file becomes the project the main window opens
+        // with, instead of being dropped (it used to start an empty project until a second `open`).
+        if let (Wake::Open(Some(path)), None) = (&wake, &self.shell) {
+            self.project = Some(path.clone());
+        }
         if let (Wake::Open(path), Some(shell)) = (&wake, &mut self.shell) {
             shell.window.focus_window();
             if shell.window.is_minimized() == Some(true) {
@@ -1702,6 +2338,15 @@ impl ApplicationHandler<Wake> for Handler {
         }
     }
 
+    /// Every orderly end comes through here, also a Quit from the Dock or a log out (macOS then never returns to `main`).
+    /// The window goes first, so nobody looks at a still picture while the last analyses reach the disk.
+    fn exiting(&mut self, _el: &ActiveEventLoop) {
+        if let Some(shell) = &self.shell {
+            shell.window.set_visible(false);
+        }
+        sq_app_hosts::gyroflow_host::finish_storing();
+    }
+
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         let _block = start_trace::block("about_to_wait");
         #[cfg(unix)]
@@ -1715,10 +2360,24 @@ impl ApplicationHandler<Wake> for Handler {
         }
         let Some(shell) = &mut self.shell else { return };
         let step = |shell: &mut Shell| {
-            el.set_control_flow(shell.turn());
+            let mut flow = shell.turn();
+            // The scrub measurement wakes the loop at its request slots, as the pointer moves of a real drag do.
+            if let Some(at) = shell.scrublog.as_ref().and_then(|l| l.next_wake()) {
+                flow = match flow {
+                    ControlFlow::Poll => ControlFlow::Poll,
+                    ControlFlow::WaitUntil(t) => ControlFlow::WaitUntil(t.min(at)),
+                    ControlFlow::Wait => ControlFlow::WaitUntil(at),
+                };
+            }
+            el.set_control_flow(flow);
             shell.apply_cursor(el);
             shell.sync_floats(el);
-            shell.app.with(|a| a.quit_requested()).unwrap_or(false)
+            loop_trace::turn_end(match flow {
+                ControlFlow::Wait => loop_trace::Wake::Wait,
+                ControlFlow::Poll => loop_trace::Wake::Poll,
+                ControlFlow::WaitUntil(at) => loop_trace::Wake::Until(at),
+            });
+            shell.app.with(|a| a.quit_requested()).unwrap_or(false) || shell.playlog_done
         };
         // Until the first frame is on screen a panic is a start failure, not a crash of a running app.
         let quit = if shell.first_frame_shown {
@@ -1742,6 +2401,7 @@ impl ApplicationHandler<Wake> for Handler {
 
     fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         let _block = start_trace::block("window_event");
+        let _phase = loop_trace::enter(loop_trace::Phase::WindowEvent);
         #[cfg(unix)]
         if let Some(run) = self.first_run.as_mut()
             && run.id() == id
@@ -1802,15 +2462,17 @@ fn reduce_motion_wanted() -> bool {
 fn install_keyboard_provider() {
     #[cfg(target_os = "macos")]
     sq_os::keyboard::set_provider(|| {
-        let mut positions: Vec<(u16, char)> = sq_uikit::key_character_resolver::PhysicalKeys::codes()
-            .iter()
-            .filter_map(|(code, key)| match key {
-                sq_uikit::key_binding::Key::Char(c) => Some((*code, *c)),
-                _ => None,
-            })
-            .collect();
-        positions.sort_unstable();
-        sq_platform_mac::active_keyboard(&positions).map(std::sync::Arc::new)
+        sq_os::keyboard::recent(|| {
+            let mut positions: Vec<(u16, char)> = sq_uikit::key_character_resolver::PhysicalKeys::codes()
+                .iter()
+                .filter_map(|(code, key)| match key {
+                    sq_uikit::key_binding::Key::Char(c) => Some((*code, *c)),
+                    _ => None,
+                })
+                .collect();
+            positions.sort_unstable();
+            sq_platform_mac::active_keyboard(&positions)
+        })
     });
     #[cfg(windows)]
     sq_os::keyboard::set_provider(|| {
@@ -1844,18 +2506,31 @@ fn run() -> Result<(), String> {
     #[cfg(windows)]
     sq_platform_win::attach_parent_console();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // First of all: an automated run without its own support folder ends here, before anything reads or writes one.
+    drive_guard::check(&args)?;
     let cli::Cli { mode, project } = cli::parse(&args)?;
+    drive_guard::check_mode(&mode)?;
+    // `SQ_BENCH_BACKGROUND=1` keeps the proxy service in a bench run, as the window has it (the real-project numbers).
+    let waits_for_proxies = matches!(&mode, cli::Mode::PlayBench { bench, .. } if bench.wait_proxies_ms.is_some());
+    let keep_background = std::env::var_os("SQ_BENCH_BACKGROUND").is_some() || waits_for_proxies;
+    NO_BACKGROUND_PROXY.store(mode.is_bench() && !keep_background, std::sync::atomic::Ordering::Relaxed);
     if !crash::install(&paths::app_support_dir()) {
         let why = format!("the log goes to {} instead", applog::fallback_dir().display());
         StartFailure::new(StartCode::LogFolder, "opening the log folder", why).record();
+    }
+    // The updater's UI-free test hook (SQ_UPDATE_AUTOTEST): no window, no input; unset = not here.
+    if let Some(result) = update_autotest::run_from_env() {
+        return result;
     }
     sq_export::core::preflight::ExportPreflight::install_host_probes(
         sq_platform::free_bytes,
         sq_platform::physical_memory,
     );
+    sq_media_ffmpeg::decode::set_machine_memory(sq_platform::physical_memory().unwrap_or(0));
     language::install(&paths::app_support_dir());
     sq_draw_shell::set_log_sink(|is_error, line| if is_error { applog::error(line) } else { applog::info(line) });
     sq_core_time::milestones::set_sink(applog::debug);
+    rss_log::start();
     sq_core_time::milestones::set_info_sink(applog::info);
     // Shots and other headless runs draw one frame: no fades, so a dialog is whole in it.
     install_keyboard_provider();
@@ -1909,6 +2584,8 @@ fn run() -> Result<(), String> {
     // app and exits (Swift: the running app receives the open-file request).
     let (open_tx, open_rx) = std::sync::mpsc::channel();
     let apple_events = open_tx.clone();
+    // Launch Services sends the "open documents" event of a cold start before `resumed`: register for it right away.
+    sq_platform::install_open_handler(open_tx.clone());
     let primary = match sq_platform::instance::claim(&support, project.as_deref(), open_tx) {
         Ok(sq_platform::instance::Claim::Forwarded) => return Ok(()),
         Ok(primary) => Some(primary),
@@ -1920,6 +2597,7 @@ fn run() -> Result<(), String> {
     // This process owns the app now: an earlier start that never reached its first frame is told to the user.
     pending.extend(start_marker::begin(&support));
     let _watchers = system_watch::install();
+    system_watch::start_memory_guard();
     let proxy = el.create_proxy();
     let relay = proxy.clone();
     std::thread::spawn(move || {
@@ -1943,12 +2621,15 @@ fn run() -> Result<(), String> {
         #[cfg(unix)]
         asked: false,
     };
+    sq_platform::clipboard::use_system();
     if let Err(e) = el.run_app(&mut handler) {
         // The loop itself broke: nothing can be shown any more, but the log and the exit code say what happened.
         let failure = StartFailure::new(StartCode::Other, "running the window system", e.to_string());
         failure.record();
         return Err(failure.to_string());
     }
+    // An orderly end of the loop (quit, window closed, error window closed): the marker only outlives a crash or a kill.
+    start_marker::clear(&support);
     // Drop the window before the GPU: the surface must not outlive the device (G4 finding).
     let failed = handler.failed.take();
     let relaunch = handler.relaunch;
@@ -1956,6 +2637,10 @@ fn run() -> Result<(), String> {
     drop(primary);
     if relaunch {
         start_again();
+    }
+    // An installed update starts its new version now that the claim is released.
+    if let Err(e) = sq_platform::app_update::start_pending_relaunch() {
+        applog::error(&format!("update: the new version could not be started: {e}"));
     }
     window_outcome(failed)
 }
@@ -1965,7 +2650,7 @@ fn run() -> Result<(), String> {
 fn exit_soon(message: String) {
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(3));
-        eprintln!("{message}");
+        sq_os::errln!("{message}");
         sq_media_ffmpeg::encode::finish_warm_up();
         std::process::exit(1);
     });
@@ -1995,14 +2680,35 @@ fn window_outcome(failed: Option<String>) -> Result<(), String> {
     failed.map_or(Ok(()), |e| Err(format!("cannot open the window: {e}")))
 }
 
+/// The `SQ_DRIVE` script, parsed; a bad script is reported and ignored.
+fn drive_from_env() -> Option<drive::Driver> {
+    let path = std::env::var_os("SQ_DRIVE").filter(|p| !p.is_empty())?;
+    let text = std::fs::read_to_string(&path).map_err(|e| eprintln!("SQ_DRIVE: {e}")).ok()?;
+    let driver = drive::Driver::new(&text).map_err(|e| eprintln!("SQ_DRIVE: {e}")).ok()?;
+    drive::set_active();
+    Some(driver)
+}
+
 fn main() -> std::process::ExitCode {
+    sq_os::trace::init_from_env();
+    // `SQ_ENGINE_TRACE=<file>`: the engine's per-frame stage trace (`sq_playback::engine::frame_trace`) of a window run, for
+    // diagnosing a late composite; unset records nothing.
+    let engine_trace = std::env::var_os("SQ_ENGINE_TRACE").filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+    if engine_trace.is_some() {
+        sq_playback::engine::frame_trace::set_enabled(true);
+    }
     let outcome = run();
+    if let Some(path) = engine_trace {
+        let rows = sq_playback::engine::frame_trace::rows();
+        let _ = std::fs::write(path, sq_playback::engine::frame_trace::to_csv(&rows));
+    }
+    sq_os::trace::finish();
     // The encoder probe thread may sit in a GPU driver: wait for it before the process (and the driver) ends.
     sq_media_ffmpeg::encode::finish_warm_up();
     match outcome {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("{e}");
+            sq_os::errln!("{e}");
             std::process::ExitCode::FAILURE
         }
     }

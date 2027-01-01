@@ -119,7 +119,7 @@ You can bring the start window back at any time with **Window > App Windows > St
    - Or choose **Custom size**.
 5. Pick a **Frame rate** and the **Audio** setting.
 6. Under **Timeline** choose **Normal** or **Fast Cut**. See [Editing](timeline-and-editing.md) for the difference. The default comes from **Settings > Editing**.
-7. Under **Outside files** choose what happens to files that live outside the project folder: **Ask each time**, **Copy into project**, **Move into project** or **Leave in place**.
+7. Files are used where they lie. If you want copies in the project folder, tick **More options** and choose under **Outside files**: **Ask each time**, **Copy into project**, **Move into project** or **Leave in place**.
 8. Click **Choose…** next to **Location** if you want another folder.
 9. Click **Create**.
 
@@ -150,9 +150,9 @@ What you can import:
 
 #### Where do imported files live?
 
-Files that are already inside the project folder are used where they are. For files from outside, the **Outside files** choice decides. You can change it for one project in **File > Media Management**, or for all projects in **Settings > Media**.
+Files that are already inside the project folder are used where they are. Files from outside are used where they lie too, unless the **Outside files** choice says otherwise. You can change it for one project in **File > Media Management**, or for all projects in **Settings > Media**.
 
-- **Ask each time** shows a question after the clips have landed in the project: **Copy into project**, **Move into project** or **Leave where it is**. Tick **Always do this in this project** to stop asking.
+- **Ask each time** shows a question after the clips have landed in the project: **Copy into project**, **Move into project** or **Leave where it is**. The answer counts for the whole project; untick **Always do this in this project** to be asked again.
 - **Copy into project** puts a copy in the project's `Files/Imported` folder and the clips use the copy. The original stays.
 - **Move into project** does the same and sends the original to the Trash after the next save.
 - **Leave in place** keeps using the file where it is.

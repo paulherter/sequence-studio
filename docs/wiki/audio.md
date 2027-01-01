@@ -15,6 +15,9 @@ Fix, clean and balance sound: effects, noise reduction, silence removal, ducking
 - **De-Click**: Settings > Audio > De-Click puts a 3 ms fade at the start and end of every audio clip, so edits do not pop.
 - **Roles**: Clip > Audio Options > Tag Role marks a clip as Dialogue, Music or SFX. Ducking and loudness use these roles.
 
+- **Linked sound**: when you drag a clip to another track, its linked sound stays on its own track.
+- **Start of playback**: picture and sound start together. If an audio device needs a while to wake up (Bluetooth or HDMI, for example), the picture starts after a quarter of a second and the sound joins at the right place.
+
 ### Audio effects
 
 Audio effects work on a clip or on a whole track. The list includes: Noise Reduction, EQ (3 band), Graphic EQ, Parametric EQ, Compressor, Multiband Compressor, De-Esser, De-Reverb, Gain, Limiter, Noise Gate, Delay, Reverb, De-Hum, Low Cut, High Cut, Dialogue Leveler, Stereo Width, Chorus and Notch.
@@ -87,7 +90,7 @@ Data flow:
 
 1. Saved types (`AudioTag`, `DuckTiming`, `ProjectLiveDucking`, `AudioChannelMap`) live in `sq-core-model`; `sq-core-audio` adds logic as extension traits such as `VolumeLineExt` and `TimelineRoleExt`. Ids come in as `&mut dyn IdSource`, user defaults through the small `DefaultsStore` trait.
 2. Playback: `sq-playback` (`src/audio/`) owns the block mixer `AudioFeeder`, retiming, scrub grains, shuttle stretch, monitoring stages and the dialogue-pause detector for live ducking. It runs the realtime chain of `sq-audiofx` (`RealtimeAudioFX`, created in `feeder/config.rs`).
-3. The audio clock derives the playback position from the frames the output actually consumed (`sq-audio-out/src/clock/audio_clock.rs`), so video follows audio and never runs ahead.
+3. The audio clock derives the playback position from the frames the output actually consumed (`sq-audio-out/src/clock/audio_clock.rs`), so video follows audio. When the output stays silent after a start, the position runs on the host time after `PRIMING_BUDGET_NANOS` (250 ms); the audio is placed again at the picture once the device plays, and the picture is moved onto it in small steps.
 4. Export: loudness normalization, delivery checks and stems are in `sq-export/src/core/` (`loudness.rs`, `audio_delivery.rs`, `stems.rs`); they use the `sq-audiofx` loudness meter and limiter.
 5. Live ducking is evaluated by the one mix path, for playback and export (as stated in `live_ducking.rs`). It needs no stored field; the amount comes from the user setting `sq.audio.liveDuckingDB` (0 = off). Clips with role Music are ducked, audible clips with role Dialogue duck them. `Ducking` (baked volume keys) is the separate, optional bake.
 6. Silence removal (`silence_removal.rs`) turns detected pauses into frame-aligned ripple cuts with a fixed pad on each side. The media is never changed.
@@ -101,7 +104,7 @@ Extension points: a new effect is a new module in `sq-audiofx` (one module per e
 ## For AI agents
 
 - **Inputs and outputs**: `sq-core-audio` maps project model values to edited project model values (no I/O). `sq-audiofx` maps sample buffers to sample buffers (`RealtimeAudioFX` for playback, `OfflineAudioFX` for offline rendering). `sq-audio-out` maps a ring of samples to the output device and exposes the audio clock.
-- **Invariants**: time is rational (`sq_core_time::Time`), never `f64`; media files are never changed by silence removal or ducking; live ducking is evaluated in the one mix path (`live_ducking.rs`); the clock holds at its anchor until the first audible sample left the output.
+- **Invariants**: time is rational (`sq_core_time::Time`), never `f64`; media files are never changed by silence removal or ducking; live ducking is evaluated in the one mix path (`live_ducking.rs`); the clock holds at its anchor until the first audible sample left the output, at most 250 ms, then it runs on the host time until the audio takes over.
 - **Paths**: `crates/sq-core-audio/src/` (`ducking.rs`, `live_ducking.rs`, `silence_removal.rs`, `filler_words.rs`, `audio_gain.rs`, `audio_role.rs`), `crates/sq-audiofx/src/` (`realtime_audio_fx.rs`, `offline_audio_fx.rs`, `loudness.rs`, `role_chain.rs`, `presets.rs`), `crates/sq-audio-out/src/` (`output/`, `ring/`, `clock/`), `crates/sq-playback/src/audio/`, `crates/sq-export/src/core/loudness.rs`.
 - **Commands**: `cargo xtask check sq-core-audio`, `cargo xtask check sq-audiofx`, `cargo xtask check sq-audio-out`; before a merge also the crates that depend on them (`sq-playback`, `sq-export`, `sq-editor-session`).
 - **Open items**: `crates/sq-core-audio/NOTES.md` lists what is not ported yet.

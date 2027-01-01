@@ -22,7 +22,7 @@ Do them in that order. Correct first, then grade.
 
 - The **Color** panel (Window > Color) holds all grading controls.
 - The **Scopes** panel (Window > Scopes) shows measurements of the picture.
-- There is also a **Color Page**. Switch between the **Edit Page** and the **Color Page** with the page switch. The Color Page shows the Color panel, the **Sources** panel (your clips and their grade state), the **Steps** panel (for the Pro grade) and the Scopes together.
+- There is also a **Color Page**. Switch between the **Edit Page** and the **Color Page** with the page switch. Playback on both pages grades a clip at the size it has in the monitor; the paused picture and the export are graded at full size. The Color Page shows the Color panel, the **Sources** panel (your clips and their grade state), the **Steps** panel (for the Pro grade) and the Scopes together.
 
 Grading is stored as a **Color** effect on the clip, so it also shows up in Controls. Its **Adjust** button opens the grade on the Color Page.
 

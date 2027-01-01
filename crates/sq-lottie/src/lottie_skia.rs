@@ -170,7 +170,7 @@ fn load_images(root: &Value) -> HashMap<String, Pixmap> {
             Some(pm) => {
                 out.insert(id.to_owned(), pm);
             }
-            None => eprintln!("sq-lottie: image asset {id} is missing or not a PNG or JPEG, layer skipped"),
+            None => sq_os::errln!("sq-lottie: image asset {id} is missing or not a PNG or JPEG, layer skipped"),
         }
     }
     out
@@ -494,7 +494,7 @@ fn draw_content(cx: &Ctx, l: &Value, t: f64, world: Transform, alpha: f32, targe
 fn draw_text(cx: &Ctx, l: &Value, t: f64, world: Transform, alpha: f32, target: &mut Pixmap) {
     let Some(doc) = crate::lottie_text::document(l, cx.fonts, t) else { return };
     let Some((font, coords)) = cx.font.clone().or_else(|| crate::lottie_text::choose_font(&doc)) else {
-        eprintln!("sq-lottie: no font for text layer, skipped");
+        sq_os::errln!("sq-lottie: no font for text layer, skipped");
         return;
     };
     let Some(path) = crate::lottie_text::text_path(&doc, &font, &coords) else { return };
@@ -1105,7 +1105,9 @@ mod tests {
     fn text_layer_draws_glyph_outlines() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../Packages/SQText/Sources/SQText/Resources/Fonts/Families/anton/Anton-Regular.ttf");
-        let Some(font) = sq_text::glyph_raster::GlyphRasterFont::from_path(&path) else { return };
+        let Some(font) = sq_text::glyph_raster::GlyphRasterFont::from_path(&path) else {
+            sq_os::skip_test!("not checked: let Some(font) = sq_text::glyph_raster::GlyphRasterFont::from_path(&pa");
+        };
         let l = json!({"ty":5,"ind":1,"ip":0,"op":30,"ks":{"p":st(json!([10,80]))},
             "t":{"d":{"k":[{"s":{"s":60,"f":"F","t":"H","fc":[1,1,1],"j":0},"t":0}]}}});
         let mut d = doc(json!([l]));

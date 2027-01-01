@@ -984,6 +984,138 @@ fn the_text_block_eyedropper_samples_the_monitor_into_the_text_color() {
     assert_eq!(text_color(&rig.session), before, "one undo step");
 }
 
+const SHOWN: CGRect = CGRect { x: 20.0, y: 90.0, width: 420.0, height: 1600.0 };
+
+/// A Graphic with two texts: "Left" over the whole clip and "Right" from 1 s to 3 s with a Position key. Returns the
+/// clip and both layers; no layer is picked.
+fn two_texts_in_a_graphic() -> (EditorSession, Id, Id, Id) {
+    use sq_core_time::TimeRange;
+    use sq_text::text_generator::TextGenerator;
+    let mut s = session();
+    s.set_selection_follows_playhead(false);
+    let clip = s.add_graphics_clip(None, None, Time::seconds(5), Vec::new(), true).expect("graphic");
+    let (left, right) = (Id::from_u128(901), Id::from_u128(902));
+    let text = |id: Id, words: &str| {
+        let t = sq_text::text_template::TextTemplate::new("Title", words, sq_text::text_style::TextStyle::default());
+        sq_core_model::GraphicsLayer::text(id, TextGenerator::make_ref(&t, None).expect("generator"), words)
+    };
+    let (a, mut b) = (text(left, "Left"), text(right, "Right"));
+    b.range = Some(TimeRange::new(Time::seconds(1), Time::seconds(2)));
+    let key = sq_core_time::Keyframe::new(Id::from_u128(903), Time::seconds(2), sq_core_time::Vec2::new(40.0, 20.0));
+    b.animation.position.track.insert(key);
+    assert!(s.edit_graphics(clip, "Setup", None, |d| d.layers = vec![a, b]));
+    (s, clip, left, right)
+}
+
+fn item(s: &EditorSession, clip: Id, layer: Id) -> sq_core_model::GraphicsLayer {
+    let t = s.active_timeline().expect("sequence");
+    let c = t.tracks.iter().flat_map(|t| t.clips()).find(|c| c.id == clip).expect("the graphic");
+    c.graphics().and_then(|d| d.layer(layer)).expect("the text").clone()
+}
+
+fn item_text(s: &EditorSession, clip: Id, layer: Id) -> sq_text::text_template::TextTemplate {
+    let sq_core_model::GraphicsContent::Text { generator } = item(s, clip, layer).content else { panic!("a text") };
+    sq_text::text_generator::TextGenerator::decode(&generator).expect("decodes").0
+}
+
+fn show(host: &mut InspectorHost, rig: &mut crate::test_rig::Rig) {
+    host.sync(&rig.session);
+    host.layout(SHOWN, &mut rig.cx());
+}
+
+/// A click on a control of the Text block, whose top edge lies at panel y `top`.
+fn click_text(
+    host: &mut InspectorHost,
+    rig: &mut crate::test_rig::Rig,
+    control: &sq_inspector_ui::text::block_draw::Control,
+    top: f64,
+) {
+    use sq_inspector_ui::text::block_draw::Part;
+    let f = host.text_block.frame(&host.text_model, control, Part::Text).expect("the control is there");
+    let (x, y) = ((SHOWN.x + f.mid_x()) as f32, (SHOWN.y + top + f.mid_y()) as f32);
+    host.handle(&InputEvent::MouseDown { x, y, modifiers: InputModifiers::NONE }, &mut rig.cx());
+    host.handle(&InputEvent::MouseUp { x, y }, &mut rig.cx());
+}
+
+/// Words, font and weight of the text picked inside a Graphic are edited in Controls like those of a text clip: only that
+/// text changes, its time range and keys stay, and one undo takes one edit back.
+#[test]
+fn a_text_picked_in_a_graphic_edits_its_words_and_font_in_controls() {
+    use sq_draw::InputKey;
+    use sq_editor_session::GraphicLayerSelection;
+    use sq_inspector_ui::text::block_draw::{Control, Part};
+    use sq_uikit::controls_grid::ControlsGrid;
+    let (s, clip, left, right) = two_texts_in_a_graphic();
+    let mut rig = crate::test_rig::Rig::new(s);
+    let mut host = InspectorHost::new(real_audio());
+    show(&mut host, &mut rig);
+    assert!(!host.text_shown(), "the whole Graphic has no words of its own");
+    rig.session.set_graphic_layer_selection(Some(GraphicLayerSelection::new(clip, [right].into())));
+    show(&mut host, &mut rig);
+    assert!(host.text_shown(), "the picked text shows its words");
+    assert_eq!(host.text_block.text, "Right");
+    let before = (item(&rig.session, clip, left), item(&rig.session, clip, right));
+    // Below the Graphic header and the Layer row.
+    let top = host.sections_y() + ControlsGrid::HEADER_HEIGHT + ControlsGrid::ROW_HEIGHT;
+    click_text(&mut host, &mut rig, &Control::TextBox, top);
+    let z = InputEvent::KeyDown { key: InputKey::Character('Z'), modifiers: InputModifiers::NONE };
+    assert!(host.handle(&z, &mut rig.cx()), "the box takes the key");
+    assert!(item_text(&rig.session, clip, right).text.contains('Z'), "the word reached the picked text");
+    host.blur(&mut rig.cx());
+    show(&mut host, &mut rig);
+
+    click_text(&mut host, &mut rig, &Control::Weight, top);
+    let (rows, anchor) = host.take_menus().remove(0);
+    let weight = host.text_block.frame(&host.text_model, &Control::Weight, Part::Text).expect("weight");
+    assert!((anchor.y - (SHOWN.y + top + weight.y)).abs() < 1e-9, "the menu opens at its popup");
+    (rows.iter().find(|r| r.title == "Bold").and_then(|r| r.action.clone()).expect("Bold"))();
+    host.layout(SHOWN, &mut rig.cx());
+    host.on_change(Change::PROJECT, &mut rig.cx());
+    assert_eq!(item_text(&rig.session, clip, right).style.weight, sq_text::text_style::FontWeight::Bold);
+
+    let after = item(&rig.session, clip, right);
+    assert_eq!(item(&rig.session, clip, left), before.0, "the other text stays as it is");
+    assert_eq!((after.range, &after.animation), (before.1.range, &before.1.animation), "time and keys stay");
+    assert!(rig.session.undo());
+    let t = item_text(&rig.session, clip, right);
+    assert!(t.text.contains('Z') && t.style.weight != sq_text::text_style::FontWeight::Bold, "one step: the weight");
+    assert!(rig.session.undo());
+    assert_eq!(item(&rig.session, clip, right), before.1, "one step: the words");
+
+    // Another text takes the block over; a locked one keeps its words.
+    rig.session.set_graphic_layer_selection(Some(GraphicLayerSelection::new(clip, [left].into())));
+    show(&mut host, &mut rig);
+    assert_eq!(host.text_block.text, "Left");
+    assert!(rig.session.edit_graphics(clip, "Lock", None, |d| d.layers[0].is_locked = true));
+    show(&mut host, &mut rig);
+    click_text(&mut host, &mut rig, &Control::TextBox, top);
+    host.handle(&z, &mut rig.cx());
+    show(&mut host, &mut rig);
+    assert_eq!(item_text(&rig.session, clip, left).text, "Left");
+    assert_eq!(host.text_block.text, "Left", "a refused word does not stay in the box");
+}
+
+/// The Arrange icons act on the picked text of a Graphic too.
+#[test]
+fn arrange_in_controls_moves_the_text_picked_in_a_graphic() {
+    use sq_editor_session::GraphicLayerSelection;
+    use sq_text::text_align_to_frame::FrameAlignment;
+    let (s, clip, left, right) = two_texts_in_a_graphic();
+    let mut rig = crate::test_rig::Rig::new(s);
+    let mut host = InspectorHost::new(real_audio());
+    rig.session.set_graphic_layer_selection(Some(GraphicLayerSelection::new(clip, [left].into())));
+    show(&mut host, &mut rig);
+    let (l, r) = (item(&rig.session, clip, left), item(&rig.session, clip, right));
+    host.text_model.align_to_frame(FrameAlignment::Left);
+    host.on_change(Change::PROJECT, &mut rig.cx());
+    let now = item(&rig.session, clip, left);
+    assert!(
+        now.animation.position.value_at_local(Time::ZERO).x < l.animation.position.value_at_local(Time::ZERO).x - 100.0,
+        "it moved to the left edge"
+    );
+    assert_eq!(item(&rig.session, clip, right), r);
+}
+
 /// The Arrange and Animation parts of a text clip's Text block sit between the Controls rows (after Transform), draw inside
 /// the frame, and a press in one reaches the block (Swift `arrangeFrame`, `animationFrame`).
 #[test]

@@ -5,8 +5,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use sq_core_audio::TimelineCaptionEditsExt as _;
-use sq_core_edit::timeline_edits::{CopySpec, SlipKeyframes, TimelineEditsExt};
+use sq_core_edit::timeline_edits::SlipKeyframes;
 use sq_core_edit::timeline_fast_cut_storylines::FastCutStorylinesExt;
+use sq_core_edit::timeline_landing::{ClipMove, TimelineLandingExt as _};
 use sq_core_edit::timeline_magnetic::{MagneticExt, MagneticScope, MagneticStay};
 use sq_core_edit::timeline_magnetic_moves::{MagneticCopy, MagneticGesturesExt};
 use sq_core_edit::timeline_magnetic_ops::MagneticOpsExt;
@@ -580,7 +581,7 @@ impl FastCutEdit {
                         ..MagneticScope::default()
                     };
                     t.magnetic_edit(scope, ids, |w, src| {
-                        w.move_clip(*id, *to, *track, partners, None::<&CopySpec>, src).map(|_| ())
+                        w.move_groups(&[ClipMove { clip: *id, to: *to, track: *track, partners, copy: None }], src)
                     })
                 }
             }

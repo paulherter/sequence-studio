@@ -12,6 +12,8 @@ use ease::{EaseEvent, EasePopover};
 use sq_app_shell::{A11yAction, AppEvent, AppHost, HostCx};
 use sq_core_color::ColorMatchStatsExt;
 use sq_core_graphics::format_variants_view::VariantProperty;
+use sq_core_graphics::graphics_editing::GraphicsAlign;
+use sq_core_graphics::graphics_layer_projection::GraphicsItemProjectionExt;
 use sq_core_masks::stabilize_effect::{ClipEffectStabilizeExt, StabilizerMethod};
 use sq_core_masks::stabilizer::StabilizerOptions;
 use sq_core_model::{Clip, ClipEffect, ColorMatchReference, ColorMatchStats, EffectColor, Timeline, TrackKind};
@@ -35,11 +37,13 @@ use sq_inspector_ui::ec_draw::ModelMenu;
 use sq_inspector_ui::ec_draw::PromptRequest;
 use sq_inspector_ui::ec_draw::effect_controls_draw_panel::{ColorTarget, PanelEvent, RemoveKeys, SpeedAction};
 use sq_inspector_ui::ec_draw::effect_controls_draw_view::{EffectControlsDrawView, ViewEvent};
+use sq_inspector_ui::graphics::editor::GraphicsEditor;
 use sq_inspector_ui::graphics::template_slots_draw::TemplateEvent;
 use sq_inspector_ui::keyframes::key_tools_input::KeyToolPrompt;
 use sq_inspector_ui::text::block_draw::{BlockRequest, LookStatus, NameAsks, Part as TextPart, TextBlockDraw};
 use sq_inspector_ui::text::inspector_model::TextInspectorModel;
 use sq_inspector_ui::text::style_library::TextStyleLibrary;
+use sq_text::text_align_to_frame::FrameAlignment;
 use sq_uikit::controls_grid::{CGPoint, CGRect, CGSize};
 use sq_uikit::sqdialog_model::{SQDialogResponse, SQDialogRole};
 use sq_uikit::sqmenu_model::SQMenuItem;
@@ -147,9 +151,9 @@ pub struct InspectorHost {
     text_block: TextBlockDraw,
     /// Names the Text block asked for (Save as New Look, Rename, Save Animation); `take_dialogs` shows them.
     name_asks: NameAsks,
-    text_menus: Vec<(Vec<SQMenuItem>, CGRect)>,
-    /// A color well of the Text block asked for the picker (control, current color, anchor in block coordinates).
-    text_pick: Option<(sq_inspector_ui::text::block_draw::Control, EffectColor, CGRect)>,
+    text_menus: Vec<(Vec<SQMenuItem>, CGRect, TextPart)>,
+    /// A color well of the Text block asked for the picker (control, current color, anchor in the part's coordinates).
+    text_pick: Option<(sq_inspector_ui::text::block_draw::Control, EffectColor, CGRect, TextPart)>,
     /// A status line the Text block's eyedropper request wants shown.
     text_status: Option<&'static str>,
     controls: EffectControlsDrawView,
@@ -173,7 +177,7 @@ pub struct InspectorHost {
     /// the drag and the release keep that part's coordinates.
     slot_pressed: Option<(TextPart, f64)>,
     /// The session version of the selection the sections last showed (`None`: never).
-    shown: Option<(u64, u64)>,
+    shown: Option<(u64, u64, u64)>,
     deferred: Vec<SectionAction>,
     picks: Picks,
     answers: Rc<RefCell<Vec<Answer>>>,
@@ -350,7 +354,9 @@ impl InspectorHost {
         let corner = CGPoint::new(self.frame.x, self.frame.y + self.sections_y());
         // The Audio block's Preset and Loudness dropdowns and the template's menu (anchors in the sections' coordinates).
         menus.extend(self.sections.take_menus().into_iter().map(|r| (r.items, place(r.anchor, corner))));
-        menus.extend(std::mem::take(&mut self.text_menus).into_iter().map(|(items, a)| (items, place(a, corner))));
+        for (items, a, part) in std::mem::take(&mut self.text_menus) {
+            menus.push((items, place(a, self.text_origin(part))));
+        }
         let at = CGPoint::new(self.frame.x, self.frame.y);
         menus.extend(std::mem::take(&mut self.transition.menus).into_iter().map(|r| (r.items, place(r.anchor, at))));
         if let Some(m) = &mut self.multiband {
@@ -728,8 +734,8 @@ impl InspectorHost {
         if let Some(text) = self.text_status.take() {
             cx.events.push(AppEvent::Status(text.to_string()));
         }
-        if let Some((control, current, anchor)) = self.text_pick.take() {
-            open = Some((Wanted::Text(control), current, place(anchor, sections)));
+        if let Some((control, current, anchor, part)) = self.text_pick.take() {
+            open = Some((Wanted::Text(control), current, place(anchor, self.text_origin(part))));
         }
         for action in std::mem::take(&mut self.deferred) {
             match action {
@@ -999,9 +1005,25 @@ impl InspectorHost {
         self.route(cx);
     }
 
-    /// Whether the Text block is the leading section (a single text clip is selected).
+    /// Whether the Text block shows: for a single text clip, or for the one text picked inside a Graphic.
     fn text_shown(&self) -> bool {
-        self.sections.mode() == ClipSectionMode::Text
+        self.sections.text_top().is_some()
+    }
+
+    /// The dock point a part of the Text block starts at.
+    fn text_origin(&self, part: TextPart) -> CGPoint {
+        let slot = self.slot_frames().into_iter().find(|(p, _)| *p == part).map(|(_, f)| f.y);
+        CGPoint::new(self.frame.x, self.frame.y + slot.unwrap_or_else(|| self.text_y()))
+    }
+
+    /// Panel y of the leading Text part (points).
+    fn text_y(&self) -> f64 {
+        self.sections_y() + self.sections.text_top().unwrap_or(0.0)
+    }
+
+    /// Whether panel point `p` lies on the leading Text part (a Graphic has its own rows above it).
+    fn in_text(&self, p: CGPoint) -> bool {
+        self.text_shown() && p.y >= self.text_y()
     }
 
     /// The Text block's edits become section actions, its menus wait for `take_menus`, and its height (it changes with the
@@ -1015,9 +1037,9 @@ impl InspectorHost {
         self.sections.pump_text(&mut self.text_model, &mut self.text_block, &mut requests);
         for r in requests {
             match r {
-                BlockRequest::Menu { items, anchor, .. } => self.text_menus.push((items, anchor)),
-                BlockRequest::PickColor { control, current, anchor, .. } => {
-                    self.text_pick = Some((control, current, anchor));
+                BlockRequest::Menu { items, anchor, part } => self.text_menus.push((items, anchor, part)),
+                BlockRequest::PickColor { control, current, anchor, part } => {
+                    self.text_pick = Some((control, current, anchor, part));
                 }
                 BlockRequest::SampleColor(layer) => match &mut self.eyedropper {
                     Some((dropper, armed)) => {
@@ -1036,8 +1058,15 @@ impl InspectorHost {
         self.pump_text();
         let actions = self.sections.take_actions();
         if !actions.is_empty() {
+            // A text of a Graphic can refuse (locked): the block reads the stored words back.
+            if actions.iter().any(|a| matches!(a, SectionAction::UpdateText { layer: Some(_), .. })) {
+                self.shown = None;
+            }
             for action in route_sections(cx.session, actions) {
                 match action {
+                    SectionAction::AlignToFrame(a) if self.sections.text_item().is_some() => {
+                        align_picked_text(a, cx.session);
+                    }
                     SectionAction::AlignToFrame(a) => self.controls.model.align_text(a, cx.session),
                     SectionAction::GraphicItem { clip, layer } => {
                         let selection = layer.map(|l| GraphicLayerSelection { clip, layers: [l].into() });
@@ -1107,6 +1136,7 @@ impl InspectorHost {
         let paths = crate::gyroflow_host::path_of(session.media());
         if let Some(g) = &mut self.gyroflow {
             g.sync(&mut self.controls.model, &paths);
+            g.keep_project(session.project(), &paths);
         }
         for event in self.controls.model.take_events() {
             match event {
@@ -1279,6 +1309,7 @@ impl InspectorHost {
     fn text_space(&self, p: CGPoint) -> (TextPart, CGPoint) {
         match self.slot_pressed {
             Some((part, top)) => (part, CGPoint::new(p.x, p.y - top)),
+            None if self.text_shown() => (TextPart::Text, CGPoint::new(p.x, p.y - self.text_y())),
             None => (TextPart::Text, self.in_sections_space(p)),
         }
     }
@@ -1336,6 +1367,20 @@ fn control_looks(session: &EditorSession, store: &LookStore) -> ControlLooks {
     }
 }
 
+/// Arrange on the text picked inside a Graphic: to the frame, one undo step (the Graphics panel's own align).
+fn align_picked_text(a: FrameAlignment, session: &mut EditorSession) {
+    let edge = match a {
+        FrameAlignment::Left => GraphicsAlign::Left,
+        FrameAlignment::CenterHorizontally => GraphicsAlign::CenterX,
+        FrameAlignment::Right => GraphicsAlign::Right,
+        FrameAlignment::Top => GraphicsAlign::Top,
+        FrameAlignment::CenterVertically => GraphicsAlign::CenterY,
+        FrameAlignment::Bottom => GraphicsAlign::Bottom,
+    };
+    // Aligning makes no new items, so the editor's ids are never used.
+    GraphicsEditor::new(Box::new(KeyIds(0))).align(session, edge, true);
+}
+
 /// Runs the actions that need only the session and returns the rest, in order (Swift `ControlsHost.run`).
 pub fn route_sections(session: &mut EditorSession, actions: Vec<SectionAction>) -> Vec<SectionAction> {
     let mut rest = Vec::new();
@@ -1352,7 +1397,10 @@ pub fn route_sections(session: &mut EditorSession, actions: Vec<SectionAction>) 
             SectionAction::AudioLoudness { track, lufs } => {
                 session.set_track_loudness_target(track, lufs);
             }
-            SectionAction::UpdateText { clip, from, to, animations, old_animations, forcing, continues } => {
+            SectionAction::UpdateText { clip, layer: Some(layer), to, animations, continues, .. } => {
+                session.update_graphic_text(clip, layer, &to, Some(&animations), continues);
+            }
+            SectionAction::UpdateText { clip, from, to, animations, old_animations, forcing, continues, .. } => {
                 if session.selected_text_clips().is_empty() {
                     session.update_text_clip(clip, &to, Some(&animations), continues);
                 } else {
@@ -1415,7 +1463,11 @@ impl AppHost for InspectorHost {
                 })
                 .collect();
         }
-        let key = (session.version(Change::SELECTION), session.version(Change::PROJECT));
+        let key = (
+            session.version(Change::SELECTION),
+            session.version(Change::PROJECT),
+            session.graphic_layer_selection_version(),
+        );
         if self.shown == Some(key) {
             self.sections.set_layer_selection(session.graphic_layer_selection());
             return;
@@ -1449,7 +1501,17 @@ impl AppHost for InspectorHost {
             })
             .unwrap_or_default();
         self.sections.sync_presets(&stored);
-        if let (true, Some(c)) = (self.text_shown(), clip.as_ref()) {
+        self.sections.set_layer_selection(session.graphic_layer_selection());
+        // One picked text of a Graphic shows as a text clip does: its own words, style and animations.
+        let item = clip.as_ref().and_then(|c| {
+            let layer = self.sections.picked_item()?;
+            let text = c
+                .graphics_item_projection(layer)
+                .filter(|i| ClipSectionMode::resolve(Some(i)) == ClipSectionMode::Text)?;
+            Some((layer, text))
+        });
+        self.sections.set_text_item(item.as_ref().map(|i| i.0));
+        if let (true, Some(c)) = (self.text_shown(), item.as_ref().map(|i| &i.1).or(clip.as_ref())) {
             let frame = sq_inspector_ui::ec::animation::AnimationChoices::frame_size(session.display_format().as_ref());
             let kit = session.project().style_kit.clone();
             let mixed = std::collections::BTreeSet::new();
@@ -1463,7 +1525,6 @@ impl AppHost for InspectorHost {
             self.scrolled_for = shown_id;
             self.sections_scroll = 0.0; // another selection: the sections start at the top again
         }
-        self.sections.set_layer_selection(session.graphic_layer_selection());
     }
 
     fn layout(&mut self, frame: CGRect, cx: &mut HostCx) {
@@ -1536,7 +1597,8 @@ impl AppHost for InspectorHost {
         c.save_gstate();
         c.translate_by(0.0, self.sections_y());
         self.sections.draw(c, cx.ui);
-        if self.text_shown() {
+        if let Some(top) = self.sections.text_top() {
+            c.translate_by(0.0, top);
             self.text_block.theme = *t;
             self.text_block.draw(&self.text_model, c, TextPart::Text, cx.ui, cx.ui.now);
         }
@@ -1589,9 +1651,13 @@ impl AppHost for InspectorHost {
                 let p = self.local(x, y);
                 if in_sections(p) {
                     let q = self.in_sections_space(p);
-                    if self.text_shown() {
+                    if self.in_text(p) {
+                        let q = CGPoint::new(p.x, p.y - self.text_y());
                         self.text_block.mouse_down(&mut self.text_model, q, TextPart::Text, Some(1), None, cx.ui);
                     } else {
+                        if self.text_shown() {
+                            self.text_block.resign_focus(&mut self.text_model, cx.ui);
+                        }
                         self.sections.mouse_down(cx.ui, q, 1);
                     }
                     true
@@ -1609,8 +1675,9 @@ impl AppHost for InspectorHost {
                 }
             }
             InputEvent::MouseDragged { x, y, .. } => {
+                let at = self.in_sections_space(self.local(x, y));
                 let (_, p) = self.text_space(self.local(x, y));
-                self.sections.mouse_dragged(cx.ui, p, sq_draw::InputModifiers::NONE);
+                self.sections.mouse_dragged(cx.ui, at, sq_draw::InputModifiers::NONE);
                 if self.text_shown() {
                     let m = sq_draw::InputModifiers::NONE;
                     self.text_block.mouse_dragged(&mut self.text_model, p, m, None, cx.ui);
@@ -1619,9 +1686,10 @@ impl AppHost for InspectorHost {
                 false
             }
             InputEvent::MouseUp { x, y } => {
+                let at = self.in_sections_space(self.local(x, y));
                 let (part, p) = self.text_space(self.local(x, y));
                 self.slot_pressed = None;
-                self.sections.mouse_up(cx.ui, p);
+                self.sections.mouse_up(cx.ui, at);
                 if self.text_shown() {
                     self.text_block.mouse_up(&mut self.text_model, p, part, cx.ui);
                 }
@@ -1632,7 +1700,7 @@ impl AppHost for InspectorHost {
                 let p = self.local(x, y);
                 self.sections.mouse_moved(in_sections(p).then(|| self.in_sections_space(p)));
                 if self.text_shown() {
-                    let q = in_sections(p).then(|| self.in_sections_space(p));
+                    let q = (in_sections(p) && self.in_text(p)).then(|| CGPoint::new(p.x, p.y - self.text_y()));
                     self.text_block.mouse_moved(&self.text_model, q, TextPart::Text, cx.ui.now);
                     if q.is_none() {
                         let slot = self.slot_at(p);

@@ -3,8 +3,33 @@
 
 use crate::core::{ExportError, LoudnessMeasurement};
 use sq_audiofx::loudness::LoudnessMeter;
-use sq_media_ffmpeg::shim::decode_audio;
+use sq_core_time::Time;
+use sq_media_ffmpeg::shim::{Demux, decode_audio};
 use std::path::Path;
+
+/// Opens the finished file before it takes the place of an older one: it must hold a picture track of about `frames`
+/// pictures (a second may be missing at most, encoders differ in how they end).
+pub(super) fn check_video(path: &Path, frames: usize, frame_duration: Time) -> Result<(), ExportError> {
+    let file = Demux::open(path).map_err(|e| damaged(&e.to_string()))?;
+    let (found, second) = (file.packets().len(), frame_duration.timescale() / frame_duration.value().max(1) + 1);
+    if found == 0 || found as i64 + second < frames as i64 {
+        return Err(damaged(&format!("{found} of {frames} pictures")));
+    }
+    Ok(())
+}
+
+/// The finished audio file opens and holds a sound track.
+pub(super) fn check_audio(path: &Path) -> Result<(), ExportError> {
+    match sq_media_ffmpeg::shim::probe_audio(path) {
+        Ok(p) if p.audio.is_some() => Ok(()),
+        Ok(_) => Err(damaged("no sound track")),
+        Err(e) => Err(damaged(&e.to_string())),
+    }
+}
+
+fn damaged(why: &str) -> ExportError {
+    ExportError::WriterFailed(format!("the exported file is damaged: {why}"))
+}
 
 /// `None` when the file has no audio stream. The audio is read at 48 kHz, one or two channels (as the Mac verifier).
 pub fn measure_output_audio(path: &Path) -> Result<Option<LoudnessMeasurement>, ExportError> {

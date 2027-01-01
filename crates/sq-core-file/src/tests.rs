@@ -142,7 +142,7 @@ fn non_normalized_time_in_file_loads_normalized_and_round_trips() {
             Value::Object(o) => {
                 if o.len() == 2 && o.get("value") == Some(&json!(2)) && o.get("timescale") == Some(&json!(1)) {
                     *v = json!({"value": 4, "timescale": 2});
-                    return;
+                    return; // skip-ok: loop exit once the wanted state is reached, not a skip
                 }
                 o.values_mut().for_each(rewrite);
             }
@@ -1374,6 +1374,40 @@ fn new_effect_kinds_write_their_gate_version_and_round_trip_and_plain_projects_k
 }
 
 #[test]
+fn an_adjustment_layer_with_a_blur_and_extend_to_sequence_end_round_trips() {
+    use sq_core_model::GeneratorRef;
+    let mut p = sample();
+    replace_first(&mut p, |c| {
+        c.generator = Some(GeneratorRef { kind: "adjustment".into(), payload: Vec::new(), payload_version: 1 });
+        c.effects.push(effect("gaussianBlur"));
+        c.extends_to_end_store = Some(true);
+    });
+    let version = ProjectFile::written_version(&p);
+    assert!(version > 36, "the adjustment layer gates the file version");
+    round_trips(&p, version, "adjustment layer");
+    assert_eq!(first_clip(&decoded(&json_of(&p)).unwrap()).extends_to_end_store, Some(true));
+}
+
+#[test]
+fn an_adjustment_zoom_with_keyed_motion_scale_round_trips() {
+    use sq_core_model::GeneratorRef;
+    use sq_core_time::{Keyframe, Vec2};
+    let mut p = sample();
+    replace_first(&mut p, |c| {
+        c.generator = Some(GeneratorRef { kind: "adjustment".into(), payload: Vec::new(), payload_version: 1 });
+        c.animation.scale.track.insert(Keyframe::new(id(911), t(0, 1), Vec2::new(1.0, 1.0)));
+        c.animation.scale.track.insert(Keyframe::new(id(912), t(1, 2), Vec2::new(1.1, 1.1)));
+        c.animation.scale.track.insert(Keyframe::new(id(913), t(1, 1), Vec2::new(1.0, 1.0)));
+    });
+    let version = ProjectFile::written_version(&p);
+    assert!(version > 36, "the adjustment layer gates the file version");
+    round_trips(&p, version, "adjustment zoom");
+    let back = first_clip(&decoded(&json_of(&p)).unwrap());
+    assert_eq!(back.animation.scale.track.keys.len(), 3);
+    assert_eq!(back.animation.scale.value_at_local(t(1, 2)), Vec2::new(1.1, 1.1));
+}
+
+#[test]
 fn animation_zones_bump_to_v58_and_round_trip() {
     use sq_core_model::{AnimationZones, ZoneMiddle};
     let mut p = sample();
@@ -1778,4 +1812,40 @@ fn a_project_saved_on_windows_round_trips_between_systems_unchanged() {
     let back = ProjectFile::without_fixups().decode(&first, None).unwrap();
     assert_eq!(back.media[0].path, "C:/Media/clip one.mp4");
     assert_eq!(ProjectFile::without_fixups().encode(&back).unwrap(), first);
+}
+
+/// A file that is there but may not be read (a drive or folder without permission) is not called damaged.
+#[test]
+#[cfg(unix)]
+fn a_file_that_may_not_be_read_is_no_damaged_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new();
+    let pkg = dir.package();
+    let (pf, p) = (ProjectFile::without_fixups(), sample());
+    pf.write(&p, &pkg).unwrap();
+    let file = pkg.join("project.json");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&file).is_ok() {
+        return; // root reads everything
+    }
+    assert!(matches!(pf.read(&pkg), Err(ProjectFileError::Io(_))));
+    assert!(matches!(pf.read_salvaging(&pkg), Err(ProjectFileError::Io(_))));
+}
+
+/// A number that is none (NaN from a calculation) must not make the whole file unreadable.
+#[test]
+fn a_not_a_number_does_not_cost_the_project() {
+    let dir = TempDir::new();
+    let pkg = dir.package();
+    let pf = ProjectFile::without_fixups();
+    let mut p = sample();
+    for track in p.timelines.iter_mut().flat_map(|t| t.tracks.iter_mut()) {
+        let mut clips = track.clips().to_vec();
+        for c in &mut clips {
+            c.audio_gain_db = f64::NAN;
+        }
+        track.set_clips(clips);
+    }
+    pf.write(&p, &pkg).unwrap();
+    pf.read(&pkg).unwrap();
 }

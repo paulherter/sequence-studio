@@ -15,6 +15,7 @@ use super::progress::ProgressThrottle;
 pub use super::queue_state::ExportJobState;
 use super::queue_state::{JobEvent, StopReason, Worker};
 use super::settings::{CaptionMode, CoverImageFormat, ExportSettings, RangeSelection};
+use super::staging::StagedOutput;
 use super::traits::{AudioSource, ExportEncoding, ExportFrame, FrameSource};
 use sq_core_edit::cover_frame::CoverFrame;
 use sq_core_model::{PixelAspect, SequenceFormat, Timeline};
@@ -57,6 +58,9 @@ impl ExportSources {
         ExportSources { video, audio, captions: Vec::new() }
     }
 }
+
+/// The part of a job's progress that finishing missing analyses takes, when there are any.
+const PREPARE_SHARE: f64 = 0.5;
 
 /// Creates the sources of a job when it starts.
 pub type MakeSources = Arc<dyn Fn() -> Result<ExportSources, ExportError> + Send + Sync>;
@@ -263,6 +267,8 @@ pub struct ExportQueue {
 
 /// What a finished job hands back besides the video.
 struct JobOutput {
+    /// Where the finished file is.
+    url: PathBuf,
     captions: Vec<SrtCue>,
     loudness: Option<LoudnessReport>,
     cover: Option<Result<PathBuf, ExportError>>,
@@ -486,21 +492,34 @@ impl ExportQueue {
         let id = job.id;
         let mut src = (job.make_sources)()?;
         cancel.check()?;
+        // Missing analyses first, as the first half of the progress; nothing to finish leaves it all to the encoder.
+        let mut before = 0.0;
+        if settings.audio_only.is_none() {
+            src.video.prepare(cancel, &mut |p| {
+                before = PREPARE_SHARE;
+                self.set_progress(id, PREPARE_SHARE * p.clamp(0.0, 1.0));
+            })?;
+            cancel.check()?;
+        }
+        // An error, a cancel or a panic drops `staged`: the unfinished file goes, the one at `url` was never touched.
+        let staged = StagedOutput::new(url)?;
         let report = self.inner.encoder.export(
             src.video.as_mut(),
             src.audio.as_mut().map(|a| a.as_mut() as &mut dyn AudioSource),
             settings,
-            url,
+            staged.path(),
             cancel,
-            &mut |p| self.set_progress(id, p),
+            &mut |p| self.set_progress(id, before + (1.0 - before) * p),
         )?;
+        let url = staged.commit()?;
         // The video is finished; a cover problem never deletes it.
-        let cover = settings.cover_image.map(|format| self.write_cover(src.video.as_mut(), settings, format, url));
-        Ok(JobOutput { captions: src.captions, loudness: report, cover })
+        let cover = settings.cover_image.map(|format| self.write_cover(src.video.as_mut(), settings, format, &url));
+        Ok(JobOutput { url, captions: src.captions, loudness: report, cover })
     }
 
-    fn finish_ok(&self, job: &ExportJob, url: &Path, done: JobOutput) {
+    fn finish_ok(&self, job: &ExportJob, reserved: &Path, done: JobOutput) {
         let id = job.id;
+        let url = done.url;
         if let Some(report) = done.loudness {
             self.update(id, |s| s.loudness = Some(report));
         }
@@ -518,21 +537,16 @@ impl ExportQueue {
             }
         }
         // A finished file is on disk, where `unique_url` sees it; keeping it reserved would make Replace pick " 2".
-        unreserve(&mut lock(&self.inner.state).reserved, url, job.settings.captions.sidecar_extension());
-        let url = url.to_path_buf();
+        unreserve(&mut lock(&self.inner.state).reserved, reserved, job.settings.captions.sidecar_extension());
         self.update(id, |s| {
             s.progress = 1.0;
+            s.output_url.clone_from(&url);
             Self::apply(s, JobEvent::Finish(url));
         });
     }
 
     fn finish_err(&self, job: &ExportJob, url: &Path, e: &ExportError, stop: Option<StopReason>) {
         let id = job.id;
-        if url.is_dir() {
-            let _ = std::fs::remove_dir_all(url);
-        } else {
-            let _ = std::fs::remove_file(url);
-        }
         unreserve(&mut lock(&self.inner.state).reserved, url, job.settings.captions.sidecar_extension());
         let folder = url.parent().map(Path::to_path_buf).unwrap_or_default();
         let free = (self.inner.free_space_probe)(&folder);

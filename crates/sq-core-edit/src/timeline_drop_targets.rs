@@ -3,7 +3,10 @@
 //! mirrored audio track A(n) for V(n). One rule for Finder drops, Project-panel drops and the drop ghost.
 
 use sq_core_model::{Timeline, Track, TrackKind};
-use sq_core_time::{Id, IdSource};
+use sq_core_time::{Id, IdSource, TimeRange};
+
+use crate::timeline_landing::TimelineLandingExt as _;
+use crate::timeline_magnetic_ops::MagneticOpsExt as _;
 
 /// The tracks one dropped item goes to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -28,6 +31,9 @@ pub trait TimelineDropTargetsExt {
     ///   in `new_audio_ordinal`. Audio-only items dropped on an audio track stay on that track.
     /// - Without any video track the audio falls back to the targeted or first audio track.
     fn drop_targets(&self, pointer: Option<Id>, has_video: bool, has_audio: bool) -> DropTargets;
+    /// `drop_targets` for an overwrite of `range`: the sound of a picture takes the next free audio track where its own
+    /// holds something the picture does not replace.
+    fn drop_targets_in(&self, pointer: Option<Id>, has_video: bool, has_audio: bool, range: TimeRange) -> DropTargets;
     /// Appends audio tracks until one with `ordinal` exists; returns its id.
     fn ensure_audio_track(&mut self, ordinal: usize, ids: &mut dyn IdSource) -> Id;
 }
@@ -75,6 +81,21 @@ impl TimelineDropTargetsExt for Timeline {
                 if out.audio.is_none() {
                     out.new_audio_ordinal = Some(0);
                 }
+            }
+        }
+        out
+    }
+
+    fn drop_targets_in(&self, pointer: Option<Id>, has_video: bool, has_audio: bool, range: TimeRange) -> DropTargets {
+        let mut out = self.drop_targets(pointer, has_video, has_audio);
+        // Fast Cut has its own rules (the main track makes room, the rest attaches).
+        if self.is_fast_cut() || !has_video {
+            return out;
+        }
+        if let Some(a) = out.audio {
+            out.audio = self.track_beside(out.video, a, range);
+            if out.audio.is_none() {
+                out.new_audio_ordinal = Some(self.tracks.iter().filter(|t| t.kind == TrackKind::Audio).count());
             }
         }
         out

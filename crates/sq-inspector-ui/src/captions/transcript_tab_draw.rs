@@ -720,7 +720,7 @@ impl TranscriptTabDraw {
             let (weak, id) = (Rc::downgrade(model), id.clone());
             item.action = Some(Rc::new(move || {
                 if let Some(m) = weak.upgrade() {
-                    m.borrow_mut().set_language(&id);
+                    m.borrow_mut().choose_language(&id);
                 }
             }));
             items.push(item);

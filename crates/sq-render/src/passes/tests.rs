@@ -22,7 +22,7 @@ fn gpu() -> Option<Arc<Gpu>> {
     GPU.get_or_init(|| match Gpu::new() {
         Ok(g) => Some(g),
         Err(e) => {
-            eprintln!("skipping GPU tests: {e}");
+            sq_os::errln!("skipping GPU tests: {e}");
             None
         }
     })
@@ -163,7 +163,9 @@ fn from_words_splits_the_gpu_buffer() {
 
 #[test]
 fn premultiply_matches_the_cpu_within_one_step() -> R<()> {
-    let Some(gpu) = gpu() else { return Ok(()) };
+    let Some(gpu) = gpu() else {
+        sq_os::skip_test_ok!("no GPU adapter");
+    };
     let (w, h) = (16u32, 8u32);
     let src: Vec<f32> = (0..w * h * 4).map(|i| ((i * 37) % 101) as f32 / 100.0).collect();
     let input = gpu.texture(w, h, PixelFormat::Rgba32Float);
@@ -184,7 +186,9 @@ fn premultiply_matches_the_cpu_within_one_step() -> R<()> {
 
 #[test]
 fn blur_keeps_a_flat_image_flat() -> R<()> {
-    let Some(gpu) = gpu() else { return Ok(()) };
+    let Some(gpu) = gpu() else {
+        sq_os::skip_test_ok!("no GPU adapter");
+    };
     let (w, h) = (48u32, 32u32);
     let a = gpu.texture(w, h, PixelFormat::Rgba32Float);
     let b = gpu.texture(w, h, PixelFormat::Rgba32Float);
@@ -201,7 +205,9 @@ fn blur_keeps_a_flat_image_flat() -> R<()> {
 /// Exact counters: the GPU scopes against the CPU binning of the same pixels (palette colors sit inside their bins).
 #[test]
 fn gpu_scope_counters_equal_the_cpu_binning() -> R<()> {
-    let Some(gpu) = gpu() else { return Ok(()) };
+    let Some(gpu) = gpu() else {
+        sq_os::skip_test_ok!("no GPU adapter");
+    };
     let layout = ScopeLayout { waveform_width: 64, waveform_levels: 32, vectorscope_size: 32 };
     let (w, h) = (96u32, 24u32);
     let palette =
@@ -253,7 +259,9 @@ fn gpu_scope_counters_equal_the_cpu_binning() -> R<()> {
 /// writes `reference-graph-<backend>.png` for the cross-backend compare.
 #[test]
 fn reference_graph_renders() -> R<()> {
-    let Some(gpu) = gpu() else { return Ok(()) };
+    let Some(gpu) = gpu() else {
+        sq_os::skip_test_ok!("no GPU adapter");
+    };
     let image = reference_graph::render(&gpu)?;
     assert_eq!(image.len(), (WIDTH * HEIGHT * 4) as usize);
     let (filters, families) = image.split_at((WIDTH * reference_graph::GRAPH_HEIGHT * 4) as usize);
@@ -266,4 +274,20 @@ fn reference_graph_renders() -> R<()> {
         std::fs::write(name, png_encode(&image, WIDTH as usize, HEIGHT as usize))?;
     }
     Ok(())
+}
+
+#[test]
+fn a_released_scratch_texture_is_reused_by_the_next_one() {
+    let Some(gpu) = gpu() else {
+        sq_os::skip_test!("no GPU adapter");
+    };
+    let mut scratch = super::kernels::Scratch::new(&gpu);
+    let mark = scratch.mark();
+    let a = scratch.image(64, 32);
+    let kept = scratch.image(64, 32);
+    scratch.release_since(mark, Some(&kept));
+    assert_eq!(scratch.mark(), mark + 1, "only the kept texture is still held");
+    let again = scratch.image(64, 32);
+    assert!(again.texture() == a.texture(), "the released texture came back from the pool");
+    assert!(again.texture() != kept.texture());
 }

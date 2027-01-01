@@ -9,23 +9,20 @@ use crate::analysis_links::matte_tint::MatteTint;
 use crate::picture::fit_size;
 use sq_app_shell::{AppHost, HostCx};
 use sq_core_model::EffectParamKind;
-use sq_core_time::{Time, Vec2};
+use sq_core_time::Time;
 use sq_draw::monitor::monitor_footer::ScrubHit;
 use sq_draw::{A11y, Canvas, DrawTheme, InputEvent, InputKey, InputModifiers};
 use sq_draw_monitor::monitor_panel::{MonitorPanel, PanelEvent};
 use sq_draw_monitor::monitor_panel_model::MonitorEvent;
 use sq_draw_monitor::point_param_handles::{PointHandle, PointHandleMapping};
 use sq_draw_monitor::program_context_menu::ProgramMenuState;
-use sq_draw_monitor::text_hit_test::TextHitTest;
 use sq_draw_monitor::transform_overlay::OverlayEvent;
 use sq_editor_session::EffectSection;
 use sq_editor_session::es01_session_core::MaskToolMode;
 use sq_editor_session::{Change, EditorSession};
 use sq_inspector_ui::ec::effect_controls_model::core::EffectControlsModel;
 use sq_inspector_ui::ec::effect_controls_model::property::EffectProperty;
-use sq_inspector_ui::graphics::editor::GraphicsEditor;
 use sq_uikit::controls_grid::{CGPoint, CGRect, CGSize};
-use std::collections::BTreeSet;
 
 /// What the host could not do alone (menus, drags, tools that place text and shapes, engine and format choices).
 #[derive(Clone, Debug)]
@@ -64,6 +61,10 @@ pub struct MonitorHost {
     text_resize: Option<TextResize>,
     /// What the on-canvas text field edits (Swift `MonitorTextHost.editing`).
     text_editing: Option<Box<text_edit::Editing>>,
+    /// A text was to open for typing and did not (or was closed under the user): keys go nowhere, see `keeps_key`.
+    typing_refused: bool,
+    /// The status line about it, once.
+    typing_notice: bool,
     /// The eyedropper's loupe and the pointer (points) while picking over the picture, and the card it may cover.
     loupe: Option<(sq_draw_monitor::color_loupe::ColorLoupe, CGPoint)>,
     bounds: CGRect,
@@ -91,6 +92,7 @@ impl MonitorHost {
         panel.model.wired.full_screen = true;
         panel.wiring.type_tool = true;
         panel.wiring.text_double_click = true;
+        panel.graphic_on_top = Some(pick::graphic_on_top);
         panel.captions = Some(Box::new(captions::CaptionPicks::default()));
         let layers = MonitorHost::wire_layer_overlay(&mut panel);
         MonitorHost {
@@ -109,6 +111,8 @@ impl MonitorHost {
             overlay_gesture: None,
             text_resize: None,
             text_editing: None,
+            typing_refused: false,
+            typing_notice: false,
             loupe: None,
             bounds: CGRect::default(),
             mask_gesture_clip: None,
@@ -187,33 +191,6 @@ impl MonitorHost {
         let model = self.panel.model.take_events();
         self.deferred.extend(route_monitor(session, panel, model));
         self.route_zoom_edit(session);
-    }
-}
-
-/// Select tool click on the Program picture: a Graphic's text layer above the topmost clip selects that Graphic and the
-/// layer, else the topmost clip under the pointer (Swift `onPickClip` and `pickGraphicText`).
-pub fn pick_clip(session: &mut EditorSession, editor: Option<&mut GraphicsEditor>, p: Vec2) {
-    let Some(timeline) = session.display_timeline() else { return };
-    let picked = TextHitTest::topmost_visual_clip(
-        p,
-        &timeline,
-        session.project(),
-        session.playhead(),
-        session.active_variant_id(),
-        &|_| true,
-    );
-    let track = picked.and_then(|id| timeline.tracks.iter().position(|t| t.clips().iter().any(|c| c.id == id)));
-    if let Some(editor) = editor
-        && let Some(hit) = editor.text_layer_hit(session, p)
-        && TextHitTest::hit_wins(hit.track_index, track, &timeline.tracks)
-    {
-        session.select(BTreeSet::from([hit.clip]), BTreeSet::new());
-        editor.sync(session);
-        editor.select(session, BTreeSet::from([hit.layer]));
-        return;
-    }
-    if let Some(id) = picked {
-        session.select(BTreeSet::from([id]), BTreeSet::new());
     }
 }
 
@@ -590,6 +567,8 @@ mod captions;
 pub mod create_tool;
 mod layer_bridge;
 mod overlay_edits;
+mod pick;
+pub use pick::pick_clip;
 mod step_window;
 mod text_edit;
 mod zoom_edit;

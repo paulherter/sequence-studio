@@ -153,6 +153,9 @@ impl ProgramEngine for HandleProgramEngine {
             playback: proxy_use.playback,
         });
     }
+    fn set_proxy_playback_media(&mut self, ids: &BTreeSet<Id>) {
+        self.handle.set_proxy_playback_media(ids.iter().copied().collect::<HashSet<Id>>());
+    }
     fn proxies_changed(&mut self, ids: &BTreeSet<Id>) {
         self.handle.proxies_changed(ids.iter().copied().collect::<HashSet<Id>>());
     }
@@ -199,7 +202,13 @@ impl ProgramEngine for HandleProgramEngine {
     }
     fn play_counts(&self) -> crate::PlayCounts {
         let s = self.handle.status();
-        crate::PlayCounts { shown: s.shown_frames, skipped: s.skipped_frames, late: s.late_frames, run: s.run, clock_running: s.clock_running }
+        crate::PlayCounts {
+            shown: s.shown_frames,
+            skipped: s.skipped_frames,
+            late: s.late_frames,
+            run: s.run,
+            clock_running: s.clock_running,
+        }
     }
     // Swift: PlaybackEngine+ProgramEngine.swift:9
     // shortcut: `PlayStats` keeps no scrub-latency summary yet, upgrade when it does.

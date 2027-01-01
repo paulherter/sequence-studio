@@ -30,6 +30,7 @@ fn preset(kind: PresetKind) -> PresetItem {
         payload: Vec::new(),
         payload_version: 1,
         pack: None,
+        folder: None,
     }
 }
 
@@ -60,6 +61,37 @@ fn a_plain_text_template_places_a_text_clip_in_one_undo_step() {
     assert_eq!(before, Some(1));
     s.undo();
     assert_eq!(s.active_timeline().map(|t| t.tracks.iter().map(|t| t.clips().len()).sum::<usize>()), Some(0));
+}
+
+/// Texts from the Library gather in one Graphic: the first makes it, the next ones join it from the playhead on, each as
+/// one undo step.
+#[test]
+fn texts_from_the_library_join_the_graphic_under_the_playhead() {
+    let mut s = session();
+    let templates = [entry(TEXT_ID, false, None)];
+    let apply = |s: &mut EditorSession, at: i64| {
+        s.seek(Time::new(at, 1));
+        route_library(s, &templates, ApplyMode::Absolute, vec![request(TEXT_ID)], Vec::new());
+    };
+    apply(&mut s, 0);
+    apply(&mut s, 0);
+    apply(&mut s, 2);
+    let clips = |s: &EditorSession| -> Vec<sq_core_model::Clip> {
+        s.active_timeline().into_iter().flat_map(|t| t.tracks.iter().flat_map(|t| t.clips().to_vec())).collect()
+    };
+    let all = clips(&s);
+    assert_eq!(all.len(), 1, "one layer in the timeline");
+    let starts = |c: &sq_core_model::Clip| -> Vec<Option<Time>> {
+        c.graphics().map(|d| d.layers.iter().map(|l| l.range.map(|r| r.start)).collect()).unwrap_or_default()
+    };
+    assert_eq!(starts(&all[0]), [None, None, Some(s.playhead())]);
+    let picked = s.graphic_layer_selection().expect("the new text is picked");
+    assert_eq!(picked.layers.iter().next(), all[0].graphics().and_then(|d| d.layers.last()).map(|l| &l.id));
+    s.undo();
+    assert_eq!(starts(&clips(&s)[0]).len(), 2, "one text less");
+    // Past the Graphic there is none to join.
+    apply(&mut s, 20);
+    assert_eq!(clips(&s).len(), 2);
 }
 
 #[test]

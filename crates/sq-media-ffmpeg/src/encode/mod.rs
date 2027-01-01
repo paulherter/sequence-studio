@@ -9,7 +9,10 @@ mod options;
 mod raw;
 
 pub use candidates::{Candidates, Platform, candidates, first_available};
-pub use caps::{EncoderCaps, Missing, Probe, ProbeKind, ProbeState, Wish, cached, caps_of, finish_warm_up, missing, probe, warm_up};
+pub use caps::{
+    EncoderCaps, Missing, Probe, ProbeKind, ProbeState, Wish, answered, cached, caps_of, finish_warm_up, missing,
+    probe, warm_up,
+};
 pub use encoder::{ENCODER_NOT_FOUND, EncodeConfig, Encoder, PixelLayout, StillCodec, Tags, VideoFacts, write_still};
 pub use options::{H264Profile, VideoRequest, option_lines, private_options, quantizer};
 
@@ -73,7 +76,7 @@ mod tests {
         };
         let mut e = Encoder::open(&cfg).expect("a ProRes encoder");
         let name = e.video_name();
-        println!("prores {prores} encoder opened: {name}");
+        sq_os::outln!("prores {prores} encoder opened: {name}");
         assert!(name == "prores_videotoolbox" || name == "prores_ks", "{name}");
         let frame: Vec<u8> = (0..w * h * 4).map(|i| (i % 251) as u8).collect();
         for i in 0..10 {
@@ -121,14 +124,14 @@ mod tests {
     #[test]
     fn exported_patches_match_the_rec709_limited_range_matrix() {
         if !crate::shim::AVAILABLE {
-            return;
+            sq_os::skip_test!("not checked: the FFmpeg shim is not linked");
         }
         let tool = std::env::var_os("SQ_FFMPEG")
             .map(|r| std::path::PathBuf::from(r).join("bin").join("ffmpeg"))
             .filter(|p| p.exists() || p.with_extension("exe").exists())
             .unwrap_or_else(|| "ffmpeg".into());
         if !std::process::Command::new(&tool).arg("-version").output().is_ok_and(|o| o.status.success()) {
-            return;
+            sq_os::skip_test!("not checked: if !std::process::Command::new(&tool).arg(-version).output().is_ok_and");
         }
         let colors: [[u8; 3]; 16] = [
             [0, 0, 0],
@@ -196,7 +199,7 @@ mod tests {
                     f64::from(yuv[w * h + w * h / 4 + (cy / 2) * (w / 2) + cx / 2]),
                 ];
                 let want = expected_ycbcr(*c);
-                eprintln!("{name} {c:?}: got {got:?} want {want:.1?}");
+                sq_os::errln!("{name} {c:?}: got {got:?} want {want:.1?}");
                 for k in 0..3 {
                     assert!(
                         (got[k] - want[k]).abs() <= 1.5,

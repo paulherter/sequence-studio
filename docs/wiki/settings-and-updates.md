@@ -22,7 +22,7 @@ Open Settings with Command-comma (Windows and Linux: Ctrl+comma). There are six 
 
 ### Playback
 
-Preview Quality (Auto starts at full quality, and at half resolution on weaker computers: 8 GB of memory or less, 4 cores or fewer, or an Intel Mac; if playback stays late for about two seconds, Auto drops one step for the rest of the session. A sequence's own Preview Quality in Sequence Settings replaces this while it is open. Export always uses full quality), Frame Cache, Background Work (make proxies while you edit), Preroll and Postroll, Audio Output, Audio Scrubbing, and Dropped Frames (an amber dot in the Program monitor).
+Preview Quality (Auto starts at full quality, and at half resolution on weaker computers: 8 GB of memory or less, 4 cores or fewer, or an Intel Mac; if playback stays late, Auto goes down one step, and back up once playback has been even for a while. A sequence's own Preview Quality in Sequence Settings replaces this while it is open. Export always uses full quality), Frame Cache, Background Work (make proxies while you edit), Preroll and Postroll, Audio Output, Audio Scrubbing, and Dropped Frames (an amber dot in the Program monitor).
 
 ### Editing
 
@@ -36,7 +36,7 @@ De-Click, Live Ducking, Duck Preset and Duck Timing, Crossfade kind and length, 
 
 ### Media
 
-What to do with files outside the project (Ask, Copy, Move or Leave), project folder watching, Library folders, cache folder and size, Delete Cache, Scratch Folder, "Use proxies when exporting" (off by default), and the Projects Folder (default: Movies/Sequence Studio on the Mac, Videos/Sequence Studio on Windows and Linux).
+What to do with files outside the project (Leave in place is the default; or Ask, Copy or Move), project folder watching, Library folders, cache folder and size, Delete Cache, Scratch Folder, "Use proxies when exporting" (off by default), and the Projects Folder (default: Movies/Sequence Studio on the Mac, Videos/Sequence Studio on Windows and Linux).
 
 The settings search has a **Clear Search** button. A storage folder you chose that no longer exists is marked "(missing)".
 
@@ -46,7 +46,7 @@ Edit API (see below).
 
 ### Updates
 
-Sequence Studio checks for a new version at launch if you leave "Check for a newer version at launch" on. It asks one address for the newest version number. Nothing else is sent.
+Choose **Help > Check for Updates…** to look for a new version. The app asks one address for the newest version number. Nothing else is sent. The setting "Check for a newer version at launch" has no effect yet, so check by hand from time to time.
 
 #### Stable and Nightly
 
@@ -54,13 +54,15 @@ Settings > General > Update Channel picks which builds the update check follows.
 
 When you pick Nightly, a dialog says "Nightly builds can break projects. Back up your projects before you switch." Choose Switch to Nightly to go on, or Cancel to stay on Stable. Switching back to Stable needs no question. The check then asks the other address, and a Nightly version compares by its date, so a newer nightly counts as an update, and the release of the same number counts as newer than its nightlies.
 
-To check by hand, choose Help > Check for Updates…. You will see one of:
+After Help > Check for Updates… you will see one of:
 
 - "Sequence Studio X is the newest version."
-- "Version X is available", with Download and Later. Download opens the page for your system (a .dmg on the Mac, an .exe installer on Windows, an .AppImage on Linux).
+- "Version X is available", with Download and Later. From version 0.3.0 on, Download loads the new version inside the app and checks it. Then "Version X is ready" offers **Restart to Update**, or **Later** to install it when you quit. If your project has unsaved changes, you are asked first. Where the app cannot update itself, Download opens the file for your system in your browser (a .dmg on the Mac, an .exe installer on Windows, an .AppImage on Linux).
 - "The update information could not be read. Check your connection and try again later."
 
-On Windows you update by downloading and running the new installer; it shows "Update Sequence Studio" and keeps your settings. On Linux you download the new AppImage and run it in place of the old one. On the Mac you replace the app in Applications.
+The download is checked against the published checksum and our signature before it is installed. A file that does not match is deleted, and "The update did not finish" says why.
+
+Version 0.2.1 and older cannot install updates themselves; their Download button opens the file in your browser. On Windows you then update by downloading and running the new installer; it shows "Update Sequence Studio" and keeps your settings. On Linux you download the new AppImage and run it in place of the old one. On the Mac you replace the app in Applications.
 
 ### Feedback and logs
 
@@ -76,11 +78,10 @@ The Edit API lets scripts and AI tools on your own computer edit the open projec
 1. Open Settings > Advanced.
 2. Turn on "Allow local tools to edit the open project".
 
-Only programs on your own computer can connect (the local loopback address, localhost), with a key that changes every launch. Each agent edit is one undo step, shown as "Agent: …". The default port is 19790. Most people never need this.
+Only programs on your own computer can connect (the local loopback address, localhost), with a key that changes every launch. Each agent edit is one undo step, shown as "Agent: …". Scripts can also read frames, captions and audio levels, place texts, captions, effects and transitions, and start an export. While you hold the mouse button on something, their edits wait. The default port is 19790. Most people never need this.
 
 ### Not sure yet
 
-- There are no release channels (such as beta) in the app, so this page does not describe any.
 - Whether every crash on Windows and Linux leaves a report. An abort that the app raises itself on Windows does not.
 
 Related: [Getting Started](getting-started.md), [Audio](audio.md), [Shortcuts](shortcuts.md), [Troubleshooting](troubleshooting.md)
@@ -89,7 +90,7 @@ Related: [Getting Started](getting-started.md), [Audio](audio.md), [Shortcuts](s
 
 - **Model and storage**: `AppSettings` (`crates/sq-editor-session/src/es10_workspace/settings.rs`) holds General, Playback and Editing fields such as `autosave_interval`, `offer_recovery`, `check_for_updates`, `update_channel`, `onboarding_seen`, `default_quality`. It is stored through the typed `UiDefaults` mirror; a flag is the integer 0 or 1, a list of numbers is comma-separated text, a list of paths is one path per line. Cache, proxy, scratch and projects folders are resolved in `storage.rs` of the same folder.
 - **Settings window**: `crates/sq-draw-shell/src/shell_preferences.rs` builds the pages as `ShellForm` rows in a dialog with a sidebar. Stores outside `AppSettings` (language, size, transition defaults, audio role defaults, De-Click, ducking, meter response, fade shape, media defaults, card import) travel in `Extras`; the host applies what it reads from `ShellEvent::SettingsChanged`. What the host knows (output devices, the effect defaults library) comes in `PreferencesHost`; a row whose reader the host lacks is left out. `shell_settings.rs` is the shell's read and write side of the store.
-- **Updates**: `UpdateCheck` in `sq-editor-session/src/es10_workspace/update.rs`. The address is `SQ_UPDATE_URL`, else the `sq.updateFeedURL` default, else the address of the chosen `ReleaseChannel` (Stable: the GitHub releases API of the public repository; Nightly: `nightly.json` of the release tagged `nightly`); an empty address turns the check off and nothing touches the network. The answer is either `{"version", "url", "notes"}` or a GitHub release (`tag_name`, `html_url`, `body`, `assets`). The result is an `UpdateOutcome` (`NotConfigured`, `UpToDate`, `Available`, `Failed`). A release counts only with a numeric version and an `https://` download address. Versions compare as dotted numbers, ignoring a leading `v`, a stage word after a space and a suffix after `-` or `+`; with equal numbers a `-nightly.<date>` version is older than the plain release and a later date is newer. The build's own channel is the compile-time `SQ_CHANNEL` (`ReleaseChannel::build`, Stable when unset); the choice is stored as `sq.updates.channel`. The shell reaches it through `ShellFlow::CheckForUpdates` (`shell_flows.rs`) and `ShellHost::update_feed`.
+- **Updates**: `UpdateCheck` in `sq-editor-session/src/es10_workspace/update.rs`. The address is `SQ_UPDATE_URL`, else the `sq.updateFeedURL` default, else the address of the chosen `ReleaseChannel` (Stable: the GitHub releases API of the public repository; Nightly: `nightly.json` of the release tagged `nightly`); an empty address turns the check off and nothing touches the network. The answer is either `{"version", "url", "notes"}` or a GitHub release (`tag_name`, `html_url`, `body`, `assets`). The result is an `UpdateOutcome` (`NotConfigured`, `UpToDate`, `Available`, `Failed`). A release counts only with a numeric version and an `https://` download address. Versions compare as dotted numbers, ignoring a leading `v`, a stage word after a space and a suffix after `-` or `+`; with equal numbers a `-nightly.<date>` version is older than the plain release and a later date is newer. The build's own channel is the compile-time `SQ_CHANNEL` (`ReleaseChannel::build`, Stable when unset); the choice is stored as `sq.updates.channel`. The in-app install is `update_flow.rs` (the state machine, the SHA-256 and ed25519 checks) with `crates/sq-platform/src/app_update` (download and replace per system) and `crates/sq-draw-shell/src/shell_update.rs` (the dialogs). It needs the asset's digest and a `<asset>.sig` file in the release; without them only the link is offered. The shell reaches it through `ShellFlow::CheckForUpdates` (`shell_flows.rs`) and `ShellHost::update_feed`.
 - **Edit API**: the server and its protocol are in `crates/sq-edit-api` (router, HTTP, transactions, diffs, project state, time limits; a network server and a Winsock server). The host side is `crates/sq-app-hosts/src/edit_api_host.rs`: every call is a message to the UI thread answered through a channel. The Advanced page (`shell_edit_api.rs`) shows only when the host provides an `edit_api`.
 - **Support entries and reminder rules**: `crates/sq-core-project/src/support_policy.rs`, pure functions with dates and links injected.
 - **Tests**: `crates/sq-editor-session/src/es10_workspace/tests/settings.rs` (settings and the update address), tests in `edit_api_host.rs`, and `sq-draw-shell` tests.

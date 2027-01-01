@@ -265,7 +265,9 @@ mod tests {
     /// Runs in a child process only: installs the filter and writes through a null pointer.
     #[test]
     fn child_faults_on_purpose() {
-        let Ok(dir) = std::env::var(CHILD) else { return };
+        let Ok(dir) = std::env::var(CHILD) else {
+            return;
+        }; // skip-ok: child half of a crash test
         let dir = std::path::PathBuf::from(dir);
         let log = dir.join("sq.log");
         let _ = std::fs::write(&log, "1 INFO start\r\n2 INFO opened C:\\Users\\zoe\\film.sqproj\r\n");
@@ -283,7 +285,9 @@ mod tests {
     /// Runs in a child process only: installs the handlers and calls the C runtime's `abort`.
     #[test]
     fn child_aborts_on_purpose() {
-        let Ok(dir) = std::env::var(CHILD) else { return };
+        let Ok(dir) = std::env::var(CHILD) else {
+            return;
+        }; // skip-ok: child half of a crash test
         let dir = std::path::PathBuf::from(dir);
         let log = dir.join("sq.log");
         let _ = std::fs::write(&log, "1 INFO start\r\n");
@@ -304,7 +308,7 @@ mod tests {
     #[test]
     fn a_c_abort_leaves_a_report() {
         if std::env::var(CHILD).is_ok() {
-            return;
+            return; // skip-ok: child half of a crash test
         }
         let dir = std::env::temp_dir().join(format!("sq-fault-win-abort-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -325,7 +329,7 @@ mod tests {
     #[test]
     fn an_access_violation_leaves_a_report() {
         if std::env::var(CHILD).is_ok() {
-            return;
+            return; // skip-ok: child half of a crash test
         }
         let dir = std::env::temp_dir().join(format!("sq-fault-win-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

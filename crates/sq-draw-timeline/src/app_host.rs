@@ -74,6 +74,8 @@ impl AppHost for TimelineAppHost {
                 line_keys,
             });
         }
+        // One text selection for monitor, Controls, Graphics panel and lanes: the session's.
+        self.panel.follow_item_selection(session.graphic_layer_selection_version(), session.graphic_layer_selection());
         self.panel.is_playing = session.is_playing();
         self.panel.follow_playback(session.is_playing());
     }

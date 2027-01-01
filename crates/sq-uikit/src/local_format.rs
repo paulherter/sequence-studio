@@ -298,7 +298,7 @@ const NATIVE_NAMES: [(&str, &str); 14] = [
 ];
 
 // (code, English, German)
-const REGIONS: [(&str, &str, &str); 24] = [
+const REGIONS: [(&str, &str, &str); 28] = [
     ("DE", "Germany", "Deutschland"),
     ("AT", "Austria", "Österreich"),
     ("CH", "Switzerland", "Schweiz"),
@@ -323,6 +323,10 @@ const REGIONS: [(&str, &str, &str); 24] = [
     ("PL", "Poland", "Polen"),
     ("RU", "Russia", "Russland"),
     ("UA", "Ukraine", "Ukraine"),
+    ("TR", "Türkiye", "Türkei"),
+    ("KR", "South Korea", "Südkorea"),
+    ("TW", "Taiwan", "Taiwan"),
+    ("SA", "Saudi Arabia", "Saudi-Arabien"),
 ];
 
 /// `Locale.localizedString(forIdentifier:)`: "German (Germany)" in English, "Deutsch (Deutschland)" in German; an unknown
@@ -336,7 +340,14 @@ pub fn language_name(code: &str, in_language: Option<&str>) -> String {
     let Some(row) = LANGUAGES.iter().find(|r| r.0 == lang) else { return code.to_string() };
     let name = if german { row.2 } else { row.1 };
     match parts.next().and_then(|r| REGIONS.iter().find(|x| x.0 == r)) {
-        Some(region) => format!("{name} ({})", if german { region.2 } else { region.1 }),
+        Some(region) => {
+            let region = if german { region.2 } else { region.1 };
+            // One pair of brackets: "Norwegisch (Bokmål, Norwegen)".
+            match name.strip_suffix(')') {
+                Some(open) => format!("{open}, {region})"),
+                None => format!("{name} ({region})"),
+            }
+        }
         None => name.to_string(),
     }
 }

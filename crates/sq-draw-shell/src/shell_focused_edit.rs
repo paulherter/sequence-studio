@@ -6,10 +6,23 @@
 //! Mapping: the Swift `projectList` reference is the hooks' `has_project_list` / `delete_project_selection` (the Project
 //! list belongs to the app root); `editActions[a]?()` is `ShellHooks::edit_action(a)`.
 
+use crate::shell_commands::ShellPanelFacts;
 use crate::shell_host::{ShellCx, ShellHost};
-use sq_editor_session::{CommandRouting, EditAction};
+use sq_editor_session::{CommandRouting, EditAction, EditorSession};
 use sq_uikit::editor_command::EditorCommand;
 use sq_uikit::focus_routing::{EditVerb, FocusedEditTarget};
+use sq_uikit::panel_id::PanelID;
+
+/// What Ripple Delete acts on, see `ShellHost::ripple_delete_here`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RippleDeleteHere {
+    /// The clips selected in the timeline.
+    Clips,
+    /// What is picked in the focused panel.
+    Picked,
+    /// Files are picked in the Project panel: the key deletes neither them nor a clip.
+    Files,
+}
 
 impl ShellHost {
     /// Delete Project Items, and Edit > Delete with the Project or Library focused, remove the selected items (the AppKit
@@ -29,6 +42,24 @@ impl ShellHost {
                     == EditAction::DeleteProjectItems)
     }
 
+    /// What Ripple Delete means in the focused panel. Like Premiere it closes the clips' gap from every panel, but what is
+    /// picked in the panel itself comes first: an effect, a graphics layer, a caption, a file.
+    pub(crate) fn ripple_delete_here(&self, session: &EditorSession, facts: &ShellPanelFacts) -> RippleDeleteHere {
+        let picked = match FocusedEditTarget::from_panel(self.focus) {
+            FocusedEditTarget::EffectControls => facts.effect_can_delete == Some(true),
+            FocusedEditTarget::Graphics => facts.graphics_has_selection == Some(true),
+            FocusedEditTarget::Captions => !session.caption_selection().is_empty(),
+            FocusedEditTarget::Project
+                if facts.project_selected_media + facts.project_selected_sequences > 0
+                    && self.focus == Some(PanelID::Project) =>
+            {
+                return RippleDeleteHere::Files;
+            }
+            FocusedEditTarget::Project | FocusedEditTarget::Timeline | FocusedEditTarget::None => false,
+        };
+        if picked { RippleDeleteHere::Picked } else { RippleDeleteHere::Clips }
+    }
+
     /// `None` = this route does not decide (timeline, Effect Controls, Project): the generic path goes on.
     pub(crate) fn run_focused_edit(&mut self, cx: &mut ShellCx, c: EditorCommand) -> Option<bool> {
         let verb = EditVerb::from_command(&c)?;
@@ -41,6 +72,16 @@ impl ShellHost {
             return Some(true);
         }
         let route = CommandRouting::edit_route(FocusedEditTarget::from_panel(self.focus), verb);
+        if c == EditorCommand::RippleDelete {
+            match self.ripple_delete_here(cx.session, &facts) {
+                RippleDeleteHere::Clips => return None,
+                RippleDeleteHere::Files => {
+                    self.flash("A file is selected here. Click a clip in the timeline to ripple delete it.");
+                    return Some(true);
+                }
+                RippleDeleteHere::Picked => {}
+            }
+        }
         match route.action {
             EditAction::Swallow => Some(true),
             EditAction::DeleteGraphicsLayers | EditAction::SelectAllGraphicsLayers | EditAction::DeleteCaptions => {
@@ -63,7 +104,6 @@ impl ShellHost {
 mod tests {
     use super::*;
     use crate::shell_host::{ShellHooks, ShellHost};
-    use sq_uikit::panel_id::PanelID;
 
     #[derive(Default)]
     struct Hooks {

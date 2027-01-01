@@ -10,6 +10,7 @@ pub mod codec;
 pub mod ease_names;
 pub mod easing_spring;
 pub mod frame_rate;
+pub mod frame_trace;
 pub mod ids;
 pub mod json_sorted;
 pub mod keyframes_easing;

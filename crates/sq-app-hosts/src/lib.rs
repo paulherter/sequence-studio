@@ -4,20 +4,26 @@ mod analysis_links;
 mod animation_keystones;
 mod audio_extraction;
 pub mod audio_notice;
-mod chrome;
-mod color_page_host;
 #[cfg(test)]
 mod catalogue_shots;
+mod chrome;
+mod color_page_host;
 mod color_popover;
 mod popover_guard;
+pub mod thumbnail_gate;
 pub use color_popover::PickerAids;
 mod conform_host;
 pub mod desktop_entry;
+#[cfg(test)]
+mod edit_api_coverage;
 mod edit_api_host;
+mod edit_api_perceive;
+pub use edit_api_perceive::{PerceiveBackend, StillRenderer};
 mod editor_dialogs;
 mod effects_host;
 pub mod export_audio;
 mod export_host;
+pub mod export_ready;
 mod frame_export;
 mod graphics_host;
 pub mod gyroflow_host;
@@ -92,8 +98,8 @@ pub use marker_list_host::MarkerListHost;
 pub use monitor_host::{MonitorDeferred, MonitorHost, pick_clip, route_monitor};
 pub use paste_clipboard::{ClipboardSource, MediaClipboard};
 pub use persist::{
-    apply_session_settings, apply_session_settings_from, mark_welcome_seen, store_appearance, store_start_quality, stored_settings,
-    use_projects_folder, watch_library_folder,
+    apply_session_settings, apply_session_settings_from, mark_welcome_seen, store_appearance, store_start_quality,
+    stored_settings, use_projects_folder, watch_library_folder,
 };
 pub use picture::{LinearImage, LinearReader, MonitorPicture};
 pub use poster_pump::{PosterPump, SharedAtlas, ThumbAtlas};

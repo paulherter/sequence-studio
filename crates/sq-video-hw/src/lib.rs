@@ -3,6 +3,7 @@
 
 pub mod codec;
 pub mod plan;
+pub mod retire;
 
 #[cfg(target_os = "macos")]
 mod decoder;
@@ -22,3 +23,5 @@ pub use stub::VtVideoDecoder;
 
 #[cfg(test)]
 mod oracle_tests;
+#[cfg(test)]
+mod output_order_tests;

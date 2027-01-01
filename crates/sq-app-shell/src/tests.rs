@@ -266,7 +266,7 @@ fn a_polling_task_wakes_the_loop_and_queues_the_card_when_its_timer_is_due() {
     h.executor().spawn_local(async move {
         for _ in 0..3 {
             if sq_runtime::sleep(std::time::Duration::from_millis(250)).await.is_err() {
-                return;
+                return; // guard-ok: loop exit at runtime shutdown, not a skip
             }
         }
         let _ = handle.with(|a| a.emit_flow(ShellFlow::ExportFinished(vec![PathBuf::from("/out/a.mp4")])));
@@ -385,7 +385,7 @@ fn files_dragged_to_the_timeline_are_imported_and_placed() {
             a.session().active_timeline().map_or(0, |t| t.tracks.iter().map(|k| k.clips().len()).sum::<usize>())
         });
         if clips == Some(1) {
-            return;
+            return; // guard-ok: success exit once the wanted state is reached, not a skip
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
@@ -404,4 +404,24 @@ fn a_display_scale_change_keeps_the_interface_size() {
         a.set_display_scale(2.0);
         assert_eq!(a.theme().scale, 2.5);
     });
+}
+
+/// B19: a driven run (`SQ_DRIVE` ... `quit`) must close like a confirmed quit. It set only the quit flag, the crash
+/// marker stayed, and every next start of that project asked "Recover ...?" over the picture.
+#[test]
+fn a_driven_quit_ends_the_crash_marker() {
+    let base = std::env::temp_dir().join(format!("sq-app-shell-b19-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let mut ids = sq_core_time::SequentialIds::default();
+    let project = EditorSession::make_untitled(&mut ids);
+    let marker = base.join(project.id.to_string()).join(format!("running-{}.lock", std::process::id()));
+    let mut deps = SessionDeps::headless(base.clone());
+    deps.ids = Box::new(ids);
+    let h = Headless::new(EditorSession::new(project, deps), AppDeps::headless(Arc::new(FakeClock::new())), 800, 600);
+    assert!(marker.exists(), "an open session has its crash marker");
+    h.with(|a| a.request_quit());
+    assert_eq!(h.with(|a| a.quit_requested()), Some(true));
+    let left = marker.exists();
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(!left, "the driven quit left the crash marker: the next start offers a recovery");
 }

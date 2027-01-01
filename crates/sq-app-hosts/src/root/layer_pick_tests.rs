@@ -6,7 +6,7 @@ use super::tests::{root, session};
 use super::*;
 use crate::test_rig::Rig;
 use sq_core_graphics::graphics_editing::GraphicsDocumentEditingExt;
-use sq_core_time::{Id, Vec2};
+use sq_core_time::{Id, Time, Vec2};
 use sq_draw::InputModifiers;
 use sq_inspector_ui::graphics::panel_draw::GraphicsPanelDraw;
 use std::collections::BTreeSet;
@@ -254,4 +254,182 @@ fn the_wheel_scrolls_the_graphics_panel_rows_when_a_text_is_selected() {
         offsets.push(r.graphics.as_mut().expect("graphics host").panel().form_scroll());
     }
     assert!(offsets.windows(2).all(|w| w[1] > w[0]), "every notch over the rows moved them on: {offsets:?}");
+}
+
+/// Opens the item lanes of the Graphic, as a press on its arrow does.
+fn open_lanes(r: &mut AppRoot, rig: &mut Rig, clip: Id) {
+    let panel = &mut r.timeline.inner().panel;
+    if !panel.open_item_lanes().contains(&clip) {
+        panel.toggle_item_lanes(clip);
+    }
+    r.sync(&rig.session);
+    r.layout(CGRect::new(0.0, 0.0, 1400.0, 900.0), &mut rig.cx());
+}
+
+/// The window point in the middle of a text's lane bar.
+fn lane_at(r: &mut AppRoot, clip: Id, item: Id) -> (f32, f32) {
+    r.timeline.inner().panel.pixel_of_item_lane(clip, item).expect("the lane is open")
+}
+
+/// What timeline, session, Controls and the Graphics panel each call the picked texts.
+fn picked_everywhere(r: &mut AppRoot, rig: &Rig) -> [BTreeSet<Id>; 4] {
+    [
+        r.timeline.inner().panel.item_selection().1.clone(),
+        selected_layers(rig),
+        controls_item(r).1.into_iter().collect(),
+        r.graphics.as_mut().expect("graphics host").panel().host.editor.selected_layers(&rig.session).clone(),
+    ]
+}
+
+#[test]
+fn a_text_picked_in_its_timeline_lane_is_the_picked_text_in_every_panel() {
+    let (mut r, mut rig, clip, left, right) = two_texts();
+    open_lanes(&mut r, &mut rig, clip);
+    for id in [right, left] {
+        let at = lane_at(&mut r, clip, id);
+        press(&mut r, &mut rig, at, None);
+        assert_eq!(picked_everywhere(&mut r, &rig), [(); 4].map(|()| BTreeSet::from([id])));
+        assert_eq!(outlined(&r, &rig), BTreeSet::from([id]), "the monitor outlines it");
+    }
+}
+
+#[test]
+fn a_text_picked_on_the_monitor_opens_and_lights_its_lane_once() {
+    let (mut r, mut rig, clip, left, right) = two_texts();
+    let at = view(&r, Vec2::new(-400.0, 0.0));
+    press(&mut r, &mut rig, at, None);
+    assert_eq!(picked_everywhere(&mut r, &rig), [(); 4].map(|()| BTreeSet::from([left])));
+    assert!(r.timeline.inner().panel.open_item_lanes().contains(&clip), "the lanes opened");
+    // Closing them by hand holds while the same text stays picked.
+    r.timeline.inner().panel.toggle_item_lanes(clip);
+    r.sync(&rig.session);
+    assert!(r.timeline.inner().panel.open_item_lanes().is_empty());
+    let at = view(&r, Vec2::new(400.0, 0.0));
+    press(&mut r, &mut rig, at, None);
+    assert_eq!(picked_everywhere(&mut r, &rig), [(); 4].map(|()| BTreeSet::from([right])));
+    let at = view(&r, Vec2::new(0.0, 400.0));
+    press(&mut r, &mut rig, at, None);
+    assert_eq!(picked_everywhere(&mut r, &rig), [(); 4].map(|()| BTreeSet::new()), "empty canvas: no text anywhere");
+}
+
+/// The texts left in the Graphic, or `None` once the clip is gone.
+fn texts_left(rig: &Rig, clip: Id) -> Option<Vec<Id>> {
+    let t = rig.session.active_timeline()?;
+    let c = t.tracks.iter().flat_map(|t| t.clips()).find(|c| c.id == clip)?;
+    Some(c.graphics()?.layers.iter().map(|l| l.id).collect())
+}
+
+fn press_key(r: &mut AppRoot, rig: &mut Rig, key: sq_draw::InputKey, modifiers: InputModifiers) {
+    r.handle(&InputEvent::KeyDown { key, modifiers }, &mut rig.cx());
+    r.pump(&mut rig.cx());
+    r.sync(&rig.session);
+}
+
+fn click_lane(r: &mut AppRoot, rig: &mut Rig, clip: Id, item: Id) {
+    open_lanes(r, rig, clip);
+    let at = lane_at(r, clip, item);
+    press(r, rig, at, None);
+    rig.ui.now += 5.0; // the next press is a click of its own
+}
+
+#[test]
+fn delete_on_a_text_lane_removes_that_text_and_one_undo_brings_it_back() {
+    for mods in [NONE, InputModifiers::SHIFT] {
+        let (mut r, mut rig, clip, left, right) = two_texts();
+        click_lane(&mut r, &mut rig, clip, right);
+        let depth = rig.session.undo_depth();
+        press_key(&mut r, &mut rig, sq_draw::InputKey::Delete, mods);
+        assert_eq!(texts_left(&rig, clip), Some(vec![left]), "only the picked text goes ({mods:?})");
+        assert!(selected_layers(&rig).is_empty());
+        assert_eq!(rig.session.undo_depth(), depth + 1, "one undo step");
+        assert!(rig.session.undo());
+        assert_eq!(texts_left(&rig, clip), Some(vec![left, right]));
+    }
+}
+
+#[test]
+fn edit_menu_delete_removes_the_text_picked_in_its_lane() {
+    let (mut r, mut rig, clip, left, right) = two_texts();
+    click_lane(&mut r, &mut rig, clip, left);
+    let at = super::menu_click_tests::open_down_to(&mut r, &mut rig, "Edit", &["Delete"]);
+    super::menu_click_tests::click(&mut r, &mut rig, at);
+    r.pump(&mut rig.cx());
+    r.sync(&rig.session);
+    assert_eq!(texts_left(&rig, clip), Some(vec![right]));
+}
+
+#[test]
+fn delete_of_the_last_text_removes_the_graphic() {
+    let (mut r, mut rig, clip, left, right) = two_texts();
+    for id in [left, right] {
+        click_lane(&mut r, &mut rig, clip, id);
+        press_key(&mut r, &mut rig, sq_draw::InputKey::Delete, NONE);
+    }
+    assert_eq!(texts_left(&rig, clip), None, "no empty Graphic stays behind");
+}
+
+#[test]
+fn delete_with_the_lanes_closed_or_the_clip_itself_clicked_still_removes_the_clip() {
+    let (mut r, mut rig, clip, _, right) = two_texts();
+    click_lane(&mut r, &mut rig, clip, right);
+    r.timeline.inner().panel.toggle_item_lanes(clip);
+    r.sync(&rig.session);
+    press_key(&mut r, &mut rig, sq_draw::InputKey::Delete, NONE);
+    assert_eq!(texts_left(&rig, clip), None, "closed lanes: Delete means the clip");
+
+    let (mut r, mut rig, clip, _, right) = two_texts();
+    click_lane(&mut r, &mut rig, clip, right);
+    let at = {
+        let t = rig.session.active_timeline().expect("sequence");
+        let track = t.tracks.iter().find(|t| t.clips().iter().any(|c| c.id == clip)).expect("track");
+        let c = track.clips().iter().find(|c| c.id == clip).expect("clip").timeline();
+        let p = &r.timeline.inner().panel;
+        (p.pixel_x(c.start + Time::scaled_int(c.duration, 3, 5)), p.pixel_y_body_of(track.id).expect("row"))
+    };
+    press(&mut r, &mut rig, at, None);
+    assert!(selected_layers(&rig).is_empty(), "a click on the clip itself means the whole Graphic");
+    press_key(&mut r, &mut rig, sq_draw::InputKey::Delete, NONE);
+    assert_eq!(texts_left(&rig, clip), None);
+}
+
+#[test]
+fn delete_on_a_locked_track_keeps_the_text() {
+    let (mut r, mut rig, clip, left, right) = two_texts();
+    let track = rig
+        .session
+        .active_timeline()
+        .and_then(|t| t.tracks.iter().find(|t| t.clips().iter().any(|c| c.id == clip)))
+        .map(|t| t.id)
+        .expect("track");
+    rig.session.toggle_tracks(track, sq_editor_session::TrackToggle::Lock, false);
+    r.sync(&rig.session);
+    click_lane(&mut r, &mut rig, clip, right);
+    press_key(&mut r, &mut rig, sq_draw::InputKey::Delete, NONE);
+    assert_eq!(texts_left(&rig, clip), Some(vec![left, right]));
+}
+
+#[test]
+fn the_edit_api_waits_while_a_text_is_dragged_in_the_monitor() {
+    let (mut r, mut rig, ..) = two_texts();
+    let dir = crate::test_rig::test_dir("sq-app-hosts-api-busy");
+    std::fs::create_dir_all(&dir).expect("dir");
+    let (tx, _rx) = sq_runtime::channel::unbounded();
+    r = r.with_prefs(&dir).with_edit_api(tx, &dir);
+    let busy = |r: &AppRoot| r.edit_api.as_ref().expect("api").is_busy();
+    r.answer(&mut rig.cx());
+    assert!(!busy(&r));
+    let (x, y) = view(&r, Vec2::new(-400.0, 0.0));
+    r.handle(&InputEvent::MouseDown { x, y, modifiers: NONE }, &mut rig.cx());
+    assert!(busy(&r), "from the press on");
+    r.handle(&InputEvent::MouseDragged { x: x + 30.0, y, modifiers: NONE }, &mut rig.cx());
+    r.answer(&mut rig.cx());
+    assert!(busy(&r), "and through the drag");
+    r.handle(&InputEvent::MouseUp { x: x + 30.0, y }, &mut rig.cx());
+    r.answer(&mut rig.cx());
+    assert!(!busy(&r), "the release lets the agent in again");
+    r.handle(&InputEvent::MouseDown { x, y, modifiers: NONE }, &mut rig.cx());
+    r.handle(&InputEvent::MouseMoved { x, y }, &mut rig.cx());
+    r.answer(&mut rig.cx());
+    assert!(!busy(&r), "a release the window never saw does not lock the agent out");
+    let _ = std::fs::remove_dir_all(&dir);
 }

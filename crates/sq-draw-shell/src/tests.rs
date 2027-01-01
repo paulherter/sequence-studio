@@ -458,6 +458,22 @@ mod menus {
     }
 
     #[test]
+    fn a_long_bar_menu_in_a_small_window_stays_inside_it() {
+        let (ran, m) = (Ran::default(), measure());
+        for h in [260.0, 300.0, 400.0, 500.0] {
+            let mut bar = MenuBar::new();
+            bar.controller.bounds = CGRect::new(0.0, 0.0, 800.0, h);
+            let mut rows: Vec<SQMenuItem> = (0..16).map(|i| row(&format!("Item {i}"), &ran, None)).collect();
+            rows[3] = row("Open Recent", &ran, Some(vec![row("A", &ran, None)]));
+            bar.set_menus(vec![ShellMenu::new("File", rows)], &m);
+            let x = bar.title_frames()[0].mid_x() as f32;
+            bar.handle(&InputEvent::MouseDown { x, y: 10.0, modifiers: NONE }, 1.0, &m, &mut None);
+            let f = bar.controller.views()[0].frame();
+            assert!(f.min_y() >= 0.0 && f.max_y() <= h, "window {h}: {f:?}");
+        }
+    }
+
+    #[test]
     fn click_opens_below_the_title_and_hover_switches() {
         let (ran, m) = (Ran::default(), measure());
         let mut bar = MenuBar::new();
@@ -644,6 +660,30 @@ mod menus {
         assert_eq!(v.index_at(p), expected);
         v.scroll(10_000.0);
         assert_eq!(v.scroll_offset, v.max_scroll());
+    }
+
+    #[test]
+    fn a_cut_menu_shows_an_arrow_on_each_edge_that_hides_rows() {
+        let m = measure();
+        let items: Vec<SQMenuItem> = (0..20).map(|i| SQMenuItem::new(&format!("Item {i}"))).collect();
+        let mut v = MenuListView::new(items);
+        v.max_height = Some(120.0);
+        v.relayout(&m);
+        let quads = |v: &MenuListView| {
+            let mut c = Canvas::with_size(400.0, 300.0, None, 2.0);
+            v.draw(&mut c, &DrawTheme::default());
+            c.list.quads().len()
+        };
+        assert_eq!(v.scroll_hints(), (false, true));
+        let top = quads(&v);
+        v.scroll(50.0);
+        assert_eq!(v.scroll_hints(), (true, true));
+        assert!(quads(&v) > top, "the second hidden edge gets its own arrow strip");
+        v.scroll(10_000.0);
+        assert_eq!(v.scroll_hints(), (true, false));
+        let mut whole = MenuListView::new(vec![SQMenuItem::new("Cut")]);
+        whole.relayout(&m);
+        assert_eq!(whole.scroll_hints(), (false, false));
     }
 
     #[test]
@@ -1146,6 +1186,15 @@ mod main_menu {
     }
 
     #[test]
+    fn the_start_window_can_check_for_updates() {
+        let s = ShellMenuState { chooser_shown: true, ..Default::default() };
+        let help = menu(&menus(&s, Platform::Mac, &Rc::default()), "Help");
+        let enabled = |t: &str| help.iter().find(|i| i.title == t).map(|i| i.is_enabled);
+        assert_eq!(enabled("Check for Updates\u{2026}"), Some(true));
+        assert_eq!(enabled("Welcome Tour\u{2026}"), Some(true));
+    }
+
+    #[test]
     fn tidy_drops_edge_and_doubled_separators() {
         let (a, b) = (SQMenuItem::new("A"), SQMenuItem::new("B"));
         let sep = SQMenuItem::separator;
@@ -1411,6 +1460,28 @@ mod host {
         rig.run_flows();
         assert!(rig.with(|r| r.session.is_dirty()));
         assert!(rig.with(|r| r.session.file_url().is_none()));
+    }
+
+    #[test]
+    fn the_real_file_menu_stays_inside_a_small_window() {
+        for h in [400.0, 500.0, 600.0] {
+            let rig = Rig::new();
+            rig.cx(|sh, cx| {
+                sh.set_size(CGSize::new(700.0, h));
+                sh.layout(cx.session, &*cx.hooks, &cx.measure);
+                sh.a11y_open_menu(0, cx);
+            });
+            let f = rig.with(|r| r.shell.menu_bar.controller.views()[0].frame());
+            let rows = rig.with(|r| r.shell.menu_bar.controller.views()[0].items.len());
+            assert!(f.min_y() >= 0.0 && f.max_y() <= h, "window {h}: {f:?} rows {rows}");
+            let v = rig.with(|r| {
+                let v = &r.shell.menu_bar.controller.views()[0];
+                (v.content_size().height, v.visible_size().height)
+            });
+            if v.0 <= h - 16.0 {
+                assert_eq!(v.1, v.0, "window {h}: the menu fits, so it shows whole");
+            }
+        }
     }
 
     #[test]

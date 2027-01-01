@@ -90,6 +90,7 @@ fn write_once(
         progress(written as f64 / total as f64);
     }
     enc.finish().map_err(writer_error)?;
+    super::verify::check_audio(url)?;
     progress(1.0);
     Ok(report)
 }

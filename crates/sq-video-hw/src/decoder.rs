@@ -15,7 +15,7 @@ use sq_gpu::gpu::Gpu;
 use sq_gpu::layout::PixelFormat;
 use sq_media::demuxing::{BoxFuture, DemuxedSample, Demuxing};
 use sq_media::media_error::MediaError;
-use sq_media::video_decoding::{DecodedFrame, FrameSink, VideoDecoding};
+use sq_media::video_decoding::{DecodedFrame, FrameSink, StopCheck, VideoDecoding};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -38,6 +38,13 @@ struct State {
     imported: u64,
     /// The session got samples since it was opened: its reference pictures are those of the old position.
     used: bool,
+    /// The last picture decoded near the end of the file, with its presentation index: what frames after it hold when they
+    /// never decode (`tail_hold_source`). Kept across calls, dropped by a call far from the end.
+    tail: Option<(usize, DecodedFrame)>,
+    /// The first picture a decode from the start of the file produced (`settle_head_hold`), kept across calls like `tail`.
+    head: Option<(usize, DecodedFrame)>,
+    /// Presentation index of the earliest sample (in decode order) the hardware answered the last failed run's status for.
+    failed_frame: Option<usize>,
 }
 
 impl State {
@@ -140,6 +147,9 @@ impl VtVideoDecoder {
                 generation: 0,
                 imported: 0,
                 used: false,
+                tail: None,
+                head: None,
+                failed_frame: None,
             }),
         };
         // Open the session now: a machine without a hardware decoder for this stream fails here, not at the first frame.
@@ -191,6 +201,7 @@ impl VtVideoDecoder {
         range: RangeInclusive<usize>,
         needed_from: Option<usize>,
         deliver: Option<&(dyn Fn(DecodedFrame) + Send + Sync)>,
+        stop: Option<&(dyn Fn() -> bool + Send + Sync)>,
     ) -> Result<Vec<DecodedFrame>, MediaError> {
         let count = self.demuxer.index().count();
         let range = *range.start()..=(*range.end()).min(count.saturating_sub(1));
@@ -209,12 +220,18 @@ impl VtVideoDecoder {
                         // The run must reach the highest decode ordinal of the whole wanted range plus lookahead. Starting
                         // it at `first` alone dropped the tail: at the clip end B-frames decode after their P (ordinal 88
                         // is frame 89, ordinal 89 is frame 88), so `89..=89` never sent ordinal 89 and frame 88 was lost.
-                        let (start, end) = (first.min(*range.start()), plan::extended_end(*range.end(), count));
+                        let mut end = plan::extended_end(*range.end(), count);
+                        // A head range the hardware could not build (bad data for pictures that reference a GOP the cut file
+                        // lacks) sends the whole head zone on the second try: its first good picture is what they hold.
+                        if failed && *range.start() <= sq_media::video_decoding::HEAD_HOLD_FRAMES {
+                            end = end.max(plan::extended_end(sq_media::video_decoding::HEAD_HOLD_FRAMES, count));
+                        }
+                        let start = first.min(*range.start());
                         self.demuxer.samples_from(start..=end.max(start), plan.from_ordinal).await?
                     }
                     None => Vec::new(),
                 };
-            match self.execute(&range, needed_from, deliver, &plan, &samples) {
+            match self.execute(&range, needed_from, deliver, stop, &plan, &samples) {
                 Ok(frames) => return Ok(frames),
                 Err(Fail::Stale) => continue,
                 Err(Fail::Media(e)) => {
@@ -239,6 +256,7 @@ impl VtVideoDecoder {
         range: &RangeInclusive<usize>,
         needed_from: Option<usize>,
         deliver: Option<&(dyn Fn(DecodedFrame) + Send + Sync)>,
+        stop: Option<&(dyn Fn() -> bool + Send + Sync)>,
         plan: &Plan,
         samples: &[DemuxedSample],
     ) -> Result<Vec<DecodedFrame>, Fail> {
@@ -264,11 +282,21 @@ impl VtVideoDecoder {
             // GOP, HEVC CRA) does not clear it, so the GOP's P frames were predicted from stale pictures with the same
             // frame number (C2177: P80 from an earlier decode's P80 instead of I77). A new session has none (about 9 ms
             // at 4K on an M1 Max, so only when the start is no IDR picture, which clears them by itself).
-            guard.session = None;
-            guard.session = Some(self.open_session()?);
+            let fresh = self.open_session()?;
+            retire(guard.session.replace(fresh));
+            guard.used = false;
+        } else if flush && guard.session.as_ref().is_some_and(|s| s.inflight() > 0) {
+            // A seek while the old position's pictures are still in the hardware: `finish` below would wait for every one of
+            // them (up to WINDOW pictures of 25 ms at 4K) only to throw them away. A fresh session (about 9 ms) starts
+            // at once and the old one drains on its own thread.
+            let fresh = self.open_session()?;
+            retire(guard.session.replace(fresh));
             guard.used = false;
         }
-        let State { session, cursor, carry, imported, used, .. } = &mut *guard;
+        let State { session, cursor, carry, imported, used, tail, head, failed_frame, .. } = &mut *guard;
+        if *range.end() + sq_media::video_decoding::TAIL_HOLD_FRAMES + 1 < self.demuxer.index().count() {
+            *tail = None;
+        }
         let Some(session) = session.as_ref() else { return Err(MediaError::DecodeFailed(-1).into()) };
         let mut batch: Vec<Output> = Vec::new();
         if flush {
@@ -287,8 +315,14 @@ impl VtVideoDecoder {
             results: BTreeMap::new(),
             carry,
             deliver,
+            stop,
+            stopped: false,
             imported,
             origin,
+            last_decoded: tail.take(),
+            head_source: if flush { None } else { head.take() },
+            head_pics: std::collections::BTreeMap::new(),
+            newest_tag: None,
         };
         for i in run.carry.keys().copied().filter(|i| range.contains(i)).collect::<Vec<_>>() {
             if let Some(frame) = run.carry.remove(&i)
@@ -300,12 +334,27 @@ impl VtVideoDecoder {
         run.carry.retain(|i, _| *i > *range.end());
 
         let (errors_before, _) = session.failures();
+        session.forget_failed_tag();
+        *failed_frame = None;
+        let failed_index = |session: &Session| session.first_failed_tag().and_then(|t| self.ordinals.get(t).copied());
         let started = Instant::now();
         let (mut next, mut finished, mut settled) = (0usize, false, false);
         loop {
             session.take(&mut batch);
+            // A status from the hardware ends the run: the shared fallback policy decodes the range in software. Read after
+            // `take`: callbacks run in decode order, so the status of every sample before the pictures just taken is in.
+            let (errors, status) = session.failures();
+            if errors > errors_before {
+                *cursor = None;
+                *failed_frame = failed_index(session);
+                return Err(MediaError::DecodeFailed(status).into());
+            }
             for out in batch.drain(..) {
                 run.route(out)?;
+            }
+            run.hold_head(false);
+            if run.stop_now() {
+                break;
             }
             if run.wanted.is_empty() {
                 break;
@@ -343,10 +392,70 @@ impl VtVideoDecoder {
                 settled = true;
             }
         }
-        let Run { wanted, results, .. } = run;
+        if run.stopped {
+            // The caller dropped the rest: the session's position is unknown, the next call seeks.
+            run.carry.clear();
+            *tail = run.last_decoded.take();
+            *head = run.head_source.take();
+            *cursor = None;
+            return Ok(Vec::new());
+        }
+        // Every sample went in and the session settled: what is still missing at the end of the file never decodes.
+        let sent_to_end =
+            plan::extended_end(*range.end(), self.demuxer.index().count()) + 1 >= self.demuxer.index().count();
+        let hold = if sent_to_end { run.hold_tail() } else { None };
+        run.hold_head(finished);
+        let first_carried = run.carry.iter().min_by_key(|(i, _)| **i).map(|(_, f)| f.clone());
+        let head_pics = std::mem::take(&mut run.head_pics);
+        let Run { mut wanted, mut results, last_decoded, head_source, .. } = run;
+        *tail = last_decoded;
+        *head = head_source;
+        if let Some(held) = hold {
+            let mut missing: Vec<usize> = wanted.drain().collect();
+            missing.sort_unstable();
+            for i in missing {
+                let entry = index.entries()[i];
+                let frame = held.held_at(entry.pts, entry.duration);
+                match deliver {
+                    Some(deliver) => deliver(frame),
+                    None => {
+                        results.insert(i, frame);
+                    }
+                }
+            }
+        }
+        // Head frames the hardware reported as bad data (their references lie in a GOP the cut file does not contain) show
+        // the nearest picture of the head that did decode, the first one after them when none came before (the rule of
+        // `settle_head_hold`, for holes between decoded head pictures too). A hole past the head zone stays an error.
+        let from_start = origin == index.reference_start_ordinal(0);
+        if from_start && !wanted.is_empty() && wanted.iter().all(|&i| i <= sq_media::video_decoding::HEAD_HOLD_FRAMES) {
+            let mut missing: Vec<usize> = wanted.iter().copied().collect();
+            missing.sort_unstable();
+            for i in missing {
+                let source = head_pics
+                    .range(..i)
+                    .next_back()
+                    .or_else(|| head_pics.range(i..).next())
+                    .map(|(_, f)| f)
+                    .or(first_carried.as_ref());
+                let Some(source) = source else { continue };
+                wanted.remove(&i);
+                let entry = index.entries()[i];
+                let frame = source.held_at(entry.pts, entry.duration);
+                match deliver {
+                    Some(deliver) => deliver(frame),
+                    None => {
+                        results.insert(i, frame);
+                    }
+                }
+            }
+        }
         if !wanted.is_empty() {
             *cursor = None;
             let (errors, status) = session.failures();
+            if errors > errors_before {
+                *failed_frame = failed_index(session);
+            }
             return Err(
                 if errors > errors_before { MediaError::DecodeFailed(status) } else { MediaError::Truncated }.into()
             );
@@ -358,6 +467,24 @@ impl VtVideoDecoder {
             origin,
         });
         Ok(results.into_values().collect())
+    }
+}
+
+/// Drops a session whose pictures nobody wants any more on its own thread: the drop waits for the hardware to finish
+/// them, and the decode that replaced the session must not wait with it.
+fn retire(old: Option<Session>) {
+    static RETIRING: crate::retire::Retiring = crate::retire::Retiring::new();
+    let Some(old) = old else { return };
+    // Past the cap (or when nothing is in flight) the drop is inline, as before.
+    if old.inflight() == 0 || !RETIRING.try_begin() {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("sq-vt-retire".into()).spawn(move || {
+        drop(old);
+        RETIRING.end();
+    });
+    if spawned.is_err() {
+        RETIRING.end();
     }
 }
 
@@ -377,34 +504,141 @@ struct Run<'a> {
     results: BTreeMap<usize, DecodedFrame>,
     carry: &'a mut HashMap<usize, DecodedFrame>,
     deliver: Option<&'a (dyn Fn(DecodedFrame) + Send + Sync)>,
+    /// Asked between pictures; once it said yes `stopped` stays set.
+    stop: Option<&'a (dyn Fn() -> bool + Send + Sync)>,
+    stopped: bool,
     imported: &'a mut u64,
     /// Ordinal the session started at: pictures that reference frames before it (an open GOP's leading pictures) are
     /// built on missing references and are dropped.
     origin: i64,
+    /// The picture with the highest presentation index imported near the end of the file (`tail_hold_source`).
+    last_decoded: Option<(usize, DecodedFrame)>,
+    /// The lowest-index picture imported within `HEAD_HOLD_FRAMES` of the first frame: what the leading pictures that have no
+    /// reference hold (`settle_head_hold`).
+    head_source: Option<(usize, DecodedFrame)>,
+    /// Every picture imported within `HEAD_HOLD_FRAMES` of the first frame: what head frames the hardware never produces
+    /// (it reports bad data for pictures that reference a GOP the cut file lacks) hold when the run is over.
+    head_pics: std::collections::BTreeMap<usize, DecodedFrame>,
+    /// The highest decode ordinal a picture came out for. Pictures leave the session in decode order, so a wanted frame
+    /// with a lower ordinal that is not out by then never comes.
+    newest_tag: Option<usize>,
 }
 
 impl Run<'_> {
+    /// Wanted frames before the first picture that decoded, at the start of the file, show that picture (the shared rule
+    /// the FFmpeg decoder calls too). Settled as soon as the first picture is out: pictures leave in presentation order.
+    ///
+    /// Only frames the session will never deliver are held: `finished` (every sample is in and the session drained), or a
+    /// picture that decodes after the frame is already out. A frame that is merely later in decode order than the first
+    /// picture (a B-frame after its P) is waited for; holding it replaced a frame that decodes with a later one (B30).
+    fn hold_head(&mut self, finished: bool) {
+        let index = self.decoder.demuxer.index();
+        if self.origin != index.reference_start_ordinal(0) {
+            return;
+        }
+        let newest = self.newest_tag;
+        let mut lost: std::collections::HashSet<usize> = self
+            .wanted
+            .iter()
+            .copied()
+            .filter(|&i| {
+                finished
+                    || usize::try_from(index.entries()[i].decode_ordinal).is_ok_and(|o| newest.is_some_and(|t| o < t))
+            })
+            .collect();
+        let settled = sq_media::video_decoding::settle_head_hold(&mut lost, self.head_source.as_ref(), |i| {
+            let entry = index.entries()[i];
+            (entry.pts, entry.duration)
+        });
+        for (i, frame) in settled {
+            self.wanted.remove(&i);
+            match self.deliver {
+                Some(deliver) => deliver(frame),
+                None => {
+                    self.results.insert(i, frame);
+                }
+            }
+        }
+    }
+
+    /// The picture to show for wanted frames the session never produced, once it ran to the end of the file.
+    fn hold_tail(&self) -> Option<DecodedFrame> {
+        let count = self.decoder.demuxer.index().count();
+        let source = sq_media::video_decoding::tail_hold_source(
+            self.wanted.iter().copied(),
+            count,
+            self.last_decoded.as_ref().map(|(i, _)| *i),
+        )?;
+        self.last_decoded.as_ref().filter(|(i, _)| *i == source).map(|(_, f)| f.clone())
+    }
+
+    /// Remembers the lowest picture near the start of the file that decoded (`head_source`).
+    fn note_head(&mut self, index: usize, frame: &DecodedFrame) {
+        if index <= sq_media::video_decoding::HEAD_HOLD_FRAMES {
+            self.head_pics.insert(index, frame.clone());
+        }
+        if index <= sq_media::video_decoding::HEAD_HOLD_FRAMES
+            && self.head_source.as_ref().is_none_or(|(first, _)| index < *first)
+        {
+            self.head_source = Some((index, frame.clone()));
+        }
+    }
+
+    fn stop_now(&mut self) -> bool {
+        self.stopped = self.stopped || self.stop.is_some_and(|s| s());
+        self.stopped
+    }
+
     fn route(&mut self, out: Output) -> Result<(), Fail> {
+        if self.stop_now() {
+            return Ok(()); // the picture is dropped unimported
+        }
         let d = self.decoder;
+        self.newest_tag = self.newest_tag.max(Some(out.tag));
+        // A hidden sample (an edit list's preroll) is decoded for the pictures after it and is no frame of the clip.
+        if d.demuxer.index().is_hidden_ordinal(out.tag) {
+            return Ok(());
+        }
         let Some(&index) = d.ordinals.get(out.tag) else { return Ok(()) };
         if d.demuxer.index().reference_start_ordinal(index) < self.origin {
             return Ok(());
         }
+        let count = d.demuxer.index().count();
+        let near_end = index + sq_media::video_decoding::TAIL_HOLD_FRAMES + 1 >= count;
         if self.range.contains(&index) {
             if !self.wanted.contains(&index) {
                 return Ok(());
             }
             let frame = self.import(out, index)?;
+            self.note_head(index, &frame);
             self.wanted.remove(&index);
+            if near_end && self.last_decoded.as_ref().is_none_or(|(last, _)| *last < index) {
+                self.last_decoded = Some((index, frame.clone()));
+            }
             match self.deliver {
                 Some(deliver) => deliver(frame),
                 None => {
                     self.results.insert(index, frame);
                 }
             }
-        } else if index > *self.range.end() && self.carry.len() < MAX_CARRY && !self.carry.contains_key(&index) {
-            let frame = self.import(out, index)?;
-            self.carry.insert(index, frame);
+        } else if near_end
+            && index < *self.range.start()
+            && self.last_decoded.as_ref().is_none_or(|(last, _)| *last < index)
+        {
+            // The picture before the range (decoded on the way from the GOP start): what the range holds when its own
+            // frames never decode.
+            self.last_decoded = Some((index, self.import(out, index)?));
+        } else if index > *self.range.end() {
+            let carry_it = self.carry.len() < MAX_CARRY && !self.carry.contains_key(&index);
+            // A head picture past the range is kept for the head hold even when the carry is full.
+            let head_it = index <= sq_media::video_decoding::HEAD_HOLD_FRAMES && !self.head_pics.contains_key(&index);
+            if carry_it || head_it {
+                let frame = self.import(out, index)?;
+                self.note_head(index, &frame);
+                if carry_it {
+                    self.carry.insert(index, frame);
+                }
+            }
         }
         Ok(())
     }
@@ -429,7 +663,7 @@ impl Run<'_> {
         if let Some(pass) = &d.deinterlace {
             match pass.run(&gpu_frame) {
                 Some(progressive) => gpu_frame = progressive,
-                None => eprintln!("videotoolbox: the GPU deinterlace failed for one picture; it is shown woven"),
+                None => sq_os::errln!("videotoolbox: the GPU deinterlace failed for one picture; it is shown woven"),
             }
         }
         let sq = SQFrame::new(
@@ -454,7 +688,7 @@ impl VideoDecoding for VtVideoDecoder {
     }
 
     fn decode(&self, range: RangeInclusive<usize>) -> BoxFuture<'_, Result<Vec<DecodedFrame>, MediaError>> {
-        Box::pin(async move { self.decode_async(range, None, None).await })
+        Box::pin(async move { self.decode_async(range, None, None, None).await })
     }
 
     fn decode_deliver(
@@ -462,7 +696,7 @@ impl VideoDecoding for VtVideoDecoder {
         range: RangeInclusive<usize>,
         deliver: FrameSink,
     ) -> BoxFuture<'_, Result<Vec<DecodedFrame>, MediaError>> {
-        Box::pin(async move { self.decode_async(range, None, Some(&*deliver)).await })
+        Box::pin(async move { self.decode_async(range, None, Some(&*deliver), None).await })
     }
 
     fn decode_needed_from(
@@ -471,7 +705,21 @@ impl VideoDecoding for VtVideoDecoder {
         needed_from: Option<usize>,
         deliver: FrameSink,
     ) -> BoxFuture<'_, Result<Vec<DecodedFrame>, MediaError>> {
-        Box::pin(async move { self.decode_async(range, needed_from, Some(&*deliver)).await })
+        Box::pin(async move { self.decode_async(range, needed_from, Some(&*deliver), None).await })
+    }
+
+    fn decode_until(
+        &self,
+        range: RangeInclusive<usize>,
+        needed_from: Option<usize>,
+        deliver: FrameSink,
+        stop: StopCheck,
+    ) -> BoxFuture<'_, Result<Vec<DecodedFrame>, MediaError>> {
+        Box::pin(async move { self.decode_async(range, needed_from, Some(&*deliver), Some(&*stop)).await })
+    }
+
+    fn failed_frame(&self) -> Option<usize> {
+        self.lock().failed_frame
     }
 
     fn invalidate(&self) {

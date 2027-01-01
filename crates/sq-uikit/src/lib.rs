@@ -12,6 +12,7 @@ pub mod design_tokens;
 pub mod ease_curve_source;
 pub mod editor_command;
 pub mod focus_routing;
+pub mod german_mac;
 pub mod key_binding;
 pub mod key_binding_text;
 pub mod key_character_resolver;

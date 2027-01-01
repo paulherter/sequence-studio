@@ -22,8 +22,8 @@ use super::uniform_plan::{
 use crate::color::pipeline::ColorPipeline;
 use crate::color::pipeline_from_clip_color;
 use crate::compositor::{
-    CompositorError, ConvertUniforms, Draw, EffectHooks, GpuCompositor, OpticalFlowRequest, Picture, PictureKind,
-    PictureSource, RenderLayer, RenderNode, TemporalFrames, Uniforms,
+    ChainKey, CompositorError, ConvertUniforms, Draw, EffectHooks, GpuCompositor, OpticalFlowRequest, Picture,
+    PictureKind, PictureSource, RenderLayer, RenderNode, SharedChain, SharedCopies, TemporalFrames, Uniforms,
 };
 use crate::effects::gaussian_blur::Plan;
 use crate::effects::image_filters::Frame;
@@ -253,7 +253,9 @@ impl ClipEffectHooks {
         Ok(true)
     }
 
-    /// The look kernel on the draw drawn upright first; `None` when it cannot run.
+    /// The look kernel on the draw drawn upright first; `None` when it cannot run. `done`: its picture when another copy of
+    /// the same draw already ran it (the draw upright knows no placement and no clip masks), filled otherwise.
+    #[allow(clippy::too_many_arguments)]
     fn apply_look(
         &self,
         c: &mut GpuCommands,
@@ -261,6 +263,7 @@ impl ClipEffectHooks {
         scratch: &mut Scratch,
         look: &FilmLook,
         p: &Draw,
+        done: &mut Option<GpuTexture>,
     ) -> Result<Option<Draw>, CompositorError> {
         if !look.needs_pass() {
             return Ok(None);
@@ -269,11 +272,18 @@ impl ClipEffectHooks {
         if w.max(h) > MAX_TEXTURE_SIZE {
             return Ok(None);
         }
-        let (a, b) = (scratch.image(w, h), scratch.image(w, h));
-        Self::draw_upright(comp, p, upright(&p.u, w, h), &a, c)?;
-        self.look.film_look(c, look, &a, &b)?;
+        let looked = match done {
+            Some(t) => t.clone(),
+            None => {
+                let (a, b) = (scratch.image(w, h), scratch.image(w, h));
+                Self::draw_upright(comp, p, upright(&p.u, w, h), &a, c)?;
+                self.look.film_look(c, look, &a, &b)?;
+                *done = Some(b.clone());
+                b
+            }
+        };
         let mut out = p.clone();
-        out.tex0 = Some(b);
+        out.tex0 = Some(looked);
         out.tex1 = None;
         out.u.mode = 3;
         out.u.linearize = 0;
@@ -353,8 +363,28 @@ impl ClipEffectHooks {
         Ok(Some(out))
     }
 
-    /// The plain draw of a layer turned into the draw(s) with its effects, in effect-list order.
-    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    /// What of a copy's placement the passes of `fx` read (see `shared_copies`): two copies with the same key have the same
+    /// chain pictures, bit for bit.
+    fn chain_key(c: &GpuCompositor, fx: &ClipEffects, layer: &RenderLayer, u: &Uniforms) -> ChainKey {
+        let passes = &fx.segments[..fx.segments.len().saturating_sub(1)];
+        let by_size = [false, true]
+            .iter()
+            .any(|l| effect_chain_factor(&fx.segments, 1, *l) != effect_chain_factor(&fx.segments, 2, *l));
+        let half = by_size
+            && !passes.is_empty()
+            && c.limits_color_work
+            && effect_work_factor(&layer.transform, Float2::new(u.size[0], u.size[1])) == 2;
+        let on_canvas = passes.iter().any(|s| s.scope.iter().any(|m| m.source == sq_core_model::MaskSource::Picture));
+        let placement = on_canvas.then(|| {
+            let s = [u.position, u.anchor, u.scale, [u.rot_cos, u.rot_sin]];
+            s.iter().flatten().chain(&u.tilt).map(|v| v.to_bits()).collect()
+        });
+        ChainKey { half, placement }
+    }
+
+    /// The plain draw of a layer turned into the draw(s) with its effects, in effect-list order. `shared`: the layer is one
+    /// copy of a shutter.
+    #[allow(clippy::too_many_arguments)]
     fn finish(
         &self,
         c: &mut GpuCompositor,
@@ -362,6 +392,7 @@ impl ClipEffectHooks {
         p0: Draw,
         layer: &RenderLayer,
         cmds: &mut GpuCommands,
+        shared: Option<&mut SharedCopies>,
         draws: &mut Vec<Draw>,
     ) -> Result<(), CompositorError> {
         let own;
@@ -374,6 +405,38 @@ impl ClipEffectHooks {
         if fx.is_empty() {
             return Ok(());
         }
+        let Some(shared) = shared else {
+            let (fin, _) = self.chain(c, scratch, p0, layer, fx, false, cmds)?;
+            return self.emit(c, scratch, fx, layer, fin, &mut None, cmds, draws);
+        };
+        let key = Self::chain_key(c, fx, layer, &p0.u);
+        let at = match shared.chains.iter().position(|s| s.key == key) {
+            Some(i) => i,
+            None => {
+                let (draw, refocus) = self.chain(c, scratch, p0.clone(), layer, fx, true, cmds)?;
+                shared.chains.push(SharedChain { key, draw, refocus, look: None });
+                shared.chains.len() - 1
+            }
+        };
+        let chain = &mut shared.chains[at];
+        let fin = chain.placed(&p0.u);
+        self.emit(c, scratch, fx, layer, fin, &mut chain.look, cmds, draws)
+    }
+
+    /// The passes of `fx` before the clip masks: the last draw, and whether they grew the picture of a tilted layer (its
+    /// camera distance then follows the draw's size). `keep_input`: other copies still read the picture of `p0`.
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    fn chain(
+        &self,
+        c: &mut GpuCompositor,
+        scratch: &mut Scratch,
+        p0: Draw,
+        layer: &RenderLayer,
+        fx: &ClipEffects,
+        keep_input: bool,
+        cmds: &mut GpuCommands,
+    ) -> Result<(Draw, bool), CompositorError> {
+        let input = p0.tex0.clone();
         let mut p = p0;
         p.blend = layer.blend_mode;
         if fx.anti_flicker > 0.0
@@ -388,7 +451,7 @@ impl ClipEffectHooks {
             if let Some(seg) = segs.first() {
                 configure(&mut p.u, seg, p.radius_factor, 1.0, Some(layer.corner_radius));
             }
-            return self.emit(c, scratch, fx, layer, p, cmds, draws);
+            return Ok((p, false));
         }
 
         let layer_size = p.u.size;
@@ -439,6 +502,7 @@ impl ClipEffectHooks {
         for seg in &segs[..segs.len() - 1] {
             let pl = plan(seg, cur_size);
             let (tw, th) = (pl.texture_width as u32, pl.texture_height as u32);
+            let (mark, previous) = (scratch.mark(), cur.tex0.clone());
             let mut a = scratch.image(tw, th);
             let pf = pl.factor as f32;
             let b =
@@ -540,6 +604,14 @@ impl ClipEffectHooks {
             next.u.size = cur_size;
             cur = next;
             first = false;
+            // This step's temporaries and the previous step's result are read by no later pass: back to the pool now
+            // (see `Scratch::release_since`), so a long chain on a 4K layer does not hold a few 4K textures per step.
+            scratch.release_since(mark, cur.tex0.as_ref());
+            if let Some(previous) =
+                previous.filter(|t| !(keep_input && input.as_ref().is_some_and(|i| i.texture() == t.texture())))
+            {
+                scratch.release(&previous);
+            }
         }
 
         let mut fin = cur;
@@ -566,7 +638,7 @@ impl ClipEffectHooks {
         if cut_to_frame {
             cut_to_mask_rect(&mut fin.u);
         }
-        self.emit(c, scratch, fx, layer, fin, cmds, draws)
+        Ok((fin, true))
     }
 
     /// The last step of a layer's chain: clip masks, film look and Gate Weave on the final draw.
@@ -578,6 +650,7 @@ impl ClipEffectHooks {
         fx: &ClipEffects,
         layer: &RenderLayer,
         mut q: Draw,
+        looked: &mut Option<GpuTexture>,
         cmds: &mut GpuCommands,
         draws: &mut Vec<Draw>,
     ) -> Result<(), CompositorError> {
@@ -596,9 +669,9 @@ impl ClipEffectHooks {
             &mut q,
         );
         if fx.look.needs_pass()
-            && let Some(looked) = self.apply_look(cmds, c, scratch, &fx.look, &q)?
+            && let Some(done) = self.apply_look(cmds, c, scratch, &fx.look, &q, looked)?
         {
-            q = looked;
+            q = done;
         }
         if let Some(weave) = &fx.look.weave {
             apply_weave(weave, &mut q.u);
@@ -623,7 +696,21 @@ impl EffectHooks for ClipEffectHooks {
         draws: &mut Vec<Draw>,
     ) -> Result<(), CompositorError> {
         let mut scratch = lock(&self.scratch);
-        self.finish(c, &mut scratch, draw, layer, cmds, draws)
+        self.finish(c, &mut scratch, draw, layer, cmds, None, draws)
+    }
+
+    fn finish_copy(
+        &self,
+        c: &mut GpuCompositor,
+        draw: Draw,
+        layer: &RenderLayer,
+        _format: &SequenceFormat,
+        cmds: &mut GpuCommands,
+        shared: &mut SharedCopies,
+        draws: &mut Vec<Draw>,
+    ) -> Result<(), CompositorError> {
+        let mut scratch = lock(&self.scratch);
+        self.finish(c, &mut scratch, draw, layer, cmds, Some(shared), draws)
     }
 
     fn encode_picture_mattes(

@@ -8,7 +8,7 @@
 //!   delete and rearrange work inside the run and never touch the main track.
 //! - Position move: overwrite without rippling, leaves a hole behind (`position_move`).
 
-use crate::timeline_edits::TimelineEditsExt as _;
+use crate::timeline_landing::{ClipMove, TimelineLandingExt as _};
 use crate::timeline_magnetic::{MagneticExt, MagneticScope, MagneticStay};
 use crate::timeline_magnetic_ops::MagneticOpsExt;
 use sq_core_model::{Clip, EditError, Timeline};
@@ -282,8 +282,8 @@ impl FastCutStorylinesExt for Timeline {
 
     fn position_move(&mut self, id: Id, t: Time, track: Option<Id>, ids: &mut dyn IdSource) -> Result<(), EditError> {
         if !self.is_fast_cut() {
-            self.move_clip(id, t, track, &BTreeMap::new(), None, ids)?;
-            return Ok(());
+            let partners = BTreeMap::new();
+            return self.move_groups(&[ClipMove { clip: id, to: t, track, partners: &partners, copy: None }], ids);
         }
         let mi = self.main_track_index().filter(|_| self.find(id).is_some()).ok_or(EditError::ClipNotFound)?;
         let mut at = t.max(Time::ZERO);
@@ -293,7 +293,9 @@ impl FastCutStorylinesExt for Timeline {
         }
         let mut work = self.clone();
         let scope = MagneticScope { involving: [id].into(), stay: MagneticStay::All, ..MagneticScope::default() };
-        work.magnetic_edit(scope, ids, |tl, ids| tl.move_clip(id, at, track, &BTreeMap::new(), None, ids))?;
+        work.magnetic_edit(scope, ids, |tl, ids| {
+            tl.move_groups(&[ClipMove { clip: id, to: at, track, partners: &BTreeMap::new(), copy: None }], ids)
+        })?;
         *self = work;
         Ok(())
     }

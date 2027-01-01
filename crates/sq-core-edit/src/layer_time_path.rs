@@ -214,4 +214,24 @@ mod tests {
         assert_eq!(u3.source_time(fd() * 145), None);
         assert_eq!(u3.source_time(fd() * 99), None);
     }
+
+    #[test]
+    fn opacity_of_a_nested_clip_reaches_every_layer_inside_it_as_a_group_factor() {
+        let mut ids = SequentialIds::default();
+        let normal = ClipSpeed::new(1, 1);
+        let clips = vec![file(&mut ids, 0, 20, normal, false)];
+        let inner = Timeline::new(ids.next_id(), "inner", SequenceFormat::new(fd()), vec![track(&mut ids, clips)]);
+        let mut n = nested(&mut ids, &inner, 0, 20, 0);
+        n.animation.opacity.value = 0.5;
+        let tracks = vec![track(&mut ids, vec![n.clone()])];
+        let top = Timeline::new(ids.next_id(), "top", SequenceFormat::new(fd()), tracks);
+        let resolver = |id: Id| if id == inner.id { Some(&inner) } else { None };
+        let layers = top.video_layers(fd() * 5, &resolver, &LayerHooks::plain(), None);
+        assert_eq!(layers.len(), 1);
+        assert_eq!(layers[0].groups.len(), 1);
+        assert_eq!(layers[0].groups[0].clip, n.id);
+        assert_eq!(layers[0].groups[0].transform.opacity, 0.5);
+        // The inner layer itself stays opaque: the factor sits on the group image once.
+        assert_eq!(layers[0].transform.opacity, 1.0);
+    }
 }

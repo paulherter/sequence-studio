@@ -5,7 +5,7 @@
 
 use crate::proxy::{FfmpegProxyTranscoder, wall_clock};
 use sq_core_model::{MediaRef, Timeline};
-use sq_core_time::Id;
+use sq_core_time::{Id, Time};
 use sq_editor_session::es08_media::{
     AutoProxyDeps, AutoProxyService, DiskSpace, ProjectMediaResolver, ProxyDecisionWork, ProxyOutcome, ResolverDeps,
 };
@@ -98,6 +98,12 @@ impl ProxyHost {
     ) -> ProxyHost {
         let disk: Arc<dyn Fn(&Path) -> DiskSpace + Send + Sync> = Arc::new(|dir| {
             let (free, total) = sq_platform::volume_bytes(dir);
+            // Test switch: SQ_TEST_DISK_FREE_GB pretends the volume has that much free (shows the low-space notice).
+            let free = std::env::var("SQ_TEST_DISK_FREE_GB")
+                .ok()
+                .and_then(|v| v.parse::<i64>().ok())
+                .map(|g| g << 30)
+                .or(free);
             DiskSpace { free, total }
         });
         ProxyHost::with_cache_and_disk(directory, defaults, machine, wake, disk)
@@ -148,6 +154,7 @@ impl ProxyHost {
         for work in self.service.take_decision_work() {
             let (tx, resolver, wake) = (self.tx.clone(), Arc::clone(&self.resolver), Arc::clone(&self.wake));
             let _ = std::thread::Builder::new().name("sq-proxy-decide".into()).spawn(move || {
+                sq_os::thread::set_current_thread_role(sq_os::thread::Role::Background);
                 // Opening the original reads its frame table and starts a decoder (the rule needs both).
                 let outcome = guarded_outcome(|| {
                     let _ = resolver.demuxer(work.media);
@@ -159,8 +166,10 @@ impl ProxyHost {
         }
         for job in self.service.take_started_jobs() {
             let (tx, wake) = (self.tx.clone(), Arc::clone(&self.wake));
-            let _ =
-                std::thread::Builder::new().name("sq-proxy-transcode".into()).spawn(move || run_job(&job, &tx, &wake));
+            let _ = std::thread::Builder::new().name("sq-proxy-transcode".into()).spawn(move || {
+                sq_os::thread::set_current_thread_role(sq_os::thread::Role::Background);
+                run_job(&job, &tx, &wake)
+            });
         }
     }
 
@@ -185,6 +194,7 @@ fn guarded_job(f: impl FnOnce() -> Result<ProxyRecord, JobError>) -> Result<Prox
 }
 
 fn run_job(job: &StartedJob, tx: &Sender<Done>, wake: &Arc<dyn Fn() + Send + Sync>) {
+    let _span = sq_os::trace::span("proxy", "proxy job");
     let mut last = -1.0;
     let mut progress = |p: f64| {
         // About every 2 %: the UI redraws on each message.
@@ -208,6 +218,11 @@ impl SessionProxyServing for ProxyHost {
         self.resolver.update(media, None);
         self.service.sync(media, project_id, active_timeline);
         self.dispatch();
+    }
+
+    fn set_playhead(&mut self, playhead: Time) {
+        self.service.set_playhead(playhead);
+        self.dispatch(); // a dropped far job is decided again
     }
 
     fn take_effects(&mut self) -> Vec<ProxyEffect> {
@@ -234,6 +249,10 @@ impl SessionProxyServing for ProxyHost {
         self.dispatch();
     }
 
+    fn proxies_settled(&self) -> bool {
+        !self.service.needs_busy_polling()
+    }
+
     fn background_jobs(&self) -> Vec<BackgroundProxyJob> {
         self.service
             .queue
@@ -249,6 +268,10 @@ impl SessionProxyServing for ProxyHost {
                 }
             })
             .collect()
+    }
+
+    fn take_disk_notice(&mut self) -> Option<String> {
+        self.service.take_disk_notice()
     }
 
     fn cancel_job(&mut self, id: &str) {
@@ -342,7 +365,9 @@ mod tests {
 
     #[test]
     fn the_service_makes_a_proxy_that_playback_opens_and_pause_does_not() {
-        let Some(mut r) = rig("e2e") else { return };
+        let Some(mut r) = rig("e2e") else {
+            sq_os::skip_test!("not checked: let Some(mut r) = rig(e2e)");
+        };
         let id = r.media.id;
         r.host.sync(std::slice::from_ref(&r.media), Some(Id::from_u128(7)), None);
         let seen = pump_until(&mut r, |h| h.service().ready_media().contains(&id));
@@ -374,7 +399,9 @@ mod tests {
     /// The monitor plays: the running transcode makes no progress until the picture rests (and a cancel still ends it).
     #[test]
     fn a_running_transcode_stands_still_while_the_monitor_plays() {
-        let Some(tool) = ffmpeg_tool() else { return };
+        let Some(tool) = ffmpeg_tool() else {
+            sq_os::skip_test!("not checked: let Some(tool) = ffmpeg_tool()");
+        };
         let dir = std::env::temp_dir().join(format!("sq-proxy-hold-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(std::fs::create_dir_all(&dir).is_ok());
@@ -385,7 +412,7 @@ mod tests {
             .arg(&clip)
             .status();
         if !made.is_ok_and(|s| s.success()) {
-            return;
+            sq_os::skip_test!("not checked: ffmpeg could not make the test clip");
         }
         let steps = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut mark = sq_playback::engine::activity::PlayMark::new(PlayActivity::shared());
@@ -418,7 +445,9 @@ mod tests {
 
     #[test]
     fn cancel_on_a_background_row_stops_the_job_and_no_proxy_appears() {
-        let Some(mut r) = rig("cancel") else { return };
+        let Some(mut r) = rig("cancel") else {
+            sq_os::skip_test!("not checked: let Some(mut r) = rig(cancel)");
+        };
         let id = r.media.id;
         r.host.sync(std::slice::from_ref(&r.media), Some(Id::from_u128(7)), None);
         pump_until(&mut r, |h| !h.background_jobs().is_empty());

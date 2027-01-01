@@ -277,8 +277,10 @@ fn upload(gpu: &Gpu, w: u32, h: u32, data: &[u16]) -> GpuTexture {
 }
 
 #[test]
-fn all_64_pipelines_build() -> R<()> {
-    let Some(gpu) = gpu() else { return Ok(()) };
+fn all_pipelines_build() -> R<()> {
+    let Some(gpu) = gpu() else {
+        sq_os::skip_test_ok!("no GPU adapter");
+    };
     let mut built = 0;
     for e in ENTRIES {
         match e.stage {
@@ -304,13 +306,15 @@ fn all_64_pipelines_build() -> R<()> {
         }
         built += 1;
     }
-    assert_eq!(built, 64);
+    assert_eq!(built, 66);
     Ok(())
 }
 
 #[test]
 fn g2_passes() -> R<()> {
-    let Some(gpu) = gpu() else { return Ok(()) };
+    let Some(gpu) = gpu() else {
+        sq_os::skip_test_ok!("no GPU adapter");
+    };
     let (w, h) = (256u32, 144u32);
     let src_data = input_image(w, h);
     let src = upload(&gpu, w, h, &src_data);
@@ -481,7 +485,9 @@ fn g2_passes() -> R<()> {
 
 #[test]
 fn bad_calls_are_errors() -> R<()> {
-    let Some(gpu) = gpu() else { return Ok(()) };
+    let Some(gpu) = gpu() else {
+        sq_os::skip_test_ok!("no GPU adapter");
+    };
     assert!(matches!(gpu.compute_pipeline("Nope", "nope", F16), Err(GpuError::Pipeline(_))));
     assert!(gpu.compute_pipeline("Blur", "gaussianBlur1D", PixelFormat::Bgra8Unorm).is_err());
     let mut cmds = gpu.commands();
@@ -500,7 +506,9 @@ fn bad_calls_are_errors() -> R<()> {
 /// DrawQuads has its own layout (quads in a read-only raw buffer at t9/buffer(1)): one solid quad lands where it should.
 #[test]
 fn draw_quads_solid_rect() -> R<()> {
-    let Some(gpu) = gpu() else { return Ok(()) };
+    let Some(gpu) = gpu() else {
+        sq_os::skip_test_ok!("no GPU adapter");
+    };
     let quad = Bytes(Vec::new())
         .f(&[4.0, 4.0, 8.0, 8.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 16.0, 16.0])
         .0

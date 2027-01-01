@@ -17,11 +17,11 @@ pub fn gpu() -> Option<Arc<Gpu>> {
     static GPU: OnceLock<Option<Arc<Gpu>>> = OnceLock::new();
     GPU.get_or_init(|| match Gpu::new() {
         Ok(g) => {
-            eprintln!("adapter: {} ({:?})", g.info().name, g.info().backend);
+            sq_os::errln!("adapter: {} ({:?})", g.info().name, g.info().backend);
             Some(g)
         }
         Err(e) => {
-            eprintln!("skipping GPU tests: {e}");
+            sq_os::errln!("skipping GPU tests: {e}");
             None
         }
     })
@@ -52,6 +52,10 @@ pub fn upload(gpu: &Gpu, img: &Image) -> GpuTexture {
 
 /// The pixels of an `Rgba16Float` texture.
 pub fn download(gpu: &Arc<Gpu>, t: &GpuTexture) -> Result<Image, GpuError> {
+    // Every pass of the effect tests is one the app builds at its start, in the format it writes: none compiles during playback.
+    let warm = sq_gpu::pipelines::warm_compute();
+    let cold: Vec<_> = gpu.compute_keys().into_iter().filter(|k| !warm.contains(k)).collect();
+    assert!(cold.is_empty(), "compiled at first use, the picture stands still meanwhile: {cold:?}");
     let bytes = gpu.read_texture(t)?;
     let v: Vec<f32> = bytes.as_chunks::<2>().0.iter().map(|c| unhalf(u16::from_le_bytes(*c))).collect();
     Ok(Image::from_fn(t.width() as usize, t.height() as usize, |x, y| {

@@ -17,6 +17,7 @@ use sq_core_edit::timeline_cut_keys::{CutOutStep, JLCut, TimelineCutKeysExt, cut
 use sq_core_edit::timeline_duplicate::TimelineDuplicateExt;
 use sq_core_edit::timeline_edit_targets::{EditOutcome, TimelineEditTargetsExt};
 use sq_core_edit::timeline_edits::{CopySpec, SlipKeyframes, TimelineEditsExt};
+use sq_core_edit::timeline_landing::{ClipMove, TimelineLandingExt as _};
 use sq_core_edit::timeline_magnetic_ops::MagneticOpsExt;
 use sq_core_edit::timeline_magnetic_verbs::MagneticVerbsExt;
 use sq_core_edit::timeline_markers::TimelineMarkersExt;
@@ -184,11 +185,8 @@ impl TimelineEdit {
     pub fn apply(&self, t: &mut Timeline, ids: &mut dyn IdSource) -> Result<(), EditError> {
         match self {
             TimelineEdit::AddTrack(track) => t.tracks.push(track.clone()),
-            TimelineEdit::Move { clip, to, track } => {
-                t.move_clip(*clip, *to, *track, &BTreeMap::new(), None, ids)?;
-            }
-            TimelineEdit::MoveGroup { clip, to, track, partners } => {
-                t.move_clip(*clip, *to, *track, partners, None, ids)?;
+            TimelineEdit::Move { .. } | TimelineEdit::MoveGroup { .. } | TimelineEdit::CopyGroup { .. } => {
+                t.move_groups(self.group_move(&BTreeMap::new()).as_slice(), ids)?;
             }
             TimelineEdit::MoveInsert { clip, to, track } => t.move_insert(*clip, *to, *track, ids)?,
             TimelineEdit::InsertMove { clip, to, track } => t.insert_move(*clip, *to, *track, ids)?,
@@ -224,9 +222,6 @@ impl TimelineEdit {
             TimelineEdit::AddEdit { at, tracks } => {
                 t.add_edit(*at, tracks.as_deref(), ids)?;
             }
-            TimelineEdit::CopyGroup { clip, to, track, partners, spec } => {
-                t.move_clip(*clip, *to, *track, partners, Some(spec), ids)?;
-            }
             TimelineEdit::InsertCopy { clip, to, track, spec } => t.insert_copy(*clip, *to, *track, spec, ids)?,
             TimelineEdit::Nudge { clips, by } => {
                 t.nudge(&clips.iter().copied().collect(), *by, ids)?;
@@ -250,12 +245,7 @@ impl TimelineEdit {
             TimelineEdit::FastCut(f) => f.apply_to(t, ids)?,
             TimelineEdit::Only { clips, edits } => {
                 let set: BTreeSet<Id> = clips.iter().copied().collect();
-                t.editing_only(&set, ids, |w, ids| {
-                    for e in edits {
-                        e.apply(w, ids)?;
-                    }
-                    Ok(())
-                })?;
+                t.editing_only(&set, ids, |w, ids| Self::apply_run(edits, w, ids))?;
             }
         }
         Ok(())
@@ -265,10 +255,43 @@ impl TimelineEdit {
     // Swift: ToolState.swift:297
     pub fn apply_all(edits: &[TimelineEdit], t: &Timeline, ids: &mut dyn IdSource) -> Result<Timeline, EditError> {
         let mut out = t.clone();
-        for e in edits {
-            e.apply(&mut out, ids)?;
-        }
+        Self::apply_run(edits, &mut out, ids)?;
         Ok(out)
+    }
+
+    /// Applies `edits` in order. Moves of several groups in a row are one step: all are lifted before the first lands, so
+    /// they never cut each other's old places, and the tracks are rebuilt once instead of once per clip.
+    fn apply_run(edits: &[TimelineEdit], t: &mut Timeline, ids: &mut dyn IdSource) -> Result<(), EditError> {
+        let none = BTreeMap::new();
+        let mut rest = edits;
+        while let Some(first) = rest.first() {
+            let mut moved: BTreeSet<Id> = BTreeSet::new();
+            let run: Vec<ClipMove> = rest
+                .iter()
+                .map_while(|e| e.group_move(&none))
+                // The same group twice in a list: the second move starts from where the first one ended.
+                .take_while(|m| t.linked_group(m.clip).is_ok_and(|g| g.iter().all(|x| moved.insert(x.clip.id))))
+                .collect();
+            if run.len() > 1 {
+                t.move_groups(&run, ids)?;
+                rest = &rest[run.len()..];
+            } else {
+                first.apply(t, ids)?;
+                rest = &rest[1..];
+            }
+        }
+        Ok(())
+    }
+
+    /// A plain move or copy of one linked group.
+    fn group_move<'a>(&'a self, none: &'a BTreeMap<Id, Id>) -> Option<ClipMove<'a>> {
+        let (clip, to, track, partners, copy) = match self {
+            TimelineEdit::Move { clip, to, track } => (clip, to, track, none, None),
+            TimelineEdit::MoveGroup { clip, to, track, partners } => (clip, to, track, partners, None),
+            TimelineEdit::CopyGroup { clip, to, track, partners, spec } => (clip, to, track, partners, Some(spec)),
+            _ => return None,
+        };
+        Some(ClipMove { clip: *clip, to: *to, track: *track, partners, copy })
     }
 }
 

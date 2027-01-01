@@ -399,3 +399,42 @@ fn dropping_a_pool_right_after_it_starts_never_hangs() {
     });
     assert!(rx.recv_timeout(std::time::Duration::from_secs(60)).is_ok(), "a pool drop hung");
 }
+
+/// A look at a file on a sleeping or unplugged disk can hang for as long as the disk likes. The owner of a patient pool
+/// (the app at Quit) goes on after the pool's patience, and work that never started is thrown away.
+#[test]
+fn dropping_a_pool_that_lets_go_never_waits_for_a_hanging_job() {
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (started_tx, started) = std::sync::mpsc::channel::<()>();
+    let (queued_tx, queued) = std::sync::mpsc::channel::<()>();
+    let pool = sq_runtime::pool::WorkerPool::threads(1).letting_go_after(std::time::Duration::from_millis(50));
+    pool.execute(move || {
+        let _ = started_tx.send(());
+        let _ = held.recv_timeout(std::time::Duration::from_secs(20));
+    });
+    pool.execute(move || {
+        let _ = queued_tx.send(());
+    });
+    started.recv().expect("the job hangs on its worker");
+    let from = std::time::Instant::now();
+    drop(pool);
+    assert!(from.elapsed() < std::time::Duration::from_secs(5), "waited {:?}", from.elapsed());
+    drop(release);
+    assert!(queued.recv().is_err(), "the job behind it never ran");
+}
+
+/// A job that is nearly done still ends before the pool is gone.
+#[test]
+fn a_pool_that_lets_go_waits_for_a_short_job() {
+    let (started_tx, started) = std::sync::mpsc::channel::<()>();
+    let (done_tx, done) = std::sync::mpsc::channel::<()>();
+    let pool = sq_runtime::pool::WorkerPool::threads(1).letting_go_after(std::time::Duration::from_secs(20));
+    pool.execute(move || {
+        let _ = started_tx.send(());
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let _ = done_tx.send(());
+    });
+    started.recv().expect("started");
+    drop(pool);
+    assert!(done.try_recv().is_ok());
+}

@@ -73,6 +73,8 @@ pub trait ProgramEngine {
     fn end_scrub(&mut self);
     fn quality(&self) -> DecodeScale;
     fn set_quality(&mut self, quality: DecodeScale);
+    /// The Program monitor's picture size in pixels: playback may compose at that size when it is smaller than the sequence.
+    fn set_view_size(&mut self, _width: u32, _height: u32) {}
     /// The position the engine moved to since the last call (Swift `onPositionChange`), if any.
     fn take_position_change(&mut self) -> Option<Time>;
     /// For downcasts in tests and adapters (`StubProgramEngine`).
@@ -142,6 +144,8 @@ pub trait ProgramEngine {
     }
     fn set_proxy_use(&mut self, _use: ProxyUse) {}
     fn proxies_changed(&mut self, _ids: &BTreeSet<Id>) {}
+    /// Media whose ready proxy plays while playing at any quality (software-decoded on this machine).
+    fn set_proxy_playback_media(&mut self, _ids: &BTreeSet<Id>) {}
     fn set_project_live_ducking(&mut self, _setting: Option<ProjectLiveDucking>) {}
     fn set_dialogue_silences(&mut self, _provider: Option<Arc<dyn DialogueSilenceProvider + Send + Sync>>) {}
     fn power_policy(&self) -> PowerPolicy {
@@ -185,6 +189,8 @@ pub struct StubProgramEngine {
     pub monitor_gain: Option<sq_audiofx::monitor_gain::MonitorSetting>,
     pub channel_monitor: Option<sq_audiofx::channel_monitor::ChannelMonitor>,
     pub proxy_use: Option<ProxyUse>,
+    /// The last media set handed to `set_proxy_playback_media`.
+    pub proxy_playback_media: Option<BTreeSet<Id>>,
     /// View > Audio Scrubbing and Show Captions in Program Monitor, as a real engine keeps them.
     pub audio_scrubbing: bool,
     pub shows_captions: bool,
@@ -219,6 +225,7 @@ impl StubProgramEngine {
             monitor_gain: None,
             channel_monitor: None,
             proxy_use: None,
+            proxy_playback_media: None,
             audio_scrubbing: false,
             shows_captions: true,
             proxy_changes: Vec::new(),
@@ -377,6 +384,9 @@ impl ProgramEngine for StubProgramEngine {
     fn proxies_changed(&mut self, ids: &BTreeSet<Id>) {
         self.proxy_changes.push(ids.clone());
     }
+    fn set_proxy_playback_media(&mut self, ids: &BTreeSet<Id>) {
+        self.proxy_playback_media = Some(ids.clone());
+    }
     fn set_project_live_ducking(&mut self, setting: Option<ProjectLiveDucking>) {
         self.project_duckings.push(setting);
     }
@@ -421,13 +431,23 @@ pub trait SessionProxyServing {
     /// What the monitors must be told since the last call (Swift held weak references to the engines and told them
     /// itself): the session applies it to the Program engine and every alive auxiliary engine.
     fn take_effects(&mut self) -> Vec<crate::ProxyEffect>;
+    /// The playhead's timeline position, every frame: sources near it are transcoded first. The default does nothing.
+    fn set_playhead(&mut self, _playhead: Time) {}
     /// `PowerPolicy::pauses_background_jobs`: no new proxy transcode starts while held. The default does nothing.
     fn set_held(&mut self, _held: bool) {}
     /// Takes what the workers finished and hands them new work (the app calls it every frame). The default does nothing.
     fn pump(&mut self) {}
+    /// No proxy decision or transcode is live any more (the headless `--wait-proxies` bench waits for it). Default: settled.
+    fn proxies_settled(&self) -> bool {
+        true
+    }
     /// The unfinished transcodes, for the export queue's background list. The default has none.
     fn background_jobs(&self) -> Vec<BackgroundProxyJob> {
         Vec::new()
+    }
+    /// The line "no room for preview files" the first time proxies are refused in this project (shown once). Default none.
+    fn take_disk_notice(&mut self) -> Option<String> {
+        None
     }
     /// Cancel of a background job's row (`BackgroundProxyJob::id`).
     fn cancel_job(&mut self, _id: &str) {}

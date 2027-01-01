@@ -9,7 +9,7 @@
 //!   distinct LUT set and media, and cached. Loading reads and parses files, so it never happens on the render thread:
 //!   `pipeline` schedules it in the background on a miss and serves the owner's previous pipeline until `on_warmed` fires
 //!   (the engine answers with a redraw). `warm` (timeline push) re-checks file LUT stamps, so an edited `.cube` is reloaded,
-//!   and retries LUTs that failed. `pipeline_blocking` (export) loads inline.
+//!   and retries LUTs that failed. `pipeline_blocking` (paused pictures, export) loads inline.
 //! - The pipeline itself (the numbers: sliders, wheels, curves, vignette; uploaded as uniforms) is assembled from those
 //!   cached LUTs without I/O whenever the grade changes, and remembered per owner so an unchanged grade costs one comparison.
 
@@ -84,6 +84,8 @@ struct State {
     /// Keys in load order (oldest first) for eviction.
     order: Vec<LutKey>,
     generation: u64,
+    /// Counts the invalidations: a load that began before one is not kept.
+    epoch: u64,
     on_warmed: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -109,7 +111,10 @@ struct Inner {
 
 impl Inner {
     fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        let t = sq_gpu::gpu::timing::sub_start();
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        sq_gpu::gpu::timing::sub_add(sq_gpu::gpu::timing::Sub::ColorLock, t);
+        guard
     }
 }
 
@@ -154,6 +159,22 @@ impl LayerColorResolver {
     /// the pipeline last served for the same `owner` (the clip; the media when `None`) keeps drawing: with `owner` a clip
     /// never shows another clip's grade of the same media.
     pub fn pipeline(&self, color: &ClipColor, media: Id, owner: Option<Id>) -> Option<Arc<ColorPipeline>> {
+        self.pipeline_or(color, media, owner, false)
+    }
+
+    /// `pipeline` for a playing picture: the render thread neither looks at a LUT file nor reads one, `warm` does both in the
+    /// background. Only an owner that never had a pipeline waits for its LUTs: it would flash ungraded.
+    pub fn pipeline_playing(&self, color: &ClipColor, media: Id, owner: Option<Id>) -> Option<Arc<ColorPipeline>> {
+        self.pipeline_or(color, media, owner, true)
+    }
+
+    fn pipeline_or(
+        &self,
+        color: &ClipColor,
+        media: Id,
+        owner: Option<Id>,
+        first_waits: bool,
+    ) -> Option<Arc<ColorPipeline>> {
         let info = (self.inner.media_info)(media);
         let key = lut_key(color, media, info.as_ref())?;
         let slot = owner.unwrap_or(media);
@@ -164,6 +185,10 @@ impl LayerColorResolver {
         let (found, due) = {
             let mut s = self.inner.state();
             match s.entries.get(&key).cloned() {
+                None if first_waits && !s.served.contains_key(&slot) => {
+                    drop(s);
+                    return self.pipeline_blocking(color, media, owner);
+                }
                 None => {
                     s.touch(slot);
                     (Lookup::Miss(s.served.get(&slot).and_then(|p| p.pipeline.clone())), true)
@@ -190,9 +215,14 @@ impl LayerColorResolver {
 
     /// Loads inline and caches (export, tests). Never returns a stale entry for edited LUT files.
     pub fn pipeline_blocking(&self, color: &ClipColor, media: Id, owner: Option<Id>) -> Option<Arc<ColorPipeline>> {
+        use sq_gpu::gpu::timing::{Sub, sub_add, sub_start};
+        let t = sub_start();
         let info = (self.inner.media_info)(media);
+        sub_add(Sub::GradeInfo, t);
         let key = lut_key(color, media, info.as_ref())?;
+        let t = sub_start();
         let entry = load(&self.inner, &key, media, false);
+        sub_add(Sub::GradeLoad, t);
         let slot = owner.unwrap_or(media);
         let hit = {
             let mut s = self.inner.state();
@@ -208,8 +238,20 @@ impl LayerColorResolver {
         };
         match hit {
             Some(p) => p,
-            None => assemble(&self.inner, color, media, info.as_ref(), &entry, slot),
+            None => {
+                let t = sub_start();
+                let built = assemble(&self.inner, color, media, info.as_ref(), &entry, slot);
+                sub_add(Sub::GradeAssemble, t);
+                built
+            }
         }
+    }
+
+    /// The LUTs `color` switches on that cannot be read: a frame would be drawn without them. Loads inline (export).
+    pub fn missing_luts(&self, color: &ClipColor, media: Id) -> Vec<LUTRef> {
+        let Some(key) = lut_key(color, media, (self.inner.media_info)(media).as_ref()) else { return Vec::new() };
+        let entry = load(&self.inner, &key, media, false);
+        key.refs.into_iter().filter(|r| !entry.luts.contains_key(r)).collect()
     }
 
     /// Schedules background LUT loads for the given layers (timeline push / color change).
@@ -217,17 +259,36 @@ impl LayerColorResolver {
         let mut seen = HashSet::new();
         for (color, media) in layers {
             let Some(key) = lut_key(color, *media, (self.inner.media_info)(*media).as_ref()) else { continue };
-            if seen.insert(key.clone()) {
+            if !key.refs.is_empty() && seen.insert(key.clone()) {
                 self.schedule(&key, *media, true);
             }
         }
     }
 
-    /// Drops cached LUTs (media relinked, project opened). The last served pipelines stay as fallbacks.
+    /// Drops cached LUTs (project opened). The last served pipelines stay as fallbacks.
     pub fn invalidate(&self) {
         let mut s = self.inner.state();
+        s.epoch += 1;
         s.entries.clear();
         s.order.clear();
+    }
+
+    /// `media` came, went or got another file: only LUTs stored inside those files are read again, and those that failed. A LUT
+    /// file of its own is told by its stamp (`warm`).
+    pub fn invalidate_media(&self, media: &HashSet<Id>) {
+        if media.is_empty() {
+            return;
+        }
+        if let Some(p) = &self.inner.lut_provider {
+            media.iter().for_each(|m| p.forget_media(*m));
+        }
+        let mut s = self.inner.state();
+        s.epoch += 1;
+        let inside =
+            |k: &LutKey| k.refs.iter().any(|r| matches!(r, LUTRef::Embedded { media: m } if media.contains(m)));
+        s.entries.retain(|k, e| e.retry_after.is_none() && !inside(k));
+        let State { entries, order, .. } = &mut *s;
+        order.retain(|k| entries.contains_key(k));
     }
 
     /// Waits for running background loads (tests).
@@ -381,7 +442,10 @@ fn load(inner: &Inner, key: &LutKey, media: Id, force: bool) -> LutEntry {
         .filter(|r| matches!(r, LUTRef::File { .. }))
         .filter_map(|r| inner.lut_provider.as_ref().and_then(|p| p.stamp(r)).map(|st| (r.clone(), st)))
         .collect();
-    let cached = inner.state().entries.get(key).cloned();
+    let (cached, epoch) = {
+        let s = inner.state();
+        (s.entries.get(key).cloned(), s.epoch)
+    };
     if let Some(e) = cached
         && e.stamps == stamps
         && e.retry_after.is_none_or(|t| !force && t > Instant::now())
@@ -399,7 +463,7 @@ fn load(inner: &Inner, key: &LutKey, media: Id, force: bool) -> LutEntry {
         }
     }
     if std::env::var("SQ_COLOR_LOG").is_ok_and(|v| v == "1") {
-        eprintln!(
+        sq_os::errln!(
             "COLOR: media={media:?} luts={}/{}{}",
             luts.len(),
             key.refs.len(),
@@ -416,9 +480,7 @@ fn load(inner: &Inner, key: &LutKey, media: Id, force: bool) -> LutEntry {
         let n = drop.len().min(s.order.len());
         s.order.drain(..n);
     }
-    if !s.entries.contains_key(key) {
-        s.order.push(key.clone());
-    }
+    s.order.retain(|k| k != key);
     s.generation += 1;
     let e = LutEntry {
         luts,
@@ -426,7 +488,10 @@ fn load(inner: &Inner, key: &LutKey, media: Id, force: bool) -> LutEntry {
         retry_after: failed.then(|| Instant::now() + FAILURE_RETRY),
         generation: s.generation,
     };
-    s.entries.insert(key.clone(), e.clone());
+    if s.epoch == epoch {
+        s.entries.insert(key.clone(), e.clone());
+        s.order.push(key.clone());
+    }
     e
 }
 
@@ -721,6 +786,32 @@ mod tests {
             r.pipeline(&c, SLOG, None).and_then(|p| p.creative_lut().map(|l| l.title.clone())).as_deref(),
             Some("v2")
         );
+    }
+
+    /// An import or a relink reads only what is stored inside the changed file again.
+    #[test]
+    fn a_changed_media_drops_only_the_luts_inside_it() {
+        let p = Arc::new(MutableProvider::default());
+        let (file, inside) = (LUTRef::File { path: "/a.cube".into() }, LUTRef::Embedded { media: SLOG });
+        p.set(&file, Some(constant_lut(0.1, "file")), None);
+        p.set(&inside, Some(constant_lut(0.2, "inside")), None);
+        let r = make(Some(Arc::clone(&p)), None);
+        let title = |c: &ClipColor, owner: u128| {
+            let made = r.pipeline_playing(c, SLOG, Some(Id::from_u128(owner)));
+            made.and_then(|p| p.creative_lut().map(|l| l.title.clone())).unwrap_or_default()
+        };
+        assert_eq!((title(&with_look(&file), 1), title(&with_look(&inside), 2)), ("file".into(), "inside".into()));
+        assert_eq!(p.lookups(), 2);
+        r.invalidate_media(&HashSet::from([REC709]));
+        assert_eq!(r.cached_count(), 2);
+        p.set(&inside, Some(constant_lut(0.3, "relinked")), None);
+        r.invalidate_media(&HashSet::from([SLOG]));
+        assert_eq!(r.cached_count(), 1);
+        assert_eq!(title(&with_look(&file), 1), "file");
+        assert_eq!(title(&with_look(&inside), 2), "inside", "the old look until the new one is read");
+        r.wait_until_idle();
+        assert_eq!(title(&with_look(&inside), 2), "relinked");
+        assert_eq!(p.lookups(), 3);
     }
 
     #[test]

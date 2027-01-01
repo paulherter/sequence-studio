@@ -32,6 +32,51 @@ use std::thread::JoinHandle;
 pub trait RasterProvider: Send + Sync {
     fn layer(&self, request: &LayerRequest, canvas: &SequenceFormat) -> Option<Raster>;
     fn caption(&self, layer: &CaptionLayerRequest, canvas: &SequenceFormat) -> Option<Raster>;
+    /// Draws what `layer` will need for the frames after `request` (one `frame_duration` apart, to the end of its clip)
+    /// and keeps it: the animation frames of a title. Called on a look-ahead thread, may take long. Returns the number of
+    /// pictures drawn.
+    fn layer_ahead(
+        &self,
+        _request: &LayerRequest,
+        _canvas: &SequenceFormat,
+        _frame_duration: sq_core_time::Time,
+    ) -> usize {
+        0
+    }
+    /// `layer` for a playing composite: never draws on the calling (render) thread. A picture that is not finished is asked
+    /// for at once and the last picture of the layer stands in, placed as `request` says.
+    fn layer_playing(&self, request: &LayerRequest, canvas: &SequenceFormat) -> Option<Raster> {
+        self.layer(request, canvas)
+    }
+    /// `caption` for a playing composite, drawn on a worker thread as well.
+    fn caption_playing(&self, layer: &CaptionLayerRequest, canvas: &SequenceFormat) -> Option<Raster> {
+        self.caption(layer, canvas)
+    }
+    /// True when `prepare` draws every kind of layer on worker threads: the per-clip warm-up (`layer_ahead`) is not needed.
+    fn draws_window(&self) -> bool {
+        false
+    }
+    /// The playhead is at timeline frame `frame`: the frames after it, counted in play direction (0 = `frame` itself), whose
+    /// layers the engine announces now with `prepare`. The default is the next frame at exactly 1x: at another rate the step
+    /// is the pacer's choice.
+    fn ahead_steps(&self, _frame: i64, rate: PlaybackRate) -> std::ops::Range<i64> {
+        if rate == PlaybackRate::FORWARD { 1..2 } else { 0..0 }
+    }
+    /// The drawn layers and captions timeline frame `frame` will show: draws what is missing and keeps it. The default draws
+    /// the captions on the calling thread.
+    fn prepare(
+        &self,
+        _layers: Vec<LayerRequest>,
+        captions: Vec<CaptionLayerRequest>,
+        canvas: &SequenceFormat,
+        _frame: i64,
+    ) {
+        for c in &captions {
+            let _ = self.caption(c, canvas);
+        }
+    }
+    /// The timeline changed: what was announced may not come.
+    fn restart_ahead(&self) {}
     /// A generator layer that cannot be read at all (an unreadable Lottie file, an undecodable Date Stamp) shows the offline
     /// slate instead of nothing. Asked only after `layer` returned `None`.
     fn is_offline(&self, _request: &LayerRequest, _canvas: &SequenceFormat) -> bool {
@@ -61,6 +106,11 @@ pub struct EngineDeps {
     pub display: Option<Arc<super::display_pacing::DisplayTiming>>,
     /// Decode threads (<= 4).
     pub workers: usize,
+    /// `Some(n)`: of the open files nothing needs right now the `n` most recent stay open and the older ones close
+    /// (`MemoryBudget::idle_decoders`); `None`: no file is ever closed before the project closes.
+    pub idle_decoders: Option<usize>,
+    /// Clips fully under an opaque picture are neither decoded nor drawn (`hidden_layers.rs`); off for the export.
+    pub skips_hidden: bool,
 }
 
 /// The gyro engine and how it is asked: `wait` blocks a frame until the clip's analysis is done (export), otherwise a clip
@@ -86,6 +136,8 @@ impl EngineDeps {
             frame_cache_bytes: 1 << 30,
             display: None,
             workers: 4,
+            idle_decoders: None,
+            skips_hidden: super::hidden_layers::enabled(),
         }
     }
 }
@@ -102,6 +154,9 @@ pub struct Shown {
     pub linear: Option<sq_gpu::frames::GpuTexture>,
     /// Every picture was drawn at its own size (false: a stand-in while the exact one decodes).
     pub exact: bool,
+    /// The display slot (glass time, microseconds on the display timing's epoch) this composite was composed for while
+    /// playing; `None` when paused or scrubbing (it shows at once).
+    pub slot_us: Option<i64>,
 }
 
 /// Numbers the UI reads without a round trip.
@@ -135,6 +190,10 @@ pub struct Status {
 
 pub(crate) struct Shared {
     pub(crate) shown: Mutex<Option<Arc<Shown>>>,
+    /// The composites composed ahead, by display slot: the window takes the one of its slot, not the newest.
+    queue: Mutex<super::slot_queue::SlotQueue<Arc<Shown>>>,
+    /// The position of the picture the window took last (`shown_for`).
+    in_window: Mutex<Option<Time>>,
     pub(crate) status: Mutex<Status>,
     /// Messages of the handle (commands, queries, stop) the render thread has not taken yet: a long wait on the GPU looks
     /// here, so a Stop or a Seek is not held up behind it (the channel itself cannot be peeked).
@@ -145,6 +204,8 @@ impl Default for Shared {
     fn default() -> Shared {
         Shared {
             shown: Mutex::new(None),
+            queue: Mutex::new(super::slot_queue::SlotQueue::default()),
+            in_window: Mutex::new(None),
             status: Mutex::new(Status {
                 position: Time::ZERO,
                 rate: None,
@@ -170,7 +231,34 @@ impl Default for Shared {
 
 impl Shared {
     pub(crate) fn publish(&self, shown: Shown) {
-        *self.shown.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(shown));
+        let shown = Arc::new(shown);
+        {
+            let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            match shown.slot_us {
+                Some(slot) => queue.push(slot, Arc::clone(&shown)),
+                None => {
+                    // Paused or scrubbing: no slots, the picture shows at once.
+                    queue.clear();
+                    queue.push(i64::MIN, Arc::clone(&shown));
+                }
+            }
+        }
+        *self.shown.lock().unwrap_or_else(PoisonError::into_inner) = Some(shown);
+    }
+
+    /// The composite for the present whose slot is `slot` (`(glass time, refresh interval)`); the newest one without a slot.
+    pub(crate) fn shown_for(&self, slot: Option<(i64, i64)>) -> Option<Arc<Shown>> {
+        let taken = slot.and_then(|(at, interval)| {
+            self.queue.lock().unwrap_or_else(PoisonError::into_inner).take_for(at, interval)
+        });
+        let shown = taken.or_else(|| self.shown.lock().unwrap_or_else(PoisonError::into_inner).clone());
+        *self.in_window.lock().unwrap_or_else(PoisonError::into_inner) = shown.as_ref().map(|s| s.position);
+        shown
+    }
+
+    /// The position of the picture the window took last; `None` when no window asks for pictures by slot.
+    pub(crate) fn position_in_window(&self) -> Option<Time> {
+        *self.in_window.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Sends `m` to the render thread; false when the thread is gone. Every sender of a command, query or stop goes through
@@ -210,7 +298,13 @@ pub(crate) enum Msg {
         key: Key,
         picture: Picture,
         scale: DecodeScale,
-        preview: bool,
+    },
+    /// A background job decoded the key picture of a GOP (`None`: it failed); `generation` is the media's at submit.
+    Strip {
+        media: Id,
+        gop: i64,
+        generation: u64,
+        outcome: super::key_strip::StripOutcome,
     },
     Finished {
         keys: Vec<Key>,
@@ -229,6 +323,8 @@ pub(crate) enum Msg {
         result: Option<Result<Box<super::media_source::MediaSource>, String>>,
     },
     Query(Box<dyn FnOnce(&mut ProgramEngine) + Send>),
+    /// The window took a new present slot: the loop runs now instead of at its next poll.
+    Wake,
     Stop,
 }
 
@@ -241,11 +337,15 @@ impl Msg {
 
 /// The engine's verbs (the Swift `ProgramEngine` protocol and the setters around it).
 pub enum Command {
-    SetTimeline { timeline: Box<Timeline>, sequences: HashMap<Id, Timeline> },
+    SetTimeline {
+        timeline: Box<Timeline>,
+        sequences: HashMap<Id, Timeline>,
+    },
     SetMedia(Vec<MediaRef>),
     MediaChanged(HashSet<Id>),
     SetProxyUse(super::proxy_picture::ProxyUse),
     ProxiesChanged(HashSet<Id>),
+    SetProxyPlaybackMedia(HashSet<Id>),
     Play(PlaybackRate),
     Pause,
     Seek(Time),
@@ -254,11 +354,14 @@ pub enum Command {
     Scrub(Time),
     EndScrub,
     SetQuality(DecodeScale),
+    /// The monitor's picture size in pixels (width, height).
+    SetViewSize((u32, u32)),
     SetPrefetchHalved(bool),
     SetPlayRange(Option<TimeRange>),
     SetLoops(bool),
     SetShowsCaptions(bool),
     SetTransparencyGrid(bool),
+    SetOutputSize(Option<(u32, u32)>),
     SetColorBypass(Option<ColorBypass>),
     SetLookPreview(Option<Box<LookPreview>>),
     SetFrameCacheBytes(usize),
@@ -279,7 +382,11 @@ impl ProgramEngine {
         let (engine_tx, engine_shared) = (tx.clone(), Arc::clone(&shared));
         let thread = std::thread::Builder::new()
             .name("sq-render".into())
-            .spawn(move || ProgramEngine::new(deps, engine_tx, engine_shared).run(&rx))
+            .spawn(move || {
+                // The thread every shown picture waits for: compose, publish. Decoder lanes are `Role::Decode`.
+                sq_os::thread::set_current_thread_role(sq_os::thread::Role::Interactive);
+                ProgramEngine::new(deps, engine_tx, engine_shared).run(&rx)
+            })
             .ok();
         ProgramHandle { tx, shared, thread }
     }
@@ -311,6 +418,10 @@ impl ProgramHandle {
     pub fn set_proxy_use(&self, proxy_use: super::proxy_picture::ProxyUse) {
         self.command(Command::SetProxyUse(proxy_use));
     }
+    /// Media whose ready proxy is read while playing at any quality (software-decoded on this machine).
+    pub fn set_proxy_playback_media(&self, ids: HashSet<Id>) {
+        self.command(Command::SetProxyPlaybackMedia(ids));
+    }
     /// The proxies of these media changed or went away: pictures and decoders of them are dropped, then reopened.
     pub fn proxies_changed(&self, ids: HashSet<Id>) {
         self.command(Command::ProxiesChanged(ids));
@@ -341,6 +452,10 @@ impl ProgramHandle {
     pub fn set_quality(&self, q: DecodeScale) {
         self.command(Command::SetQuality(q));
     }
+    /// The Program monitor's picture size in pixels; playback composes at that size when it is smaller than the sequence.
+    pub fn set_view_size(&self, width: u32, height: u32) {
+        self.command(Command::SetViewSize((width, height)));
+    }
     /// The play range the host stops or wraps at (None: the whole sequence); the picture never leads out of it.
     pub fn set_play_range(&self, range: Option<TimeRange>) {
         self.command(Command::SetPlayRange(range));
@@ -355,6 +470,11 @@ impl ProgramHandle {
     }
     pub fn set_shows_captions(&self, on: bool) {
         self.command(Command::SetShowsCaptions(on));
+    }
+    /// Export scaling on the GPU: every picture is composed at the sequence size and presented at `size` (bilinear, in
+    /// linear light). `None` = the sequence size.
+    pub fn set_output_size(&self, size: Option<(u32, u32)>) {
+        self.command(Command::SetOutputSize(size));
     }
     pub fn set_transparency_grid(&self, on: bool) {
         self.command(Command::SetTransparencyGrid(on));
@@ -373,6 +493,12 @@ impl ProgramHandle {
     /// The newest shown frame (the UI draws it and presents).
     pub fn latest_shown(&self) -> Option<Arc<Shown>> {
         self.shared.shown.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// The composite for the window's next present slot (`(glass time, refresh interval)`, see `DisplayTiming::next_slot`);
+    /// the newest one when the slot is unknown.
+    pub fn shown_for_slot(&self, slot: Option<(i64, i64)>) -> Option<Arc<Shown>> {
+        self.shared.shown_for(slot)
     }
 
     pub fn status(&self) -> Status {
@@ -401,12 +527,15 @@ impl ProgramHandle {
     }
 }
 
+/// How long the drop waits for the render thread: its own wait for the decode lanes and a slow picture fit well inside.
+const RENDER_THREAD_PATIENCE: std::time::Duration = std::time::Duration::from_secs(1);
+
 impl Drop for ProgramHandle {
     fn drop(&mut self) {
         self.shared.post(&self.tx, Msg::Stop);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        // It waits for its decode lanes first (`LanePool`), and a picture on the GPU is finished; held up longer than that it
+        // hangs on a file of a sleeping disk.
+        sq_os::thread::join_within(self.thread.take(), RENDER_THREAD_PATIENCE);
     }
 }
 

@@ -178,9 +178,10 @@ impl TimelinePanel {
     /// host then builds the menu with [`TimelineMenus::items`].
     pub fn context_select(&mut self, p: CGPoint) -> Vec<TimelineAction> {
         self.cancel_gesture();
+        let left: Vec<TimelineAction> = self.leave_item_lanes().into_iter().collect();
         self.feed_interaction();
         self.interaction.context_select(p, sq_editor_session::GestureModifiers::default());
-        self.refresh_from_interaction()
+        [left, self.refresh_from_interaction()].concat()
     }
 }
 
@@ -289,7 +290,7 @@ impl TimelineMenus {
             rows.push(row(out, "Grade All From This Camera", MenuEffect::GradeAllFromCamera));
         }
         if clip_menu {
-            rows = crate::clip_menu_groups::regroup_clip_menu(rows);
+            rows = crate::clip_menu_groups::regroup_clip_menu(rows, s.selection().len() >= 2);
         }
         Some(rows)
     }
@@ -869,13 +870,25 @@ impl TimelineMenus {
             }
             A::SaveAsPreset => return host.request(&TimelineEditorRequest::SaveClipPreset),
             A::MakeGraphic => {
-                s.make_graphic();
+                if !s.make_graphic() {
+                    return s.last_error().map(str::to_string);
+                }
             }
             A::NewColorMatte => {
                 if s.active_timeline().is_none() {
                     return Some("Open a sequence first.".to_string());
                 }
                 return host.request(&TimelineEditorRequest::NewColorMatte);
+            }
+            A::NewAdjustmentLayer => {
+                if s.active_timeline().is_none() {
+                    return Some("Open a sequence first.".to_string());
+                }
+                s.stop_playback();
+                if s.add_adjustment_layer(None, None, sq_core_time::Time::new(5, 1)).is_none() {
+                    return Some(s.last_error().unwrap_or("Could not add the adjustment layer.").to_string());
+                }
+                s.seek(s.playhead());
             }
             A::TogglePlaceSequencesAsClips => {
                 let on = !panel.tool_state().place_sequences_as_clips;
@@ -894,7 +907,7 @@ impl TimelineMenus {
     // MARK: Dialog flows (the Mac SQDialog sheets, as host prompts)
 
     /// `requestNest`: Combine… names the new sequence (`NestSheet` rules), then nests the selection.
-    fn nest(out: &MenuOutbox, s: &EditorSession, host: &mut TimelineHost) {
+    pub fn nest(out: &MenuOutbox, s: &EditorSession, host: &mut TimelineHost) {
         if s.selection().is_empty() {
             return;
         }

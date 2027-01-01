@@ -349,6 +349,75 @@ fn search_keeps_bins_with_matches_and_grouping_makes_headers() {
 }
 
 #[test]
+fn an_edit_that_leaves_the_media_alone_checks_no_file() {
+    let checks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = std::sync::Arc::clone(&checks);
+    let mut deps = ProjectPanelDeps::headless();
+    deps.status = std::sync::Arc::new(move |m| {
+        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        m.status()
+    });
+    let clip = media(2, "a.mov", "/x/a", 1920, Time::new(10, 1));
+    let mut p = project_with(vec![clip.clone()]);
+    let mut m = ProjectPanelModel::new(p.clone(), deps);
+    let at_open = checks.load(std::sync::atomic::Ordering::Relaxed);
+    p.timelines.push(sequence_using(clip.id));
+    m.set_project(p.clone());
+    assert_eq!(checks.load(std::sync::atomic::Ordering::Relaxed), at_open, "a timeline edit read the disk");
+    p.media.push(media(3, "b.mov", "/x/b", 1920, Time::new(10, 1)));
+    m.set_project(p);
+    assert_eq!(checks.load(std::sync::atomic::Ordering::Relaxed), at_open + 2, "new media is checked");
+}
+
+#[test]
+fn a_cleared_file_shows_offline_at_once() {
+    let mut deps = ProjectPanelDeps::headless();
+    deps.status = std::sync::Arc::new(|m| if m.path == "/x/u.mov" { MediaStatus::Ok } else { MediaStatus::Missing });
+    let used = media(2, "u.mov", "/x/u.mov", 3840, Time::new(10, 1));
+    let mut p = project_with(vec![used.clone()]);
+    p.timelines.push(sequence_using(used.id));
+    let mut s = session(p.clone());
+    let mut m = ProjectPanelModel::new(p, deps);
+    assert!(!m.is_offline(used.id));
+    assert_eq!(m.clear(&mut s, &[BinItemRef::Media(used.id)]).offlined, 1);
+    m.set_project(s.project().clone()); // what the host does on its next look
+    assert!(m.is_offline(used.id));
+}
+
+#[test]
+fn a_file_that_vanishes_while_the_media_stay_the_same_is_noticed_by_a_later_edit() {
+    let there = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let seen = std::sync::Arc::clone(&there);
+    let mut deps = ProjectPanelDeps::headless();
+    deps.status = std::sync::Arc::new(move |_| {
+        if seen.load(std::sync::atomic::Ordering::Relaxed) { MediaStatus::Ok } else { MediaStatus::Missing }
+    });
+    let pool = std::sync::Arc::clone(&deps.pool);
+    let clip = media(2, "a.mov", "/x/a", 1920, Time::new(10, 1));
+    let mut p = project_with(vec![clip.clone()]);
+    let mut m = ProjectPanelModel::new(p.clone(), deps);
+    assert!(!m.is_offline(clip.id));
+    there.store(false, std::sync::atomic::Ordering::Relaxed);
+    m.offline_checked = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(3));
+    p.timelines.push(sequence_using(clip.id));
+    m.set_project(p.clone());
+    assert_eq!(pool.pending(), 1, "the edit after the pause has the files checked on a worker");
+    m.take_offline_look();
+    assert!(!m.is_offline(clip.id), "a slow disk holds only the worker");
+    pool.step();
+    m.take_offline_look();
+    assert!(m.is_offline(clip.id), "the file is gone");
+    m.offline_checked = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(3));
+    m.set_project(p);
+    there.store(true, std::sync::atomic::Ordering::Relaxed);
+    m.refresh_offline();
+    there.store(false, std::sync::atomic::Ordering::Relaxed);
+    pool.step();
+    m.take_offline_look();
+    assert!(!m.is_offline(clip.id), "a newer check here wins over one that was under way");
+}
+
+#[test]
 fn offline_flag_follows_the_disk() {
     let here = file!();
     let ok =
@@ -435,7 +504,7 @@ fn menus_follow_the_selection() {
     let none = |_: &sq_uikit::editor_command::EditorCommand| String::new();
     let empty = ProjectPanelMenus::items(&ProjectMenuContext::new(), &none, Rc::clone(&run));
     let titles: Vec<_> = empty.iter().filter(|r| !r.title.is_empty()).map(|r| r.title.as_str()).collect();
-    assert_eq!(titles, ["New Folder", "New Sequence…", "New Color Matte…", "Import…", "Find…"]);
+    assert_eq!(titles, ["New Folder", "New Sequence…", "New Color Matte…", "New Adjustment Layer", "Import…", "Find…"]);
     let c = ProjectMenuContext {
         media: vec![id(1)],
         target_count: 1,

@@ -138,8 +138,10 @@ pub enum SectionAction {
     PickTemplateColor { current: EffectColor, anchor: CGRect },
     /// The text clip's template or animations changed (`updateTextClip`, or `updateTextClips` when several text clips are
     /// selected, which also needs `from`, `old_animations` and `forcing`). `continues` joins the open gesture's undo step.
+    /// With `layer` the text is that item of Graphic `clip` (`update_graphic_text`).
     UpdateText {
         clip: Id,
+        layer: Option<Id>,
         from: Box<TextTemplate>,
         to: Box<TextTemplate>,
         animations: Box<AnimationSet>,
@@ -229,6 +231,8 @@ pub struct ClipSectionsDraw {
     template_clip: Option<Id>,
     text_height: f64,
     text_clip: Option<Id>,
+    /// The picked text of the shown Graphic, while exactly one is picked: the Text block edits it below the Layer row.
+    text_item: Option<Id>,
     text_template: Option<TextTemplate>,
     text_animations: Option<AnimationSet>,
     text_gesture_open: bool,
@@ -276,6 +280,7 @@ impl ClipSectionsDraw {
             template_clip: None,
             text_height: 0.0,
             text_clip: None,
+            text_item: None,
             text_template: None,
             text_animations: None,
             text_gesture_open: false,
@@ -411,10 +416,32 @@ impl ClipSectionsDraw {
     pub fn set_text_height(&mut self, h: f64) {
         if self.text_height != h {
             self.text_height = h;
-            if self.mode == ClipSectionMode::Text {
+            if self.text_top().is_some() {
                 self.actions.push(SectionAction::HeightChanged);
             }
         }
+    }
+
+    /// Where the Text block starts, in section coordinates; `None` while no text is shown.
+    pub fn text_top(&self) -> Option<f64> {
+        match self.mode {
+            ClipSectionMode::Text => Some(0.0),
+            ClipSectionMode::Graphic if self.text_item.is_some() && !self.is_collapsed() => Some(self.items_top()),
+            _ => None,
+        }
+    }
+
+    /// The picked text of the shown Graphic (`None`: the whole Graphic, several items or a shape). Call before `load_text`.
+    pub fn set_text_item(&mut self, layer: Option<Id>) {
+        if self.text_item != layer {
+            self.text_item = layer;
+            self.text_gesture_open = false;
+            self.actions.push(SectionAction::HeightChanged);
+        }
+    }
+
+    pub fn text_item(&self) -> Option<Id> {
+        self.text_item
     }
 
     /// Loads the text clip into the host's model and block (Swift `loadText`). Call after `sync` while the mode is Text.
@@ -440,9 +467,10 @@ impl ClipSectionsDraw {
             self.set_text_height(block.height(model, Part::Text));
             return;
         };
-        let changed_clip = self.text_clip != Some(clip.id);
+        let target = Some(self.text_item.unwrap_or(clip.id));
+        let changed_clip = self.text_clip != Some(clip.id) || model.target != target;
         self.text_clip = Some(clip.id);
-        model.target = Some(clip.id);
+        model.target = target;
         model.kit = kit;
         model.frame_size = frame_size;
         model.clip_duration = Some(clip.duration());
@@ -508,7 +536,7 @@ impl ClipSectionsDraw {
             }
         }
         *requests = rest;
-        if self.mode == ClipSectionMode::Text {
+        if self.text_top().is_some() {
             self.set_text_height(block.height(model, Part::Text));
         }
     }
@@ -523,6 +551,7 @@ impl ClipSectionsDraw {
     ) {
         self.actions.push(SectionAction::UpdateText {
             clip,
+            layer: self.text_item,
             from: Box::new(from),
             to: Box::new(to),
             animations: Box::new(anims.clone()),
@@ -549,9 +578,10 @@ impl ClipSectionsDraw {
         self.header_height() + self.graphic_rows() * ControlsGrid::ROW_HEIGHT
     }
 
-    /// The Layer row only exists while the graphic has items.
+    /// The Layer row only exists while the graphic has items; a picked text is edited here, without the way to the
+    /// Graphics panel.
     fn graphic_rows(&self) -> f64 {
-        if self.graphic_picker.is_empty() { 1.0 } else { 2.0 }
+        if self.graphic_picker.is_empty() || self.text_item.is_some() { 1.0 } else { 2.0 }
     }
 
     /// Follows the session's shared item selection (its one store): Controls shows the one selected item, else the whole
@@ -748,6 +778,9 @@ impl ClipSectionsDraw {
             _ => {}
         }
         self.mode = new;
+        if new != ClipSectionMode::Graphic {
+            self.text_item = None;
+        }
         if changed {
             self.actions.push(SectionAction::HeightChanged);
         }
@@ -824,7 +857,10 @@ impl ClipSectionsDraw {
             ClipSectionMode::Audio => self.audio_block().map_or(0.0, TrackAudioDraw::height),
             ClipSectionMode::Shape => 2.0 * ControlsGrid::ROW_HEIGHT,
             ClipSectionMode::Matte => ControlsGrid::ROW_HEIGHT,
-            ClipSectionMode::Graphic => self.graphic_rows() * ControlsGrid::ROW_HEIGHT + self.item_rows_height,
+            ClipSectionMode::Graphic => {
+                let text = if self.text_item.is_some() { self.text_height } else { 0.0 };
+                self.graphic_rows() * ControlsGrid::ROW_HEIGHT + text + self.item_rows_height
+            }
             ClipSectionMode::Text => self.text_height,
             ClipSectionMode::Template => self.template.height(),
             ClipSectionMode::None | ClipSectionMode::Captions => 0.0,
@@ -1008,6 +1044,9 @@ impl ClipSectionsDraw {
                     let hovering = self.hover == Hit::LayerPicker;
                     InspectorDraw::popup(c, &title, f, hovering, false, true, true, f.height, None, t);
                 }
+                if self.text_item.is_some() {
+                    return;
+                }
                 let f = self.edit_frame();
                 let dy = ((ControlsGrid::ROW_HEIGHT - f.height) / 2.0).round();
                 self.label(c, &self.layer_summary.clone(), f.min_y() - dy);
@@ -1041,7 +1080,7 @@ impl ClipSectionsDraw {
             }
             ClipSectionMode::Matte if self.well_frame().contains(p) => Hit::Well,
             ClipSectionMode::Graphic if self.picker_frame().is_some_and(|f| f.contains(p)) => Hit::LayerPicker,
-            ClipSectionMode::Graphic if self.edit_frame().contains(p) => Hit::EditGraphics,
+            ClipSectionMode::Graphic if self.text_item.is_none() && self.edit_frame().contains(p) => Hit::EditGraphics,
             _ => Hit::None,
         }
     }

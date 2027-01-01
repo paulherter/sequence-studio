@@ -13,6 +13,7 @@ pub mod embedded_lut;
 pub mod exif;
 pub mod frame_stamp;
 pub mod h264_annex_b;
+pub mod hw_fallback;
 pub mod media_diagnosis;
 pub mod media_error;
 pub mod media_file_ops;

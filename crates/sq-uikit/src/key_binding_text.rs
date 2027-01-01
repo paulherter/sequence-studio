@@ -32,10 +32,15 @@ impl KeyBindingText {
         Self::text(&KeyBinding::new(Key::Delete, KeyModifiers::EMPTY), Platform::current())
     }
 
-    /// The text for `platform`.
+    /// The text for `platform`, the key named as the keyboard in use shows it.
     pub fn text(b: &KeyBinding, platform: Platform) -> String {
         match platform.key_text_style() {
-            KeyTextStyle::Symbols => Self::mac(b),
+            KeyTextStyle::Symbols => {
+                let german = sq_os::keyboard::active().filter(|l| crate::german_mac::moves(b, l));
+                let shown = german
+                    .and_then(|l| CommandMap::with_current(|map| crate::german_mac::shown(b, Some(l.as_ref()), map)));
+                Self::mac(&shown.unwrap_or(*b))
+            }
             KeyTextStyle::Words => Self::windows(b),
         }
     }
@@ -56,6 +61,7 @@ impl KeyBindingText {
             s += "⌘";
         }
         match b.key {
+            Key::Char('ß') => s.push('ß'), // its capital is two letters
             Key::Char(c) => s.extend(c.to_uppercase()),
             Key::Space => s += "Space",
             Key::Left => s += "←",

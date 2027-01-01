@@ -6,13 +6,14 @@
 // wired as `caret_source`; the caret follows a click only roughly. Upgrade with the text layout on the monitor.
 
 use super::MonitorHost;
-use sq_core_model::ClipTransform;
 use sq_core_model::anchored_animation::AnimationSet;
-use sq_core_time::{Id, KeyframeTrack, Time, Vec2};
+use sq_core_model::{ClipTransform, GraphicsContent};
+use sq_core_time::{Id, KeyframeTrack, Time, TimeRange, Vec2};
+use sq_draw::{InputEvent, InputKey};
 use sq_draw_monitor::monitor_panel::PanelEvent;
 use sq_draw_monitor::monitor_text_field::{StyleToggle, TextFieldEvent};
 use sq_draw_monitor::text_hit_test::TextHitTest;
-use sq_editor_session::{CaptionMonitorHit, EditorSession, OverlayTarget};
+use sq_editor_session::{CaptionMonitorHit, EditorSession, OverlayTarget, TitleBuilder};
 use sq_inspector_ui::graphics::editor::{GraphicsEditor, TypeToolOutcome};
 use sq_text::caption_presets::CaptionLookRegistry;
 use sq_text::text_generator::TextGenerator;
@@ -55,6 +56,32 @@ impl MonitorHost {
         self.panel.wiring.type_tool = true;
         self.panel.wiring.text_double_click = true;
         self.panel.type_tool_on = on;
+    }
+
+    /// A text that was to take the typing did not open: the user types all the same, and those letters are shortcuts that
+    /// cut the timeline.
+    pub fn refuse_typing(&mut self) {
+        self.typing_refused = true;
+        self.typing_notice = true;
+    }
+
+    /// Whether `e` is a key typed for a text that is not open (`refuse_typing`): nobody gets it. Esc, a press and a menu
+    /// chord end that.
+    pub fn keeps_key(&mut self, e: &InputEvent) -> bool {
+        match *e {
+            InputEvent::MouseDown { .. } => self.typing_refused = false,
+            InputEvent::KeyDown { key, modifiers } if self.typing_refused => {
+                self.typing_refused = key != InputKey::Escape && !key.is_menu_chord(modifiers);
+                return self.typing_refused || key == InputKey::Escape;
+            }
+            _ => {}
+        }
+        false
+    }
+
+    /// The status line for a text that did not open.
+    pub fn take_typing_notice(&mut self) -> Option<&'static str> {
+        std::mem::take(&mut self.typing_notice).then_some("This text cannot be typed into here. Esc ends typing.")
     }
 
     /// Runs a Type tool or double-click event; `false` when `event` is not one. `seconds`: the New Text Length.
@@ -163,30 +190,94 @@ impl MonitorHost {
     }
 
     /// Select tool double-click on the picture: edits the Graphic text layer or the text clip under the pointer.
-    fn double_click(&mut self, session: &mut EditorSession, editor: Option<&mut GraphicsEditor>, position: Vec2) {
+    fn double_click(&mut self, session: &mut EditorSession, mut editor: Option<&mut GraphicsEditor>, position: Vec2) {
         if self.is_text_editing() {
             return;
         }
-        if let Some(g) = editor
-            && let Some(hit) = Self::select_graphic_of_text_at(session, g, position)
-            && g.clip(session).map(|c| c.id) == Some(hit.clip)
-        {
-            g.select(session, BTreeSet::from([hit.layer]));
-            self.begin_graphic(session, g, hit.layer, false, 0, false, Some(position));
-        } else if let Some(id) = Self::text_clip_at(session, position) {
-            session.select(BTreeSet::from([id]), BTreeSet::new());
-            self.begin_clip(session, id, false, 0, None);
+        let hit = super::pick::top_hit(session, position);
+        let Some(hit) = hit.filter(|h| h.is_text) else {
+            // A text on a locked track does not open; what is typed for it must not run shortcuts.
+            if hit.is_none_or(|h| h.layer.is_none()) && Self::locked_text_at(session, editor.as_deref(), position) {
+                self.refuse_typing();
+            }
+            return;
+        };
+        super::pick::pick_clip(session, editor.as_deref_mut(), position);
+        match (hit.layer, editor) {
+            (Some(layer), Some(g)) => self.begin_graphic(session, g, layer, false, 0, false, Some(position)),
+            (None, _) => self.begin_clip(session, hit.clip, false, 0, None),
+            _ => {}
+        }
+        if !self.is_text_editing() {
+            self.refuse_typing();
         }
     }
 
-    /// A double-click on a text layer's row in the Graphics panel: the same field a double-click on the text opens, with the
-    /// caret at the end (there is no click point on the picture).
+    /// The words at `p` stand on a locked track.
+    fn locked_text_at(session: &EditorSession, g: Option<&GraphicsEditor>, p: Vec2) -> bool {
+        let Some(tl) = session.display_timeline() else { return false };
+        let layer = g.and_then(|g| g.text_layer_hit(session, p)).map(|h| h.clip);
+        let texts = [layer, Self::text_clip_at(session, p)];
+        tl.tracks.iter().filter(|t| t.is_locked).any(|t| texts.iter().flatten().any(|id| t.clip(*id).is_some()))
+    }
+
+    /// A double-click on a text layer's row in the Graphics panel, or a text just added there: `edit_timeline_text`.
     pub fn edit_graphic_text(&mut self, session: &mut EditorSession, editor: Option<&mut GraphicsEditor>, layer: Id) {
+        if let Some(clip) = editor.as_ref().and_then(|g| g.clip(session)).map(|c| c.id) {
+            self.edit_timeline_text(session, editor, clip, Some(layer));
+        }
+    }
+
+    /// A double-click in the timeline on a text clip (`layer` none) or on a text of a Graphic: the same field, the caret at
+    /// the end. The playhead goes to the middle of the text's time when it stands outside (at its first frame a text that
+    /// fades in would not show). Nothing happens for clips without words; a text that cannot open (a locked track) keeps
+    /// the keys from the timeline.
+    pub fn edit_timeline_text(
+        &mut self,
+        session: &mut EditorSession,
+        editor: Option<&mut GraphicsEditor>,
+        clip: Id,
+        layer: Option<Id>,
+    ) {
         if self.is_text_editing() {
             return;
         }
-        if let Some(g) = editor {
-            self.begin_graphic(session, g, layer, false, 0, false, None);
+        let Some(tl) = session.active_timeline() else { return };
+        let fd = tl.format.frame_duration;
+        let found = tl.tracks.iter().find_map(|t| t.clip(clip).map(|c| (t.is_locked, c)));
+        let Some((locked, c)) = found else { return };
+        let whole = c.timeline();
+        let shown = match layer {
+            Some(id) => c.graphics().and_then(|d| {
+                let l = d.layer(id).filter(|l| matches!(l.content, GraphicsContent::Text { .. }))?;
+                let r = d.shown_range(l, whole.duration);
+                Some(TimeRange::new(whole.start + r.start, r.duration))
+            }),
+            None => c.generator.as_ref().and_then(|g| TextGenerator::decode(g).ok()).map(|_| whole),
+        };
+        let Some(shown) = shown else { return };
+        if locked {
+            return self.refuse_typing();
+        }
+        session.stop_playback();
+        let playhead = session.playhead();
+        if !shown.contains(playhead) {
+            // A text made at a playhead between two frames starts on the next one.
+            let just_before = playhead < shown.start && playhead + fd > shown.start;
+            let middle = (shown.start + shown.duration.halved()).snapped(fd);
+            session.seek(if just_before { shown.start } else { middle });
+        }
+        session.select(BTreeSet::from([clip]), BTreeSet::new());
+        match (layer, editor) {
+            (Some(id), Some(g)) => {
+                g.sync(session);
+                self.begin_graphic(session, g, id, false, 0, false, None);
+            }
+            (None, _) => self.begin_clip(session, clip, false, 0, None),
+            _ => {}
+        }
+        if !self.is_text_editing() {
+            self.refuse_typing();
         }
     }
 
@@ -300,7 +391,10 @@ impl MonitorHost {
                 CGSize::new(tl.format.display_width() as f64, tl.format.height as f64);
         }
         self.text_style(template);
-        self.panel.text_field.begin(&template.text, target, select_all, caret_at);
+        // Words nobody typed yet are selected: typing replaces them.
+        let untouched = ["Text", TitleBuilder::PLACEHOLDER].contains(&template.text.as_str());
+        self.panel.text_field.begin(&template.text, target, select_all || untouched, caret_at);
+        self.typing_refused = false;
     }
 
     fn text_style(&mut self, t: &TextTemplate) {
@@ -405,6 +499,13 @@ impl MonitorHost {
         if !self.is_text_editing() {
             return;
         }
+        self.follow_text(session, editor);
+        if !self.is_text_editing() {
+            self.refuse_typing(); // closed under the user, who may still be typing
+        }
+    }
+
+    fn follow_text(&mut self, session: &EditorSession, editor: Option<&GraphicsEditor>) {
         match self.text_editing.as_deref().cloned() {
             Some(Editing::Graphic { layer, clip, .. }) => {
                 let Some(g) = editor.filter(|g| g.is_editing_valid(session, layer, clip)) else {

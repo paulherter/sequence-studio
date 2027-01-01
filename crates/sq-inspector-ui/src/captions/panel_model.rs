@@ -15,6 +15,7 @@ use sq_core_time::text::standard_compare;
 use sq_core_time::{Id, IdSource, Time};
 use sq_editor_session::{AppSettings, CaptionLookLibrary};
 use sq_library::library_folder_store::SettingsStore;
+use sq_text::caption_presets::CaptionLookRegistry;
 use sq_transcribe::caption_preset::{CaptionPreset, CaptionPresetOptions};
 use sq_transcribe::caption_segmenter::{Caption, CaptionSegmenter};
 use sq_transcribe::timeline_transcription::{Layout, TimelineTranscription};
@@ -22,7 +23,7 @@ use sq_transcribe::transcript::Transcript;
 use sq_transcribe::transcription_service::{Locale, TranscriptionError};
 use sq_uikit::localization::SQL10n;
 
-use crate::captions::named_look_preset;
+use crate::captions::{caption_frame, named_look_preset};
 use sq_core_model::StyleKit;
 
 /// The two steps of making captions, in order.
@@ -48,11 +49,13 @@ pub enum CaptionsState {
 pub struct NamedPreset {
     pub name: String,
     pub preset: CaptionPreset,
+    /// The limits were typed in the Create Captions dialog: no picture shape changes them.
+    pub limits_are_chosen: bool,
 }
 
 impl NamedPreset {
     pub fn new(name: &str, preset: CaptionPreset) -> NamedPreset {
-        NamedPreset { name: name.to_string(), preset }
+        NamedPreset { name: name.to_string(), preset, limits_are_chosen: false }
     }
 }
 
@@ -110,12 +113,17 @@ pub struct CaptionsPanelModel {
     /// Auto language: when the text of a finished run is clearly another supported language, the model switches to it and
     /// transcribes once more (the host sets this from Settings).
     pub auto_detect_language: bool,
+    /// The user picked the language of this sequence: it is used as it is, nothing is detected.
+    pub language_is_chosen: bool,
     retried_for_language: bool,
     pub presets: Vec<NamedPreset>,
     pub selected_preset_index: usize,
     /// Audio source to transcribe: one file, words in that file's time.
     pub source_url: Option<PathBuf>,
     sequence_source: Option<SequenceSource>,
+    /// The project's kit and whether it draws the older built-in styles: the caption styles lines are measured in.
+    pub style_kit: Option<StyleKit>,
+    pub uses_legacy_font: bool,
     is_outdated: bool,
     transcribed_layout: Option<Layout>,
     transcribed_maps: BTreeMap<Id, AudioChannelMap>,
@@ -151,6 +159,7 @@ impl CaptionsPanelModel {
             language: AppSettings::default_caption_language(),
             languages: Self::DEFAULT_LANGUAGES.iter().map(|s| s.to_string()).collect(),
             auto_detect_language: false,
+            language_is_chosen: false,
             retried_for_language: false,
             presets: vec![
                 NamedPreset::new("Standard", CaptionPreset::standard()),
@@ -159,6 +168,8 @@ impl CaptionsPanelModel {
             selected_preset_index: 0,
             source_url: None,
             sequence_source: None,
+            style_kit: None,
+            uses_legacy_font: false,
             is_outdated: false,
             transcribed_layout: None,
             transcribed_maps: BTreeMap::new(),
@@ -218,6 +229,39 @@ impl CaptionsPanelModel {
         }
     }
 
+    /// The user picks a language in the pop-up: from now on it is the one that is used, also when it is the one already shown.
+    pub fn choose_language(&mut self, language: &str) {
+        self.language_is_chosen = true;
+        if self.language == language {
+            self.events.push(CaptionsPanelEvent::LanguageChanged(self.language.clone()));
+            self.version += 1;
+        } else {
+            self.set_language(language);
+        }
+    }
+
+    /// Whether the next run finds the language itself.
+    pub fn detects_language(&self) -> bool {
+        self.auto_detect_language && !self.language_is_chosen
+    }
+
+    /// Shows the language a run recognized ("de" is the list's "de-DE"). It is not a choice: nothing is stored and the next
+    /// run detects again. A region the panel shows already stays ("en" keeps "en-GB").
+    fn show_recognized_language(&mut self, recognized: &str) {
+        let code = |id: &str| id.split(['-', '_']).next().unwrap_or(id).to_lowercase();
+        if self.language_is_chosen || code(recognized) == code(&self.language) {
+            return;
+        }
+        let same = |l: &&String| code(l) == code(recognized);
+        let Some(listed) =
+            self.languages.iter().find(|l| *l == recognized).or_else(|| self.languages.iter().find(same))
+        else {
+            return;
+        };
+        self.language = listed.clone();
+        self.version += 1;
+    }
+
     pub fn sequence_source(&self) -> Option<&SequenceSource> {
         self.sequence_source.as_ref()
     }
@@ -244,6 +288,7 @@ impl CaptionsPanelModel {
         if let (Some(old), Some(new)) = (&self.sequence_source, &new)
             && old.urls == new.urls
             && old.channel_maps == new.channel_maps
+            && old.timeline.format == new.timeline.format
             && TimelineTranscription::layout(&old.timeline) == TimelineTranscription::layout(&new.timeline)
         {
             return;
@@ -292,6 +337,15 @@ impl CaptionsPanelModel {
         self.presets.get(self.selected_preset_index).map(|p| &p.preset)
     }
 
+    /// The preset at `index` as it cuts this sequence: an upright picture has shorter lines unless the user typed limits.
+    pub fn preset_in_frame(&self, index: usize) -> Option<CaptionPreset> {
+        let p = self.presets.get(index)?;
+        Some(match &self.sequence_source {
+            Some(s) if !p.limits_are_chosen => p.preset.for_frame(s.timeline.format.width, s.timeline.format.height),
+            _ => p.preset.clone(),
+        })
+    }
+
     // MARK: Languages
 
     /// Replaces the language list with the locales the recognizer reports. An empty report keeps the defaults; the
@@ -305,13 +359,20 @@ impl CaptionsPanelModel {
         if !list.contains(&self.language) {
             list.push(self.language.clone());
         }
-        list.sort_by(|a, b| {
-            Self::common_rank(a).unwrap_or(usize::MAX).cmp(&Self::common_rank(b).unwrap_or(usize::MAX)).then_with(
-                || standard_compare(&Self::language_title(a), &Self::language_title(b)).then_with(|| a.cmp(b)),
-            )
-        });
+        Self::sort_languages(&mut list, None);
         self.languages = list;
         self.version += 1;
+    }
+
+    /// The common languages first, in their order, then the rest by the name the pop-up shows.
+    fn sort_languages(list: &mut [String], interface: Option<&str>) {
+        let title = |id: &str| Self::language_title_in(id, interface);
+        list.sort_by(|a, b| {
+            Self::common_rank(a)
+                .unwrap_or(usize::MAX)
+                .cmp(&Self::common_rank(b).unwrap_or(usize::MAX))
+                .then_with(|| standard_compare(&title(a), &title(b)).then_with(|| a.cmp(b)))
+        });
     }
 
     /// The place of a language id in the common group, `None` for every other language.
@@ -325,43 +386,15 @@ impl CaptionsPanelModel {
         self.languages.iter().take_while(|l| Self::common_rank(l).is_some()).count()
     }
 
-    /// The display name of a locale identifier (Swift asked `Locale`): the regional ones in English, every other language by
-    /// `sq_uikit::local_format::language_name`; only an identifier no table knows shows as written.
+    /// The display name of a locale identifier in the interface language ("Deutsch (Deutschland)" in a German one), from the
+    /// table the settings use too; only an identifier no table knows shows as written.
     pub fn language_title(id: &str) -> String {
-        match id {
-            "de-DE" => "German (Germany)",
-            "de-AT" => "German (Austria)",
-            "de-CH" => "German (Switzerland)",
-            "en-US" => "English (United States)",
-            "en-GB" => "English (United Kingdom)",
-            "en-AU" => "English (Australia)",
-            "en-CA" => "English (Canada)",
-            "en-IN" => "English (India)",
-            "fr-FR" => "French (France)",
-            "fr-CA" => "French (Canada)",
-            "es-ES" => "Spanish (Spain)",
-            "es-MX" => "Spanish (Mexico)",
-            "it-IT" => "Italian (Italy)",
-            "pt-BR" => "Portuguese (Brazil)",
-            "pt-PT" => "Portuguese (Portugal)",
-            "nl-NL" => "Dutch (Netherlands)",
-            "sv-SE" => "Swedish (Sweden)",
-            "da-DK" => "Danish (Denmark)",
-            "nb-NO" => "Norwegian Bokmål (Norway)",
-            "fi-FI" => "Finnish (Finland)",
-            "pl-PL" => "Polish (Poland)",
-            "tr-TR" => "Turkish (Türkiye)",
-            "ru-RU" => "Russian (Russia)",
-            "uk-UA" => "Ukrainian (Ukraine)",
-            "ja-JP" => "Japanese (Japan)",
-            "ko-KR" => "Korean (South Korea)",
-            "zh-CN" => "Chinese (China mainland)",
-            "zh-TW" => "Chinese (Taiwan)",
-            "ar-SA" => "Arabic (Saudi Arabia)",
-            // Every other language: its full name in the interface language, never the bare code.
-            other => return sq_uikit::local_format::language_name(other, None),
-        }
-        .to_string()
+        Self::language_title_in(id, None)
+    }
+
+    /// `language_title` in the given interface language, `None` for the current one.
+    fn language_title_in(id: &str, interface: Option<&str>) -> String {
+        sq_uikit::local_format::language_name(id, interface)
     }
 
     // MARK: Transcribe
@@ -462,7 +495,7 @@ impl CaptionsPanelModel {
         match result {
             Ok(t) => {
                 let text = t.words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
-                if self.auto_detect_language
+                if self.detects_language()
                     && !self.retried_for_language
                     && let Some(other) = Self::guessed_retry_language(&text, &self.language, &self.languages)
                 {
@@ -474,6 +507,7 @@ impl CaptionsPanelModel {
                     return;
                 }
                 self.retried_for_language = false;
+                self.show_recognized_language(&t.language);
                 self.transcript = Some(t);
                 self.current_word_id = None;
                 self.state = CaptionsState::Ready;
@@ -602,14 +636,19 @@ impl CaptionsPanelModel {
     /// Create Captions dialog: changes the limits of the selected preset (for this session; presets are not persisted).
     pub fn set_options(&mut self, max_chars_per_line: i64, lines: i64, min_duration: Time, gap_frames: i64) {
         let frame_duration = self.frame_duration;
+        let Some(shown) = self.preset_in_frame(self.selected_preset_index) else { return };
         let Some(p) = self.presets.get_mut(self.selected_preset_index) else { return };
-        p.preset = p.preset.with(&CaptionPresetOptions {
+        let typed = shown.with(&CaptionPresetOptions {
             max_chars_per_line: Some(max_chars_per_line),
             lines: Some(lines),
             min_duration: Some(min_duration),
             gap_frames: Some(gap_frames.min(3600)),
             frame_duration,
         });
+        if typed != shown {
+            p.preset = typed;
+            p.limits_are_chosen = true;
+        }
         self.version += 1;
     }
 
@@ -636,11 +675,18 @@ impl CaptionsPanelModel {
     /// Segments the transcript with the selected preset and hands the result to the host (`CreateCaptions`).
     pub fn create_captions(&mut self) -> Vec<Caption> {
         self.flush_edits();
-        let (true, Some(t), Some(preset)) = (self.can_create_captions(), &self.transcript, self.selected_preset())
-        else {
+        let preset = self.preset_in_frame(self.selected_preset_index);
+        let (true, Some(t), Some(preset)) = (self.can_create_captions(), &self.transcript, preset) else {
             return Vec::new();
         };
-        let captions = CaptionSegmenter::apply_timing(&CaptionSegmenter::segment(t, preset), preset);
+        let captions = match &self.sequence_source {
+            Some(s) => {
+                let library = CaptionLookRegistry::shared().library(self.style_kit.as_ref(), self.uses_legacy_font);
+                caption_frame::captions_in(t, &preset, &s.timeline.format, &library)
+            }
+            // One file without a sequence has no picture to measure in.
+            None => CaptionSegmenter::apply_timing(&CaptionSegmenter::segment(t, &preset), &preset),
+        };
         self.events.push(CaptionsPanelEvent::CreateCaptions(captions.clone()));
         captions
     }
@@ -750,6 +796,125 @@ mod tests {
         m.preparation_done(r[0].run);
         m.finish(Ok(words(1)), r[0].run);
         assert!(*m.state() == CaptionsState::Ready && m.status_note().is_none());
+    }
+
+    /// German speech in a sequence of this size, through Create Captions with the preset as it comes.
+    fn captions_of_speech(
+        width: i64,
+        height: i64,
+    ) -> (CaptionsPanelModel, Vec<Caption>, sq_core_model::SequenceFormat) {
+        sq_text::portable_font_match::set_fonts_root(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../Packages/SQText/Sources/SQText/Resources/Fonts"),
+        );
+        let text = "Kauft ihr im Black Friday Plus keine neuen Fernseher, bevor du diese drei Dinge gecheckt hast. \
+                    hell wird er? Schwarz, wirklich Schwarz und wie genau sind die Farben?";
+        let spoken = text
+            .split(' ')
+            .enumerate()
+            .map(|(i, w)| {
+                let at = i as i64 * 350;
+                let r = TimeRange::from_end(Time::new(at, 1000), Time::new(at + 300, 1000));
+                TranscriptWord::new(Id::fixed(i as u64 + 1), w, r)
+            })
+            .collect();
+        let mut format = sq_core_model::SequenceFormat::new(Time::new(1, 30));
+        (format.width, format.height) = (width, height);
+        let mut m = CaptionsPanelModel::new();
+        let timeline = Timeline::new(Id::fixed(900), "S", format.clone(), Vec::new());
+        m.set_sequence_source(Some(SequenceSource::new(timeline, BTreeMap::new())));
+        m.transcribe(false);
+        let run = m.run_id;
+        m.finish(Ok(Transcript::new("de", spoken)), run);
+        let captions = m.create_captions();
+        (m, captions, format)
+    }
+
+    /// The lines the monitor and the export draw for `c`.
+    fn drawn_lines(c: &Caption, format: &sq_core_model::SequenceFormat) -> usize {
+        use sq_text::caption_layout::CaptionLayout;
+        let library = sq_text::caption_presets::CaptionPresetLibrary::built_in();
+        let (w, h) = (format.width as f64, format.height as f64);
+        let style = library.style(Some(&c.style_ref));
+        let position = library.position;
+        let t =
+            CaptionLayout::template(&c.lines.join("\n"), &style, w, h, CaptionLayout::WIDTH_FRACTION, None, &position);
+        let b = CaptionLayout::box_(w, h, CaptionLayout::WIDTH_FRACTION);
+        sq_text::text_layout::TextLayout::layout(&t.text, &t.style, Some(b.width), Some(b.height)).lines.len()
+    }
+
+    #[test]
+    fn captions_of_an_upright_sequence_are_drawn_in_two_lines_without_a_lone_word() {
+        for (width, height) in [(1080, 1920), (720, 1280), (2160, 3840), (1920, 1080), (1080, 1080)] {
+            let (_, captions, format) = captions_of_speech(width, height);
+            assert!(!captions.is_empty());
+            for c in &captions {
+                let drawn = drawn_lines(c, &format);
+                assert!(drawn <= 2 && drawn == c.lines.len(), "{width}x{height}: {:?} is drawn in {drawn}", c.lines);
+                assert!(c.lines.iter().all(|l| l.contains(' ')), "{width}x{height}: a lone word in {:?}", c.lines);
+                assert!(c.lines.iter().all(|l| !l.ends_with(" neuen")), "{:?}", c.lines);
+                if height > width {
+                    assert!(c.lines.iter().all(|l| l.chars().count() <= 24), "too long for upright: {:?}", c.lines);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn typed_limits_win_over_the_picture_shape() {
+        let (mut m, _, _) = captions_of_speech(1080, 1920);
+        let chars = |m: &CaptionsPanelModel| m.preset_in_frame(m.selected_preset_index).map(|p| p.max_chars_per_line);
+        assert_eq!(chars(&m), Some(24));
+        m.set_options(24, 2, Time::new(1, 1), 0);
+        assert!(!m.presets[m.selected_preset_index].limits_are_chosen, "the dialog's own values are no choice");
+        m.set_options(36, 2, Time::new(1, 1), 0);
+        assert_eq!(chars(&m), Some(36));
+    }
+
+    #[test]
+    fn the_panel_shows_the_language_the_run_recognized() {
+        let mut m = CaptionsPanelModel::new();
+        m.source_url = Some(PathBuf::from("/tmp/a.wav"));
+        m.auto_detect_language = true;
+        m.set_language("en-US");
+        m.take_events();
+        m.transcribe(false);
+        let mut german = words(3);
+        german.language = "de".into(); // what the engine reports for detected speech
+        let run = m.run_id;
+        m.finish(Ok(german), run);
+        assert_eq!(CaptionsPanelModel::language_title(m.language()), "German (Germany)");
+        let stored = m.take_events().iter().any(|e| matches!(e, CaptionsPanelEvent::LanguageChanged(_)));
+        assert!(!stored, "a recognized language is not a choice of the user");
+        // A region that is shown already stays, and a run without a language changes nothing.
+        for (shown, said) in [("en-GB", "en"), ("en-GB", "auto"), ("en-GB", "und")] {
+            m.set_language(shown);
+            m.transcribe(true);
+            let mut t = words(1);
+            t.language = said.into();
+            let run = m.run_id;
+            m.finish(Ok(t), run);
+            assert_eq!(m.language(), shown, "{said}");
+        }
+    }
+
+    #[test]
+    fn a_chosen_language_is_used_and_stays() {
+        let mut m = CaptionsPanelModel::new();
+        m.source_url = Some(PathBuf::from("/tmp/a.wav"));
+        m.auto_detect_language = true;
+        assert!(m.detects_language());
+        let shown = m.language().to_string();
+        m.choose_language(&shown);
+        assert!(!m.detects_language(), "picking the language that is shown is a choice too");
+        m.choose_language("fr-FR");
+        let changed = |e: &CaptionsPanelEvent| matches!(e, CaptionsPanelEvent::LanguageChanged(l) if l == "fr-FR");
+        assert!(m.take_events().iter().any(changed), "the project keeps the choice");
+        m.transcribe(false);
+        assert_eq!(requests(&mut m)[0].locale.identifier(), "fr-FR");
+        let run = m.run_id;
+        m.finish(Ok(words(2)), run); // "de-DE"
+        assert_eq!(m.language(), "fr-FR");
     }
 
     #[test]
@@ -884,6 +1049,23 @@ mod tests {
         m.apply_supported_languages(&ids);
         let got: Vec<&str> = m.languages.iter().map(String::as_str).collect();
         assert_eq!(got, ["en-GB", "en-US", "de-DE", "fr-FR"], "the common languages first, in the common order");
+    }
+
+    #[test]
+    fn a_german_interface_names_and_sorts_the_languages_in_german() {
+        let title = |id: &str| CaptionsPanelModel::language_title_in(id, Some("de"));
+        assert_eq!(title("de-DE"), "Deutsch (Deutschland)");
+        assert_eq!(title("en-US"), "Englisch (Vereinigte Staaten)");
+        assert_eq!(title("tr-TR"), "Türkisch (Türkei)");
+        assert_eq!(title("nb-NO"), "Norwegisch (Bokmål, Norwegen)");
+        let mut ids = sq_transcribe::whisper_languages::WhisperLanguages::supported();
+        CaptionsPanelModel::sort_languages(&mut ids, Some("de"));
+        let common = ids.iter().take_while(|l| CaptionsPanelModel::common_rank(l).is_some()).count();
+        let rest: Vec<String> = ids[common..].iter().map(|l| title(l)).collect();
+        assert!(rest.windows(2).all(|w| standard_compare(&w[0], &w[1]).is_le()), "{rest:?}");
+        // By the German names: in English Czech comes before Swedish.
+        let at = |name: &str| rest.iter().position(|s| s == name).expect(name);
+        assert!(at("Schwedisch") < at("Tschechisch") && at("Dänisch") < at("Finnisch"), "{rest:?}");
     }
 
     #[test]

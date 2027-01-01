@@ -123,6 +123,20 @@ impl CaptionPreset {
         }
     }
 
+    /// Longest line of a stock preset in an upright picture: a few words, as short videos show them.
+    pub const UPRIGHT_CHARS: i64 = 24;
+
+    /// The preset in a picture of this size: the stock lines of 32 characters and more are made for a wide picture, an
+    /// upright one gets `UPRIGHT_CHARS`. Shorter lines and word-by-word presets stay.
+    pub fn for_frame(&self, width: i64, height: i64) -> CaptionPreset {
+        const WIDE_CHARS: i64 = 32;
+        let mut p = self.clone();
+        if height > width && p.max_words_per_caption.is_none() && p.max_chars_per_line >= WIDE_CHARS {
+            p.max_chars_per_line = Self::UPRIGHT_CHARS;
+        }
+        p
+    }
+
     /// The dialog's fields, clamped to sane values: 8...100 characters, one or two lines.
     pub fn with(&self, o: &CaptionPresetOptions) -> CaptionPreset {
         let mut p = self.clone();

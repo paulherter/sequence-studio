@@ -302,7 +302,9 @@ mod tests {
     fn reads_inter_metrics_and_cmap() {
         let f = inter();
         assert!(f.is_some());
-        let Some(f) = f else { return };
+        let Some(f) = f else {
+            sq_os::skip_test!("not checked: let Some(f) = f");
+        };
         assert_eq!(f.units_per_em, 2048);
         assert!(f.ascender > 0 && f.descender < 0);
         let h = f.glyph_for('H');

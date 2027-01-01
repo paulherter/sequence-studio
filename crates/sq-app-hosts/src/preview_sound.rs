@@ -570,8 +570,7 @@ mod tests {
             .output()
             .is_ok_and(|o| o.status.success());
         if !made {
-            eprintln!("skipped: ffmpeg cannot write the clip");
-            return;
+            sq_os::skip_test!("skipped: ffmpeg cannot write the clip");
         }
         let mut s = FfmpegSound::new();
         s.load(&clip);

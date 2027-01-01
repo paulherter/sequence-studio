@@ -95,6 +95,8 @@ Magic Mask finds an object you click and follows it through the clip.
 5. In Controls, press **Follow to the end** to follow the subject from here to the clip's end, or **From here back to the start**. The strip under step 3 is green where the mask holds and orange where it might slip. **Show me where →** jumps to the first orange place. The edge rows are **Soft edge**, **Grow / shrink** and **Keep outside**. The step buttons track one frame at a time. **Stop Tracking** ends a run.
 6. Scrub through. Where the mask is wrong, go to that frame and click to correct it. Then track again.
 
+Magic Mask is experimental, and in this version the mask may have no visible effect on the picture. Check the result before you rely on it.
+
 A pick only stores the mask on the frame you clicked. Nothing follows until you press a track button.
 
 **Go to Next Weak Tracking** (Markers menu, Option+Shift+M on a Mac) jumps to the next stretch where the track is not sure.
@@ -148,11 +150,15 @@ It measures the shake in the picture and corrects it.
 | Edge Fill | **Zoom**, **Mirror Edge** or **Blur Edge** for the borders |
 | Rolling Shutter, Rolling Shutter Strength | Reduces jelly wobble |
 
-If a clip is trimmed longer after analysis, analyze again.
+If a clip is trimmed longer after analysis, analyze again. Leave a clip from a tripod alone: the Standard method can make a still shot sway.
+
+An export waits for stabilizer analyses that are not finished yet, and it names a clip that is not ready.
 
 #### Gyroflow
 
-Gyroflow uses the camera's own motion sensor data, so it is steadier than analyzing the picture. It needs:
+Gyroflow uses the camera's own motion sensor data instead of analyzing the picture. The data is read in the background when you open the project; until it is ready the last picture stays, so the unstabilized picture does not flash up. A finished analysis is kept in the cache folder, so opening the project again does not read the clip a second time.
+
+It needs:
 
 - A clip that has gyro data (many action cameras record it), or a gyro data file placed next to the clip.
 - The Gyroflow engine is built into the app. If the clip has no gyro data, the Gyroflow method is grayed out and shows the reason, for example "No gyro data in this file." Gyroflow is chosen in the Stabilizer rows of Controls; the Stabilize window does not offer it.
@@ -198,7 +204,6 @@ This finds the cuts inside a long clip, for example a recording that is already 
 - Whether the Gyroflow choice dialog appears in the shared window. The Method row is there.
 - Whether Subject Mask works on Windows and Linux.
 - Whether Auto Reframe is offered on every Windows and Linux install: it needs the subject-detection runtime that comes with the package, and without it the command answers "Auto Reframe is not available on this computer yet."
-- Whether Stabilize results are kept when you quit before saving.
 - Which gyro file types are accepted next to a clip.
 
 Related: [Effects and motion](effects-and-motion.md), [Color](color.md), [Editing](timeline-and-editing.md)
@@ -213,7 +218,7 @@ Masks and tracking are spread over five crates.
 | `sq-core-masks` | Logic: masks and their editing (`masks`, `mask_path_editing`, `mask_motion`, `mask_inputs`), Picture mask, Magic Mask (`magic_mask`, `magic_follow`, `magic_correction`, `magic_track_health`), Subject mask rules, Anonymize, and the Stabilizer (`stabilizer`, `_solve`, `_quadratic`, `_l1`, `_perspective`, `stabilization_cuts`, `rolling_shutter`, `stabilize_effect`). |
 | `sq-analysis` | The portable engines: EdgeTAM subject tracking (`edge_tamonnx.rs`), point tracking (`mask_point_tracker.rs`), feature tracking and homography fit for stabilization, scene cut detection (`scene_cut_detector.rs`), Auto Reframe (`reframe.rs`), person detection, saliency, beat detection. |
 | `sq-onnx` | The ONNX Runtime wrapper. The runtime library is loaded at run time, so the app starts without it and reports `OnnxError::Unavailable` when it is missing. |
-| `sq-gyroflow` | Gyroflow stabilization: `GyroFile` opens a clip and smooths it, `GyroAnalyses` keeps one analysis per (file, options). `gyroflow-core` is a cargo dependency, so the engine is always present. |
+| `sq-gyroflow` | Gyroflow stabilization: `GyroFile` opens a clip and smooths it, `GyroAnalyses` keeps one analysis per (file, options), and `store.rs` keeps finished ones in the cache folder. `gyroflow-core` is a cargo dependency, so the engine is always present. |
 
 Data flow for Magic Mask: `sq-analysis` runs EdgeTAM through `sq-onnx`, matte results are stored by the frame matte store
 (`frame_matte_store.rs`), and `sq-render` draws them (`gpu_effects/mask_data.rs`, `Parts/Mask.slang`, `MaskScope.slang`).

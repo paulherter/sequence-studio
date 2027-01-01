@@ -9,8 +9,8 @@
 
 use crate::compositor::{Picture, PictureKind};
 use sq_core_masks::stabilize_effect::GyroflowOptions;
-use sq_gpu::frames::GpuTexture;
-use sq_gpu::gpu::{Gpu, GpuError};
+use sq_gpu::frames::{GpuTexture, PooledTexture};
+use sq_gpu::gpu::{Gpu, GpuCommands, GpuError};
 use sq_gpu::layout::PixelFormat;
 use std::sync::Arc;
 
@@ -38,8 +38,9 @@ impl WarpMap {
         WarpMap { width, height, texels }
     }
 
-    fn bytes(&self) -> Vec<u8> {
-        self.texels.iter().flatten().flat_map(|v| v.to_le_bytes()).collect()
+    /// The texels as the shader reads them, without a copy.
+    fn bytes(&self) -> std::borrow::Cow<'_, [u8]> {
+        super::compositor::float_bytes(self.texels.as_flattened())
     }
 
     fn at(&self, x: u32, y: u32) -> [f32; 4] {
@@ -47,11 +48,39 @@ impl WarpMap {
     }
 }
 
+/// One clip's gyro data as the compositor sees it. `Failed` = the original is shown and the engine reports why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GyroReadiness {
+    Loading,
+    Ready,
+    Failed(String),
+}
+
 /// Where the gyro engine's warp maps come from. Called from the render thread; `wait` = block until the clip's analysis is
 /// done (export), otherwise a clip that is not analyzed yet gives `None` and shows unwarped (playback).
 pub trait GyroMaps: Send + Sync {
+    /// Starts the clip's analysis if nobody did (project open, new clip): its data is ready before playback asks for a frame.
+    fn prepare(&self, _path: &str, _options: &GyroflowOptions) {}
+    /// The clip is needed soon (the playhead is near): its analysis moves to the front of the queue.
+    fn prioritize(&self, path: &str, options: &GyroflowOptions) {
+        self.prepare(path, options);
+    }
+    /// The project has `n` stabilized clips: the engine keeps at least that many analyses.
+    fn expect_clips(&self, _n: usize) {}
+    /// Changes when the analysis of this clip is replaced (Analyze Again, restart); 0 when there is none.
+    fn generation(&self, _path: &str, _options: &GyroflowOptions) -> u64 {
+        0
+    }
+    /// Waits at most `limit` for the clip's analysis; playback calls this before it composes a stabilized layer, so the
+    /// first frame after play or a jump is already warped. `Loading` after the limit = it is still running.
+    fn readiness(&self, _path: &str, _options: &GyroflowOptions, _limit: std::time::Duration) -> GyroReadiness {
+        GyroReadiness::Ready
+    }
     /// The map of the frame at `ts_us` (microseconds in the file `path`) with `options`; `None` = show the frame as is.
     fn map(&self, path: &str, options: &GyroflowOptions, ts_us: i64, wait: bool) -> Option<Arc<WarpMap>>;
+    /// Computes the map of the frame at `ts_us` in the background so the first frame of a clip that cuts in finds it ready
+    /// (the first `map` of a clip took 440 ms on the render thread: a 460 ms playback gap, Dreh 26.11). Never blocks.
+    fn warm(&self, _path: &str, _options: &GyroflowOptions, _ts_us: i64) {}
     /// `f` runs (any thread) when an analysis finished or failed: redraw.
     fn add_observer(&self, f: Arc<dyn Fn() + Send + Sync>);
 }
@@ -82,36 +111,159 @@ fn backgrounds(kind: &PictureKind) -> Option<(Vec<[f32; 4]>, Option<bool>)> {
     }
 }
 
+/// What the warps of one frame borrow until its commands are submitted: the warped planes (from the texture pool) and the map
+/// buffers. Call `release` right after the submit: the queue runs in order, so the next frame may write them again.
+#[derive(Default)]
+pub struct WarpScratch {
+    planes: Vec<PooledTexture>,
+    /// Map buffers by size; the first `used` are taken by the frame being recorded (two layers need two: the uploads run
+    /// before the frame's passes).
+    buffers: Vec<wgpu::Buffer>,
+    used: usize,
+}
+
+impl WarpScratch {
+    pub fn release(&mut self) {
+        if self.used == 0 {
+            return; // nothing recorded: the buffers of the last warped frame stay
+        }
+        self.planes.clear();
+        self.buffers.truncate(self.used);
+        self.used = 0;
+    }
+
+    /// A buffer holding `map`'s texels.
+    fn upload(&mut self, gpu: &Gpu, map: &WarpMap) -> wgpu::Buffer {
+        let bytes = map.bytes();
+        let length = bytes.len() as u64;
+        let free = self.buffers[self.used..].iter().position(|b| b.size() == length);
+        match free {
+            Some(i) => self.buffers.swap(self.used, self.used + i),
+            None => {
+                self.buffers.push(gpu.storage_buffer(length));
+                let last = self.buffers.len() - 1;
+                self.buffers.swap(self.used, last);
+            }
+        }
+        let buffer = self.buffers[self.used].clone();
+        self.used += 1;
+        gpu.queue().write_buffer(&buffer, 0, &bytes);
+        buffer
+    }
+}
+
 /// The picture resampled with `map`: the planes keep their meaning (luma, chroma, RGBA) but are stored as half-float RGBA
 /// textures (the compositor reads textures as float4, so the format does not matter to it). `None` = this picture cannot be
 /// warped (only 8-bit RGBA and YCbCr planes are) or the pass failed: the caller shows the picture as is. The pass is
-/// submitted (not waited for): later work on the queue sees its result.
+/// submitted (not waited for): later work on the queue sees its result. A frame records it instead ([`record_warp`]).
 pub fn warp_picture(gpu: &Arc<Gpu>, picture: &Picture, map: &WarpMap) -> Option<Picture> {
+    submit_warp(gpu, picture, map, None)
+}
+
+/// `gyroWarpScaled` exists on this target (MSL, DXIL and SPIR-V are all committed).
+pub const SCALED_GYRO_WARP: bool = true;
+
+/// The most source pixels one output pixel of the scaled warp averages per axis (the shader visits at most 10).
+pub const MAX_BOX_RATIO: f64 = 8.0;
+
+/// Preview only: `warp_picture` written at `luma` size (the luma plane; chroma planes keep their ratio to it). Each output
+/// texel averages the box of source pixels it covers (`gyroWarpScaled`) instead of the exact Lanczos-4 point, so the 4K plane is
+/// sampled without aliasing and the pass touches `luma` pixels instead of the source's. `luma` is clamped so one output
+/// pixel covers at most [`MAX_BOX_RATIO`] source pixels per axis; at or above the source size this is `warp_picture`.
+pub fn warp_picture_scaled(gpu: &Arc<Gpu>, picture: &Picture, map: &WarpMap, luma: (u32, u32)) -> Option<Picture> {
+    submit_warp(gpu, picture, map, scaled_luma(picture, luma))
+}
+
+/// `luma` clamped to [`MAX_BOX_RATIO`]; `None` = at or above the source size, the exact warp.
+fn scaled_luma(picture: &Picture, luma: (u32, u32)) -> Option<(u32, u32)> {
+    let (sw, sh) = (picture.planes.0.width(), picture.planes.0.height());
+    let min = |s: u32| ((f64::from(s) / MAX_BOX_RATIO).ceil() as u32).max(1);
+    let luma = (luma.0.max(min(sw)), luma.1.max(min(sh)));
+    (luma.0 < sw && luma.1 < sh).then_some(luma)
+}
+
+/// The size of a plane `plane` wide when the luma plane `luma_src` wide is written `luma_dst` wide.
+fn scaled_extent(plane: u32, luma_src: u32, luma_dst: u32) -> u32 {
+    ((u64::from(plane) * u64::from(luma_dst) + u64::from(luma_src) / 2) / u64::from(luma_src.max(1))).max(1) as u32
+}
+
+fn submit_warp(gpu: &Arc<Gpu>, picture: &Picture, map: &WarpMap, luma: Option<(u32, u32)>) -> Option<Picture> {
+    let mut cmds = gpu.commands();
+    let mut scratch = WarpScratch::default();
+    let warped = record(gpu, &mut cmds, &mut scratch, picture, map, luma)?;
+    gpu.submit(cmds);
+    // The caller keeps the picture for as long as it likes: its planes must not go back to the pool.
+    scratch.planes.into_iter().for_each(PooledTexture::detach);
+    Some(warped)
+}
+
+/// `warp_picture` (`luma` = `None`) or `warp_picture_scaled` recorded into the frame's own commands, without a submit per layer.
+/// The planes belong to `scratch`: the picture is good until `WarpScratch::release`.
+pub fn record_warp(
+    gpu: &Arc<Gpu>,
+    cmds: &mut GpuCommands,
+    scratch: &mut WarpScratch,
+    picture: &Picture,
+    map: &WarpMap,
+    luma: Option<(u32, u32)>,
+) -> Option<Picture> {
+    record(gpu, cmds, scratch, picture, map, luma.and_then(|l| scaled_luma(picture, l)))
+}
+
+fn record(
+    gpu: &Arc<Gpu>,
+    cmds: &mut GpuCommands,
+    scratch: &mut WarpScratch,
+    picture: &Picture,
+    map: &WarpMap,
+    luma: Option<(u32, u32)>,
+) -> Option<Picture> {
     let (backgrounds, _) = backgrounds(&picture.kind)?;
     let (a, b) = &picture.planes;
     let sources: Vec<&GpuTexture> = std::iter::once(a).chain(b.as_ref()).collect();
     if sources.len() != backgrounds.len() {
         return None;
     }
-    let buffer = gpu.storage_buffer(map.bytes().len() as u64);
-    gpu.queue().write_buffer(&buffer, 0, &map.bytes());
-    let outputs: Vec<GpuTexture> =
-        sources.iter().map(|s| gpu.texture(s.width(), s.height(), PixelFormat::Rgba16Float)).collect();
-    let run = || -> Result<(), GpuError> {
-        let pipeline = gpu.compute_pipeline("GyroWarp", "gyroWarp", PixelFormat::Rgba16Float)?;
-        let mut cmds = gpu.commands();
-        {
-            let mut pass = cmds.compute();
-            pass.set_pipeline(&pipeline);
-            pass.set_buffer(&buffer, 2)?;
-            for ((s, o), bg) in sources.iter().zip(&outputs).zip(&backgrounds) {
-                pass.set_input(s, 0)?;
-                pass.set_output(o);
-                pass.set_constants(&constants((o.width(), o.height()), (s.width(), s.height()), map, *bg), 0)?;
-                pass.dispatch(o.width(), o.height())?;
-            }
+    // Between half and full size the Lanczos-4 point of the exact warp at each output texel: an average is softer.
+    let boxed = luma.is_some_and(|(w, _)| w * 2 <= picture.planes.0.width());
+    let entry = if boxed { "gyroWarpScaled" } else { "gyroWarp" };
+    let pipeline = gpu.compute_pipeline("GyroWarp", entry, PixelFormat::Rgba16Float).ok()?;
+    // The exact warp takes `s * size` as the number of a source pixel, whose middle lies half a pixel further; the average is
+    // laid around a place. Without that half pixel the averaged picture sits half a source pixel to the lower right.
+    let buffers: Vec<wgpu::Buffer> = if boxed {
+        let middle = |s: &&GpuTexture| {
+            let (x, y) = (0.5 / s.width() as f32, 0.5 / s.height() as f32);
+            let texels = map.texels.iter().map(|t| [t[0] + x, t[1] + y, t[2], t[3]]).collect();
+            WarpMap { texels, ..*map }
+        };
+        sources.iter().map(middle).map(|m| scratch.upload(gpu, &m)).collect()
+    } else {
+        vec![scratch.upload(gpu, map); sources.len()]
+    };
+    let (lw, lh) = (a.width(), a.height());
+    let outputs: Vec<GpuTexture> = sources
+        .iter()
+        .map(|s| {
+            let (w, h) = match luma {
+                Some((dw, dh)) => (scaled_extent(s.width(), lw, dw), scaled_extent(s.height(), lh, dh)),
+                None => (s.width(), s.height()),
+            };
+            let pooled = gpu.acquire(w, h, PixelFormat::Rgba16Float);
+            let texture = GpuTexture::clone(&pooled);
+            scratch.planes.push(pooled);
+            texture
+        })
+        .collect();
+    let mut run = || -> Result<(), GpuError> {
+        let mut pass = cmds.compute();
+        pass.set_pipeline(&pipeline);
+        for (((s, o), bg), buffer) in sources.iter().zip(&outputs).zip(&backgrounds).zip(&buffers) {
+            pass.set_buffer(buffer, 2)?;
+            pass.set_input(s, 0)?;
+            pass.set_output(o);
+            pass.set_constants(&constants((o.width(), o.height()), (s.width(), s.height()), map, *bg), 0)?;
+            pass.dispatch(o.width(), o.height())?;
         }
-        gpu.submit(cmds);
         Ok(())
     };
     run().ok()?;
@@ -256,8 +408,7 @@ mod tests {
     #[test]
     fn the_gpu_pass_matches_the_cpu_reference() {
         let Some(gpu) = Gpu::new().ok() else {
-            eprintln!("skipping: no GPU adapter");
-            return;
+            sq_os::skip_test!("skipping: no GPU adapter");
         };
         let (w, h) = (96usize, 64usize);
         let src = plane(w, h);
@@ -284,6 +435,107 @@ mod tests {
             worst = worst.max((v - r).abs());
         }
         assert!(worst <= 2.0 / 255.0, "GPU vs CPU warp: worst {}/255", worst * 255.0);
+    }
+
+    /// Recorded into the frame, with planes and buffers another frame used before, the warp gives the bytes of the old
+    /// one-submit-per-layer path: paused pictures and export are unchanged.
+    #[test]
+    fn the_recorded_warp_equals_the_submitted_one_bit_for_bit() {
+        let Some(gpu) = Gpu::new().ok() else {
+            sq_os::skip_test!("skipping: no GPU adapter");
+        };
+        let (w, h) = (96u32, 64u32);
+        let gray: Vec<u8> = plane(w as usize, h as usize).iter().map(|v| (v * 255.0) as u8).collect();
+        let y = gpu.texture(w, h, PixelFormat::Rgba8Unorm);
+        gpu.upload_texture(&y, &gray.iter().flat_map(|&v| [v, 0, 0, 255]).collect::<Vec<_>>(), w * 4);
+        let c = gpu.texture(w / 2, h / 2, PixelFormat::Rgba8Unorm);
+        gpu.upload_texture(
+            &c,
+            &gray[..(w * h / 4) as usize].iter().flat_map(|&v| [v, 255 - v, 0, 255]).collect::<Vec<_>>(),
+            w * 2,
+        );
+        let pic = Picture::ycbcr(y, c, 8, false);
+        let mut scratch = WarpScratch::default();
+        for frame in 0..4u32 {
+            // Two layers per frame with different maps, exact and scaled.
+            let maps = [map(32, 24), map(20 + frame % 2, 12)];
+            let mut cmds = gpu.commands();
+            let recorded: Vec<Picture> = maps
+                .iter()
+                .zip([None, Some((24, 16))])
+                .map(|(m, size)| record_warp(&gpu, &mut cmds, &mut scratch, &pic, m, size).expect("recorded"))
+                .collect();
+            gpu.submit(cmds);
+            let wanted = [
+                warp_picture(&gpu, &pic, &maps[0]).expect("warp"),
+                warp_picture_scaled(&gpu, &pic, &maps[1], (24, 16)).expect("warp"),
+            ];
+            for (got, want) in recorded.iter().zip(&wanted) {
+                let bytes = |t: &GpuTexture| gpu.read_texture(t).expect("read");
+                assert!(bytes(&got.planes.0) == bytes(&want.planes.0), "frame {frame}: luma differs");
+                let chroma = |p: &Picture| bytes(p.planes.1.as_ref().expect("chroma"));
+                assert!(chroma(got) == chroma(want), "frame {frame}: chroma differs");
+            }
+            scratch.release();
+        }
+    }
+
+    #[test]
+    fn the_scaled_warp_matches_the_full_warp_downsampled() {
+        let Some(gpu) = Gpu::new().ok() else {
+            sq_os::skip_test!("skipping: no GPU adapter");
+        };
+        let (w, h, k) = (256usize, 192usize, 4usize);
+        let src = plane(w, h);
+        let m = map(32, 24);
+        let bg = [0.0625, 0.0, 0.0, 1.0];
+        let full = warp_plane_cpu(&src, (w, h), 1, (w, h), &m, bg);
+        let bytes: Vec<u8> = src.iter().map(|v| (v * 255.0).round() as u8).collect();
+        let t = gpu.texture(w as u32, h as u32, PixelFormat::Rgba8Unorm);
+        let rgba: Vec<u8> = bytes.iter().flat_map(|&v| [v, 0, 0, 255]).collect();
+        gpu.upload_texture(&t, &rgba, w as u32 * 4);
+        let chroma = gpu.texture(w as u32 / 2, h as u32 / 2, PixelFormat::Rgba8Unorm);
+        gpu.upload_texture(&chroma, &vec![128u8; w / 2 * h / 2 * 4], w as u32 / 2 * 4);
+        let pic = Picture::ycbcr(t, chroma, 8, false);
+        let scaled = warp_picture_scaled(&gpu, &pic, &m, ((w / k) as u32, (h / k) as u32)).expect("scaled warp");
+        assert_eq!((scaled.planes.0.width(), scaled.planes.0.height()), ((w / k) as u32, (h / k) as u32));
+        let chroma_out = scaled.planes.1.as_ref().expect("chroma");
+        assert_eq!((chroma_out.width(), chroma_out.height()), ((w / k / 2) as u32, (h / k / 2) as u32));
+        let got = gpu.read_texture(&scaled.planes.0).unwrap();
+        let (ow, oh) = (w / k, h / k);
+        let (mut err, mut n) = (0.0f64, 0usize);
+        for y in 3..oh - 3 {
+            for x in 3..ow - 3 {
+                let mut r = 0.0f32;
+                for dy in 0..k {
+                    for dx in 0..k {
+                        r += full[(y * k + dy) * w + x * k + dx];
+                    }
+                }
+                let r = r / (k * k) as f32;
+                let v = half_to_f32(u16::from_le_bytes([got[(y * ow + x) * 8], got[(y * ow + x) * 8 + 1]]));
+                err += f64::from(v - r).powi(2);
+                n += 1;
+            }
+        }
+        let psnr = 10.0 * (1.0 / (err / n as f64).max(1e-12)).log10();
+        sq_os::errln!("scaled vs downsampled full warp: {psnr:.1} dB");
+        assert!(psnr >= 30.0, "scaled warp vs downsampled full warp: {psnr:.1} dB");
+    }
+
+    #[test]
+    fn a_target_at_or_above_the_source_size_is_the_exact_warp() {
+        let Some(gpu) = Gpu::new().ok() else {
+            sq_os::skip_test!("skipping: no GPU adapter");
+        };
+        let t = gpu.texture(64, 48, PixelFormat::Rgba8Unorm);
+        let c = gpu.texture(32, 24, PixelFormat::Rgba8Unorm);
+        let pic = Picture::ycbcr(t, c, 8, false);
+        let out = warp_picture_scaled(&gpu, &pic, &WarpMap::identity(8, 6), (64, 48)).expect("warp");
+        assert_eq!((out.planes.0.width(), out.planes.0.height()), (64, 48));
+        // Far below the source: clamped to one output pixel per 8 source pixels.
+        let out = warp_picture_scaled(&gpu, &pic, &WarpMap::identity(8, 6), (2, 2)).expect("warp");
+        assert_eq!((out.planes.0.width(), out.planes.0.height()), (8, 6));
     }
 
     fn half_to_f32(h: u16) -> f32 {

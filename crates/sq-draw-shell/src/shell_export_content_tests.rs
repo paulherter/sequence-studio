@@ -145,7 +145,6 @@ fn every_swift_row_title_is_in_the_sheet() {
         "Color Space",
         "Audio",
         "Sample Rate",
-        "Normalize",
         "Audio Check",
         "Captions",
         "Range",
@@ -299,11 +298,11 @@ fn the_audio_rows_write_the_model() {
     sheet.deliver(Path { s, r, i: 1 }, Val::Bool(false));
     assert_eq!(hint(&sheet), "Audio is off: the file exports without sound.");
     sheet.deliver(Path { s, r, i: 1 }, Val::Bool(true));
-    put(&sheet, "Normalize", 0, Val::Bool(true));
+    // The Audio row's delivery target set a loudness, so the Normalize row (target scrub, unit, preset popup) shows now.
     assert!(m.borrow().normalize_loudness());
-    put(&sheet, "Normalize", 1, Val::Number(-16.0));
+    put(&sheet, "Normalize", 0, Val::Number(-16.0));
     assert_eq!(m.borrow().settings().audio.loudness.map(|l| l.target_lufs), Some(-16.0));
-    put(&sheet, "Normalize", 3, Val::Index(1));
+    put(&sheet, "Normalize", 2, Val::Index(1));
     assert!(m.borrow().delivery_target_index().is_some(), "a delivery target sets the loudness");
     put(&sheet, "True Peak Max", 0, Val::Number(-2.0));
     assert_eq!(m.borrow().settings().audio.loudness.map(|l| l.true_peak_ceiling_db), Some(-2.0));
@@ -413,6 +412,24 @@ fn the_result_target_uses_the_platforms_separators_throughout() {
     let outside = Path::new("elsewhere").join("Exports");
     assert_eq!(Inner::result_target(&outside, "a.mp4", home), format!("elsewhere{S}Exports{S}a.mp4"));
     assert_eq!(Inner::result_target(Path::new(""), "a.mp4", home), "a.mp4");
+}
+
+#[test]
+fn a_long_save_to_folder_keeps_the_disk_and_the_last_folder() {
+    let root =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Packages/SQText/Sources/SQText/Resources/Fonts");
+    let atlas = sq_draw::GlyphAtlas::inter(&root).expect("bundled Inter loads");
+    let c = Canvas::with_size(600.0, 200.0, Some(&atlas), 1.0);
+    for (folder, start, end) in [
+        ("/Volumes/Archive/Clients/Spring Campaign/Final Versions/TikTok", "/Volumes/", "/TikTok"),
+        ("D:\\Clients\\Spring Campaign\\Final Versions\\TikTok", "D:\\", "\\TikTok"),
+        ("/var/folders/qj/wfzmh4gs72v0p4j5ytdg2pz80000gn/T/", "/var/", "/T/"),
+    ] {
+        let shown = Inner::folder_text(&c, folder, 150.0);
+        assert!(shown.starts_with(start) && shown.contains('\u{2026}') && shown.ends_with(end), "{shown}");
+        assert!(c.size_of(&shown, m::BODY, 0).width <= 150.0, "{shown}");
+        assert_eq!(Inner::folder_text(&c, folder, 900.0), folder);
+    }
 }
 
 #[test]
@@ -670,9 +687,9 @@ fn vm_probe(kind: ProbeKind) -> ProbeState {
 }
 
 #[test]
-fn main_10_without_hardware_and_without_a_10_bit_encoder_is_not_available_and_the_export_refuses() {
+fn main_10_without_any_10_bit_encoder_is_not_available_and_the_export_refuses() {
     let mut m = model(false);
-    m.set_probe_state(vm_probe);
+    m.set_probe_state(|k| if k.ten_bit { ProbeState::NoEncoder } else { vm_probe(k) });
     m.edit(|s| {
         s.video.codec = VideoCodec::Hevc;
         s.video.profile = VideoProfile::Main10;
@@ -692,14 +709,116 @@ fn main_10_without_hardware_and_without_a_10_bit_encoder_is_not_available_and_th
     );
     assert!(!m.can_export(), "the Export button is off");
     let message = m.validation_messages().join(" ");
-    assert!(message.contains("no 10-bit HEVC") && message.contains("Turn on hardware encoding"), "{message}");
-    // Hardware encoding on: the same Main 10 is available and the export runs.
-    m.edit(|s| s.video.hardware_encoding = true);
+    assert!(message.contains("no 10-bit HEVC") && message.contains("Choose HEVC Main"), "{message}");
+    // A computer that writes 10-bit in hardware only: Main 10 is there and the export runs, though "off" is stored, and
+    // the sheet does not ask.
+    m.set_probe_state(vm_probe);
+    assert!(!m.offers_hardware_choice() && !m.settings().video.hardware_encoding);
     let sections = rows_with(&m, m.encoder_support());
     let profile = row_of(&sections, "Profile");
     assert!(profile.hint.is_empty());
     assert!(matches!(&profile.items[0].kind, Kind::Popup { disabled, .. } if disabled.is_empty()));
     assert!(m.validation_messages().iter().all(|v| !v.contains("encoder")), "{:?}", m.validation_messages());
+}
+
+/// The Mac: H.264 and HEVC only in hardware.
+fn mac_probe(kind: ProbeKind) -> ProbeState {
+    if !kind.hardware {
+        return ProbeState::NoEncoder;
+    }
+    let name = if kind.hevc { "hevc_videotoolbox" } else { "h264_videotoolbox" };
+    ProbeState::Found(Probe { name: name.into(), caps: caps_of(name) })
+}
+
+#[test]
+fn the_hardware_switch_is_only_shown_where_both_kinds_of_encoder_exist() {
+    let shown = |m: &ExportDialogModel| {
+        rows_with(m, m.encoder_support())
+            .iter()
+            .flat_map(|s| &s.rows)
+            .flat_map(|r| &r.items)
+            .any(|i| matches!(&i.kind, Kind::Check { title, .. } if title == "Use hardware encoding"))
+    };
+    let mut m = model(false);
+    m.set_probe_state(|_| ProbeState::Found(Probe { name: "libopenh264".into(), caps: caps_of("libopenh264") }));
+    for codec in [VideoCodec::H264, VideoCodec::Hevc] {
+        m.edit(|s| {
+            s.video.codec = codec;
+            s.video.hardware_encoding = false;
+        });
+        m.set_probe_state(|_| ProbeState::Found(Probe { name: "libopenh264".into(), caps: caps_of("libopenh264") }));
+        assert!(shown(&m), "{codec:?}");
+        m.set_probe_state(mac_probe);
+        assert!(!shown(&m), "{codec:?}");
+        assert!(m.can_export(), "{codec:?}: a stored off never stops the export");
+    }
+}
+
+/// Clicks the first check box named `title` as a pointer does (the click asks for the opposite of what is drawn) and
+/// returns what it draws afterwards.
+fn click_check(sheet: &ShellExportSheet, title: &str) -> bool {
+    let find = || {
+        let sections = sheet.sections();
+        let mut found = None;
+        for (s, section) in sections.iter().enumerate() {
+            for (r, row) in section.rows.iter().enumerate() {
+                for (i, it) in row.items.iter().enumerate() {
+                    if let Kind::Check { title: t, on } = &it.kind
+                        && t == title
+                    {
+                        found = found.or(Some((Path { s, r, i }, *on)));
+                    }
+                }
+            }
+        }
+        found.unwrap_or_else(|| panic!("no check box {title}"))
+    };
+    let (path, on) = find();
+    sheet.deliver(path, Val::Bool(!on));
+    find().1
+}
+
+#[test]
+fn a_clicked_check_box_shows_its_new_state_and_can_be_switched_back() {
+    let mut m = model(false);
+    m.set_probe_state(|_| ProbeState::Found(Probe { name: "libx264".into(), caps: caps_of("libx264") }));
+    m.edit(|s| s.video.codec = VideoCodec::H264);
+    let sheet = sheet_for(m);
+    let titles: Vec<String> = sheet
+        .sections()
+        .iter()
+        .flat_map(|s| &s.rows)
+        .flat_map(|r| &r.items)
+        .filter(|i| i.enabled)
+        .filter_map(|i| if let Kind::Check { title, .. } = &i.kind { Some(title.clone()) } else { None })
+        .filter(|t| !t.is_empty())
+        .collect();
+    assert!(titles.iter().any(|t| t == "Use hardware encoding"), "{titles:?}");
+    assert!(titles.iter().any(|t| t == "Allow frame reordering"), "{titles:?}");
+    for title in &titles {
+        let first = click_check(&sheet, title);
+        let second = click_check(&sheet, title);
+        assert_ne!(first, second, "{title}: the second click changed nothing");
+        assert_eq!(click_check(&sheet, title), first, "{title}");
+    }
+}
+
+#[test]
+fn a_stored_multi_pass_preset_opens_as_the_one_pass_preset_where_no_software_encoder_exists() {
+    let best = ExportPreset::BEST_AT_SIZE.id();
+    let mut m = model(false);
+    assert!(m.presets().iter().any(|p| p.id() == best));
+    m.open_with_preset_id(&best);
+    let rate = m.settings().video.bitrate;
+    let stored = m.preferences();
+    let mut mac = model(false);
+    mac.set_probe_state(mac_probe);
+    assert!(mac.presets().iter().all(|p| p.id() != best), "not offered");
+    mac.apply_preferences(&stored);
+    assert_eq!(mac.shown_preset_id(), ExportPreset::MATCH_SOURCE.id());
+    assert_eq!(mac.preset_id(), ExportPreset::MATCH_SOURCE.id());
+    assert_eq!(mac.settings().video.bitrate, rate);
+    assert!(mac.settings().video.hardware_encoding && !mac.settings().uses_multi_pass());
 }
 
 #[test]

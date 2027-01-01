@@ -85,8 +85,8 @@ experimental.
 <td width="50%" valign="top">
 <img alt="A title on a 9:16 sequence, with its Effect Controls" src="docs/readme/shot-captions.png"><br>
 <b>Titles and captions</b><br>
-Text layout with bundled open fonts, caption styles, on-device speech transcription (Apple's Speech framework on the
-Mac, Whisper models on Windows and Linux) and subtitle import. Premiere-authored <code>.mogrt</code> templates import
+Text layout with bundled open fonts, caption styles, on-device speech transcription (Whisper models on all
+three systems) and subtitle import. Premiere-authored <code>.mogrt</code> templates import
 as title templates.
 </td>
 </tr>

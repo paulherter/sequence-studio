@@ -11,6 +11,7 @@ use sq_editor_session::{AppSettings, CaptionLookLibrary, CaptionMapping, EditorS
 use sq_inspector_ui::captions::panel_model::CaptionsState;
 use sq_inspector_ui::captions::panel_model::{CaptionsPanelEvent, CaptionsPanelModel, SequenceSource};
 use sq_inspector_ui::captions::transcript_tab_draw::SharedModel;
+use sq_text::style_kit_text::ProjectTextExt as _;
 use sq_transcribe::caption_segmenter::Caption;
 use sq_transcribe::timeline_transcription::TimelineTranscription;
 use sq_transcribe::transcription_service::TranscriptionService;
@@ -143,6 +144,7 @@ impl Speech {
                 // The change above is the initial value, not a choice of the user.
                 m.take_events();
                 m.auto_detect_language = AppSettings::load(&view).caption_auto_language;
+                m.language_is_chosen = AppSettings::chosen_caption_language(session.project().id, &view).is_some();
                 let m = Rc::new(RefCell::new(m));
                 self.models.insert(id, Rc::clone(&m));
                 m
@@ -152,6 +154,8 @@ impl Speech {
             let mut m = model.borrow_mut();
             m.frame_duration = frame_duration;
             m.set_sequence_source(Self::sequence_source(session, id));
+            m.style_kit.clone_from(&session.project().style_kit);
+            m.uses_legacy_font = session.project().uses_legacy_built_in_font();
         }
         self.active = Some(id);
         Some(model)
@@ -184,10 +188,13 @@ impl Speech {
         line
     }
 
-    /// The scan itself: proposed cuts for every filler word, in the language of the project's transcription.
+    /// The scan itself: proposed cuts for every filler word, in the language the sequence was recognized in or the one the
+    /// user chose.
     pub(super) fn scan_filler_words(&self, session: &mut EditorSession) -> String {
-        let language =
-            AppSettings::caption_language_for_project(session.project().id, &FileView(Rc::clone(&self.defaults)));
+        let language = self.active_model().map_or_else(
+            || AppSettings::caption_language_for_project(session.project().id, &FileView(Rc::clone(&self.defaults))),
+            |m| m.borrow().language().to_string(),
+        );
         scan_filler_words_in(session, &language)
     }
 
@@ -227,7 +234,7 @@ impl Speech {
                         if let Some(old) = self.job.take() {
                             old.cancel();
                         }
-                        let auto = model.borrow().auto_detect_language;
+                        let auto = model.borrow().detects_language();
                         self.transcribe = TranscribeState::Idle;
                         self.job = Some(SpeechJob::start(Arc::clone(&self.service), *request, auto));
                         self.job_model = Some(id);
@@ -289,30 +296,7 @@ impl Speech {
 
     /// Swift `addCaptions`: the captions (sequence time already) become caption items on the frame grid, one undo step.
     fn add_captions(session: &mut EditorSession, timeline: Id, captions: &[Caption]) -> String {
-        let fd = session.project().timelines.iter().find(|t| t.id == timeline).map(|t| t.format.frame_duration);
-        let mut ids = RandomIds;
-        let items: Vec<CaptionItem> = captions
-            .iter()
-            .map(|c| CaptionItem {
-                id: sq_core_time::IdSource::next_id(&mut ids),
-                lines: c.lines.clone(),
-                range: c.range,
-                style_ref: c.style_ref.clone(),
-                animation_ref: c.animation_ref.clone(),
-                style_overridden: false,
-                words: c
-                    .words
-                    .iter()
-                    .map(|w| CaptionWord {
-                        text: w.text.clone(),
-                        range: TimeRange::from_end(w.range.start - c.range.start, w.range.end() - c.range.start),
-                        confidence: w.confidence,
-                    })
-                    .collect(),
-                position: c.position,
-            })
-            .collect();
-        let snapped = fd.map_or(items.clone(), |fd| CaptionMapping::snapped(&items, fd));
+        let snapped = caption_items(session, timeline, captions);
         if snapped.is_empty() {
             return "There are no captions to create.".to_string();
         }
@@ -346,12 +330,14 @@ fn styles(model: &CaptionsPanelModel) -> Vec<StyleLimits> {
     model
         .presets
         .iter()
-        .map(|n| StyleLimits {
+        .enumerate()
+        .filter_map(|(i, n)| Some((n, model.preset_in_frame(i)?)))
+        .map(|(n, preset)| StyleLimits {
             name: n.name.clone(),
-            chars: n.preset.max_chars_per_line as f64,
-            lines: n.preset.max_lines.clamp(1, 2),
-            min_seconds: seconds(n.preset.min_duration),
-            gap_frames: if fd > 0.0 { (seconds(n.preset.gap) / fd).round() } else { 0.0 },
+            chars: preset.max_chars_per_line as f64,
+            lines: preset.max_lines.clamp(1, 2),
+            min_seconds: seconds(preset.min_duration),
+            gap_frames: if fd > 0.0 { (seconds(preset.gap) / fd).round() } else { 0.0 },
         })
         .collect()
 }
@@ -490,7 +476,7 @@ pub(super) fn disguise_voice_with(model: Option<SharedModel>, session: &mut Edit
     }
     let (transcript, preset) = model.as_ref().map_or((None, None), |m| {
         let m = m.borrow();
-        (m.can_create_captions().then(|| m.transcript().cloned()).flatten(), m.selected_preset().cloned())
+        (m.can_create_captions().then(|| m.transcript().cloned()).flatten(), m.preset_in_frame(m.selected_preset_index))
     });
     session.clear_error();
     let out = session.disguise_voice(transcript.as_ref(), preset.as_ref(), 0);
@@ -507,6 +493,35 @@ pub(super) fn disguise_voice_with(model: Option<SharedModel>, session: &mut Edit
 pub(super) fn scan_filler_words_in(session: &mut EditorSession, language: &str) -> String {
     let scan = session.propose_filler_word_cuts(language);
     filler_words_text(&scan, session.active_timeline().is_some_and(has_captions))
+}
+
+/// The captions (sequence time) as caption items on `timeline`'s frame grid; the one conversion the Captions panel and the
+/// Edit API share.
+pub(crate) fn caption_items(session: &EditorSession, timeline: Id, captions: &[Caption]) -> Vec<CaptionItem> {
+    let fd = session.project().timelines.iter().find(|t| t.id == timeline).map(|t| t.format.frame_duration);
+    let mut ids = RandomIds;
+    let items: Vec<CaptionItem> = captions
+        .iter()
+        .map(|c| CaptionItem {
+            id: sq_core_time::IdSource::next_id(&mut ids),
+            lines: c.lines.clone(),
+            range: c.range,
+            style_ref: c.style_ref.clone(),
+            animation_ref: c.animation_ref.clone(),
+            style_overridden: false,
+            words: c
+                .words
+                .iter()
+                .map(|w| CaptionWord {
+                    text: w.text.clone(),
+                    range: TimeRange::from_end(w.range.start - c.range.start, w.range.end() - c.range.start),
+                    confidence: w.confidence,
+                })
+                .collect(),
+            position: c.position,
+        })
+        .collect();
+    fd.map_or(items.clone(), |fd| CaptionMapping::snapped(&items, fd))
 }
 
 #[cfg(test)]
@@ -546,7 +561,9 @@ mod tests {
                     TranscriptWord::new(ids.next_id(), w, TimeRange::from_end(t(at), t(at + 500)))
                 })
                 .collect();
-            Ok(Transcript::new(&locale.bcp47(), words))
+            // Like the engine: the detected language is the bare code.
+            let language = if locale.identifier() == "auto" { "de".to_string() } else { locale.bcp47() };
+            Ok(Transcript::new(&language, words))
         }
 
         fn detects_language(&self) -> bool {
@@ -598,6 +615,7 @@ mod tests {
         speech.active = Some(id);
         model.borrow_mut().set_sequence_source(Some(sequence()));
         model.borrow_mut().auto_detect_language = true;
+        model.borrow_mut().set_language("en-US");
         model.borrow_mut().transcribe(false);
         let mut session = session();
         let start = Instant::now();
@@ -611,6 +629,7 @@ mod tests {
         assert_eq!(service.0.lock().expect("lock").as_slice(), ["auto"], "auto language asks the engine to detect");
         assert!(statuses.iter().any(|s| s == "Transcribed 3 words."), "{statuses:?}");
         let m = model.borrow();
+        assert_eq!(m.language(), "de-DE", "the panel names the language that was recognized");
         let words = &m.transcript().expect("transcript").words;
         // Source 1.0 s is 0.5 s into the clip: 10.5 s on the timeline; the word at 3.0 s lies on the clip's edge.
         assert_eq!(words[0].range.start, t(10_500));

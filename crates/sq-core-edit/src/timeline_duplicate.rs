@@ -12,7 +12,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 pub trait TimelineDuplicateExt {
     /// Moves the clips one track up or down (Opt+Up / Opt+Down). Video: up = the next higher video track. Audio alone:
     /// up = toward the video side (a lower audio number). With video and audio both in the selection, audio mirrors the
-    /// video (up = a higher number), like dragging. Destination clips under a moved clip are cut or removed (overwrite).
+    /// video (up = a higher number) where that lane is free, else it stays. Clips under a moved picture, or under audio
+    /// moved alone, are cut or removed (overwrite).
     /// Returns false, and changes nothing, when any clip would leave the outermost lane. A locked source or destination
     /// track fails.
     fn move_to_lane(&mut self, ids: &BTreeSet<Id>, up: bool, new_ids: &mut dyn IdSource) -> Result<bool, EditError>;
@@ -128,45 +129,42 @@ impl TimelineDuplicateExt for Timeline {
         if members.is_empty() {
             return Err(EditError::ClipNotFound);
         }
-        if members.iter().any(|m| self.tracks[m.track].is_locked) {
+        let pictures = members.iter().any(|m| m.clip.kind == TrackKind::Video);
+        // The lane next to `m`'s, away from the center for `outward`.
+        let next = |m: &Member, outward: bool| {
+            let mut lane = (0..self.tracks.len()).filter(|&i| self.tracks[i].kind == m.clip.kind);
+            if outward { lane.find(|&i| i > m.track) } else { lane.take_while(|&i| i < m.track).last() }
+        };
+        let (mut leads, mut sounds): (Vec<Member>, Vec<Member>) =
+            members.into_iter().partition(|m| !pictures || m.clip.kind == TrackKind::Video);
+        if leads.iter().any(|m| self.tracks[m.track].is_locked) {
             return Err(EditError::TrackLocked);
         }
-        let mixed = members.iter().any(|m| m.clip.kind == TrackKind::Video)
-            && members.iter().any(|m| m.clip.kind == TrackKind::Audio);
         let mut plan: Vec<(Member, usize)> = Vec::new();
-        for m in members {
-            let lane: Vec<usize> = (0..self.tracks.len()).filter(|&i| self.tracks[i].kind == m.clip.kind).collect();
-            let Some(at) = lane.iter().position(|&i| i == m.track) else { continue };
-            let step: isize = match m.clip.kind {
-                TrackKind::Video => {
-                    if up {
-                        1
-                    } else {
-                        -1
-                    }
-                }
-                TrackKind::Audio => {
-                    if mixed == up {
-                        1
-                    } else {
-                        -1
-                    }
-                }
-            };
-            let Some(dest) = at.checked_add_signed(step).and_then(|to| lane.get(to)).copied() else { return Ok(false) };
+        leads.sort_by_key(|m| m.clip.start);
+        for m in leads {
+            let Some(dest) = next(&m, pictures == up) else { return Ok(false) };
             plan.push((m, dest));
         }
         if plan.iter().any(|(_, d)| self.tracks[*d].is_locked) {
             return Err(EditError::TrackLocked);
         }
+        // The sound of a picture changes its lane only where nothing is in its way; else it stays.
+        sounds.retain(|m| !self.tracks[m.track].is_locked);
+        sounds.sort_by_key(|m| if up { self.tracks.len() - m.track } else { m.track });
         let mut work = self.tracks.clone();
-        for (m, _) in &plan {
+        for m in plan.iter().map(|p| &p.0).chain(&sounds) {
             work[m.track].remove(m.clip.id);
         }
         let mut relinks: BTreeMap<Id, Id> = BTreeMap::new();
-        plan.sort_by_key(|(m, _)| m.clip.start);
         for (m, dest) in &plan {
             work[*dest].overwrite_relinking(m.clip.clone(), &mut relinks, new_ids)?;
+        }
+        for m in sounds {
+            let r = m.clip.timeline();
+            let free = |i: &usize| !work[*i].is_locked && !work[*i].clips().iter().any(|c| c.timeline().overlaps(&r));
+            let dest = next(&m, up).filter(free).unwrap_or(m.track);
+            work[dest].overwrite_relinking(m.clip, &mut relinks, new_ids)?;
         }
         if !work.iter().all(|t| t.is_consistent()) {
             return Err(EditError::Collision);

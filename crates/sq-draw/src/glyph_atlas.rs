@@ -1251,8 +1251,7 @@ pub(crate) mod tests {
         sq_text::portable_font_match::set_fonts_root(&fonts_root());
         let Some(montserrat) = GlyphRasterFont::bundled("Montserrat", sq_text::text_style::FontWeight::Regular, false)
         else {
-            eprintln!("skipping: Montserrat is not bundled here");
-            return;
+            sq_os::skip_test!("skipping: Montserrat is not bundled here");
         };
         assert_eq!(montserrat.glyph_for('⇥'), 0);
         let upem = montserrat.units_per_em;
@@ -1302,7 +1301,7 @@ pub(crate) mod tests {
             let drawn = text.chars().all(|c| at.metric_for(c, 0).glyph != 0);
             let width = at.width_of(text, 14.0, 0);
             assert!(width > 0.0, "{script} has no width");
-            eprintln!("script {script}: {}", if drawn { "real glyphs" } else { "no system font, tofu box" });
+            sq_os::errln!("script {script}: {}", if drawn { "real glyphs" } else { "no system font, tofu box" });
             have.insert(script, drawn);
         }
         assert!(have["latin"]);
@@ -1321,8 +1320,7 @@ pub(crate) mod tests {
         let c = '中';
         let m = at.metric_for(c, 0);
         if m.face == 0 {
-            eprintln!("no CJK system font here: skipped");
-            return;
+            sq_os::skip_test!("no CJK system font here: skipped");
         }
         let em = at.width_of(&c.to_string(), 100.0, 0);
         // A CJK ideograph is about one em wide; scaled by the wrong face it would be 2 em (1000 vs 2048 units per em).
@@ -1424,10 +1422,14 @@ pub(crate) mod tests {
     /// Needs the font file in `SQ_TEST_SEGOE` (never in the repo); skips without it.
     #[test]
     fn segoe_family_measures_as_its_composed_parts() {
-        let Some(path) = std::env::var_os("SQ_TEST_SEGOE") else { return };
+        let Some(path) = std::env::var_os("SQ_TEST_SEGOE") else {
+            sq_os::skip_test!("not checked: let Some(path) = std::env::var_os(SQ_TEST_SEGOE)");
+        };
         let font = EmojiFont::from_path(Path::new(&path));
         assert!(font.is_some(), "SQ_TEST_SEGOE does not open as a color emoji font");
-        let Some(font) = font else { return };
+        let Some(font) = font else {
+            return;
+        }; // skip-ok: unreachable, asserted before
         let a = atlas();
         a.set_emoji_font(Some(font));
         let one = a.width_of("\u{1F600}", 20.0, 0);

@@ -151,7 +151,7 @@ pub fn probe(kind: ProbeKind) -> Option<Probe> {
         return known;
     }
     // Not probed here: no answer is kept, or "no encoder" would grey out every H.264 / HEVC choice of the sheet.
-    if probe_is_off(crate::shim::AVAILABLE, Platform::current()) {
+    if probe_is_off(crate::shim::AVAILABLE, Platform::current(), kind.hardware) {
         return None;
     }
     let found = run(kind);
@@ -175,6 +175,12 @@ pub fn probe(kind: ProbeKind) -> Option<Probe> {
     found
 }
 
+/// The answer for `kind`, probed now when it is not known yet (blocks like `probe`); `Pending` only where nothing is probed.
+pub fn answered(kind: ProbeKind) -> ProbeState {
+    let _ = probe(kind);
+    cached(kind)
+}
+
 /// The background probe thread of `warm_up`, kept so the process can wait for it before it ends.
 static WARM_UP: std::sync::Mutex<Option<(std::thread::JoinHandle<()>, std::sync::mpsc::Receiver<()>)>> =
     std::sync::Mutex::new(None);
@@ -186,9 +192,11 @@ static WARM_UP_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 /// The kinds `warm_up` probes, hardware first.
 fn warm_up_kinds() -> impl Iterator<Item = ProbeKind> {
     [true, false].into_iter().flat_map(|hardware| {
-        [(false, false), (true, false), (true, true)]
-            .into_iter()
-            .map(move |(hevc, ten_bit)| ProbeKind { hevc, ten_bit, hardware })
+        [(false, false), (true, false), (true, true)].into_iter().map(move |(hevc, ten_bit)| ProbeKind {
+            hevc,
+            ten_bit,
+            hardware,
+        })
     })
 }
 
@@ -225,7 +233,11 @@ pub fn finish_warm_up() {
 
 /// Joins the probe thread when it reports done within `deadline`; else lets it go (a hung driver call must not hold the
 /// exit) and logs one line. Returns whether it was joined.
-fn wait_for_probe(handle: std::thread::JoinHandle<()>, finished: &std::sync::mpsc::Receiver<()>, deadline: std::time::Duration) -> bool {
+fn wait_for_probe(
+    handle: std::thread::JoinHandle<()>,
+    finished: &std::sync::mpsc::Receiver<()>,
+    deadline: std::time::Duration,
+) -> bool {
     // A disconnected channel means the thread ended (or died): joining returns at once.
     if matches!(finished.recv_timeout(deadline), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
         sq_core_time::milestones::info("encoder probe: still running at exit, left behind");
@@ -241,8 +253,9 @@ const PROBE_SIZE: (i32, i32) = (1280, 720);
 
 // shortcut: the Mac's VideoToolbox path is not probed (its B-frames are off by a documented shim shortcut); the sheet
 // shows no limits there. Upgrade when the Mac export gets measured B-frames.
-fn probe_is_off(shim_linked: bool, platform: Platform) -> bool {
-    !shim_linked || platform == Platform::Apple
+// Whether a software encoder exists is asked there too: its answer decides if hardware encoding is a choice at all.
+fn probe_is_off(shim_linked: bool, platform: Platform, hardware: bool) -> bool {
+    !shim_linked || (platform == Platform::Apple && hardware)
 }
 
 fn run(kind: ProbeKind) -> Option<Probe> {
@@ -394,7 +407,7 @@ mod tests {
     #[test]
     fn a_10_bit_request_never_opens_an_8_bit_encoder() {
         if !crate::shim::AVAILABLE || Platform::current() == Platform::Apple {
-            return;
+            return; // skip-ok: platform branch, the test already asserted what applies
         }
         let path = std::env::temp_dir().join(format!("sq-ten-bit-refusal-{}.mp4", std::process::id()));
         let cfg = EncodeConfig {
@@ -425,7 +438,7 @@ mod tests {
         let first = probe(kind);
         if !crate::shim::AVAILABLE || Platform::current() == Platform::Apple {
             assert!(first.is_none());
-            return;
+            return; // skip-ok: platform branch, the test already asserted what applies
         }
         let first = first.expect("a software H.264 encoder");
         assert!(["libx264", "libopenh264"].contains(&first.name.as_str()), "{}", first.name);
@@ -438,7 +451,10 @@ mod tests {
     /// choice of the sheet.
     #[test]
     fn an_unprobed_platform_keeps_no_answer() {
-        assert!(probe_is_off(true, Platform::Apple) && probe_is_off(false, Platform::Linux));
-        assert!(!probe_is_off(true, Platform::Linux) && !probe_is_off(true, Platform::Windows));
+        for hardware in [true, false] {
+            assert!(probe_is_off(false, Platform::Linux, hardware) && probe_is_off(false, Platform::Apple, hardware));
+            assert!(!probe_is_off(true, Platform::Linux, hardware) && !probe_is_off(true, Platform::Windows, hardware));
+        }
+        assert!(probe_is_off(true, Platform::Apple, true) && !probe_is_off(true, Platform::Apple, false));
     }
 }

@@ -14,8 +14,9 @@ use super::effect_support::{EffectDragPayload, transition_kind_raw};
 use super::transition_targets::TransitionDefaults;
 use super::transitions::TransitionScope;
 use sq_uikit::editor_command::EditorCommand;
+use sq_uikit::localization::SQL10n;
 
-use crate::{EdgeRef, EdgeSelection, EditorSession};
+use crate::{EdgeRef, EdgeSelection, EditorSession, EffectSearchTerms};
 
 /// What picking a Quick Apply row does.
 // Swift: QuickApplyModel.swift:6
@@ -217,6 +218,33 @@ impl QuickApplyRanking {
         }
         Some(score)
     }
+    /// The best score of `query` over every name of the row: the listed title (typed loosely, as `score` allows), the name
+    /// the list shows in the interface language, the German name, and the effect's other names (`EffectSearchTerms`). The
+    /// other names only count when every typed word is a part of the name, so a loose match never brings in a stranger.
+    pub fn score_item(query: &str, item: &QuickApplyItem) -> Option<i64> {
+        const OTHER_NAME: i64 = -2;
+        let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+        let by_parts = |name: &str| {
+            let name = name.to_lowercase();
+            if !words.iter().all(|w| name.contains(w.as_str())) {
+                return None;
+            }
+            // Words typed in another order than the name has them.
+            let each = || words.iter().filter_map(|w| Self::score(w, &name)).sum();
+            Some(Self::score(query, &name).unwrap_or_else(each) + OTHER_NAME)
+        };
+        let terms = match &item.action {
+            QuickApplyAction::Effect(kind) => EffectSearchTerms::terms(kind),
+            QuickApplyAction::Transition(k) => EffectSearchTerms::terms(&EffectDragPayload::transition_id(*k)),
+            _ => Vec::new(),
+        };
+        let shown = SQL10n::string(&item.title);
+        let german = SQL10n::string_in(&item.title, "de");
+        Self::score(query, &item.title)
+            .into_iter()
+            .chain([item.title.as_str(), &shown, &german].into_iter().chain(terms).filter_map(by_parts))
+            .max()
+    }
     // Swift: QuickApplyModel.swift:102
     pub fn rank(items: &[QuickApplyItem], query: &str, recents: &[String], limit: usize) -> Vec<QuickApplyItem> {
         const RECENT_BONUS: i64 = 6;
@@ -231,7 +259,7 @@ impl QuickApplyRanking {
             .iter()
             .enumerate()
             .filter_map(|(i, item)| {
-                let s = Self::score(q, &item.title)?;
+                let s = Self::score_item(q, item)?;
                 Some((i, s + if recent_index(&item.id).is_some() { RECENT_BONUS } else { 0 }, item))
             })
             .collect();
@@ -653,6 +681,28 @@ mod tests {
         assert_eq!(r.first().map(|i| i.title.as_str()), Some("Gaussian Blur"));
         assert_eq!(QuickApplyRanking::score("zz", "Gaussian Blur"), None);
         assert_eq!(QuickApplyRanking::score("  ", "x"), Some(0));
+    }
+
+    /// The rows carry the titles the app lists ("Blur", not "Gaussian Blur").
+    #[test]
+    fn effects_are_found_by_their_other_names_word_parts_and_in_both_languages() {
+        let effects = vec![
+            (ClipEffect::GAUSSIAN_BLUR_KIND.to_string(), "Blur".to_string()),
+            (ClipEffect::SHARPEN_KIND.to_string(), "Sharpen".to_string()),
+            (EffectDragPayload::transition_id(TransitionKind::CrossDissolve), "Dissolve".to_string()),
+        ];
+        let rows = QuickApplyCatalog::items(&effects, &[], &[], &[EditorCommand::VideoFadeIn]);
+        let first = |q: &str| QuickApplyRanking::rank(&rows, q, &[], 5).first().map(|i| i.title.clone());
+        for q in ["Gaussian Blur", "gaussian", "gauss", "blur gauss", "blur", "Weichzeichner", "weichz"] {
+            assert_eq!(first(q).as_deref(), Some("Blur"), "{q}");
+        }
+        for q in ["Schärfen", "schärf", "SCHÄRFEN", "sharp", "edges"] {
+            assert_eq!(first(q).as_deref(), Some("Sharpen"), "{q}");
+        }
+        for q in ["Cross Dissolve", "film", "dissolve"] {
+            assert_eq!(first(q).as_deref(), Some("Dissolve"), "{q}");
+        }
+        assert_eq!(first("gaussian sharpen"), None, "all typed words must belong to one name");
     }
 
     #[test]

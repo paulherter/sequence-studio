@@ -4,14 +4,13 @@
 //!
 
 use crate::action::TimelineAction;
-use crate::panel::{Gesture, TimelinePanel};
+use crate::panel::{Gesture, OwnKey, TimelinePanel};
 use sq_core_audio::tone_generator::ToneClipExt as _;
 use sq_core_edit::source_edit_placement::SourceEditPlacementExt as _;
 use sq_core_edit::timeline_beat_snap::TimelineBeatSnapExt as _;
 use sq_core_edit::timeline_clip_markers::TimelineClipMarkersExt as _;
 use sq_core_edit::timeline_magnetic_ops::MagneticOpsExt as _;
 use sq_core_edit::timeline_markers::TimelineMarkersExt as _;
-use sq_core_edit::timeline_trim_mode::TimelineTrimModeExt as _;
 use sq_core_effects::transition::TrackTransitions as _;
 use sq_core_time::Time;
 use sq_draw::{InputEvent, InputKey, InputModifiers, UiCx};
@@ -206,7 +205,7 @@ impl TimelinePanel {
                 option: mods.contains(InputModifiers::OPTION),
             }];
         }
-        if let Some(lane) = self.item_lane_down(p, mods) {
+        if let Some(lane) = self.item_lane_down(p, mods, clicks) {
             return lane;
         }
         if let sq_timeline_ui::TimelineHit::Header(id) = self.geometry.hit_test(p, &self.timeline) {
@@ -291,27 +290,11 @@ impl TimelinePanel {
             // The word under the pointer becomes a field; a caption without words keeps the Text panel.
             return self.begin_word_editing_at(p, id).unwrap_or_else(|| vec![TimelineAction::EditCaption(id, None)]);
         }
-        if clicks == 2
-            && tool == TimelineTool::Selection
-            && let sq_timeline_ui::TimelineHit::Clip(id, zone) = hit
-            && zone != sq_timeline_ui::ClipZone::Body
-            && let Some(tr) = self.timeline.tracks.iter().find(|t| t.clips().iter().any(|c| c.id == id))
-            && let Some(c) = tr.clips().iter().find(|c| c.id == id)
-            && !tr.is_locked
-            && c.sequence.is_none()
-            && c.generator.is_none()
-            && self.geometry.x(c.timeline().end()) - self.geometry.x(c.start)
-                >= 3.0 * TimelineGeometry::MAX_TRIM_HANDLE_WIDTH
-            && let Some(point) = self
-                .timeline
-                .trim_point(if zone == sq_timeline_ui::ClipZone::Head { c.start } else { c.timeline().end() }, tr.id)
-        {
-            return vec![TimelineAction::OpenTrimMode {
-                point,
-                pointer_before: zone == sq_timeline_ui::ClipZone::Tail,
-            }];
-        }
+        // A double-click on a clip's edge selects the edge like a click; the clip opens from its body only.
+        let on_edge = tool == TimelineTool::Selection
+            && matches!(hit, sq_timeline_ui::TimelineHit::Clip(id, zone) if self.is_edit_edge(id, zone));
         if opens
+            && !on_edge
             && let sq_timeline_ui::TimelineHit::Clip(id, _) = hit
             && let Some(clip) = self.timeline.tracks.iter().flat_map(|t| t.clips().iter()).find(|c| c.id == id)
         {
@@ -402,6 +385,7 @@ impl TimelinePanel {
             self.playhead = t;
             out.push(TimelineAction::Seek(t));
         }
+        out.extend(self.leave_item_lanes());
         self.feed_interaction();
         self.interaction.mouse_down(p, Self::gesture_modifiers(mods));
         self.gesture = Some(Gesture::Clips);
@@ -521,6 +505,7 @@ impl TimelinePanel {
                 self.last_drag = Some(p);
                 let r = self.clip_marker_target(&hit, p);
                 self.timeline.move_clip_marker(hit.marker, hit.clip, r.0);
+                self.preview_edited();
                 self.scrub_snap_time = r.1.map(|s| s.time);
                 Vec::new()
             }
@@ -685,7 +670,20 @@ impl TimelinePanel {
         self.update_skimmer(p)
     }
 
-    /// Timeline keys: the tool letters (`TimelineTool::from_key`), zoom (`=` `-` `\`), Esc and Delete. `None` = not a
+    /// Whether `zone` of clip `id` is an edge the pointer means: a media clip of an unlocked track, wide enough that its
+    /// edges do not cover the whole clip.
+    fn is_edit_edge(&self, id: sq_core_time::Id, zone: sq_timeline_ui::ClipZone) -> bool {
+        let clip = |t: &sq_core_model::Track| t.clips().iter().find(|c| c.id == id).cloned();
+        zone != sq_timeline_ui::ClipZone::Body
+            && self.timeline.tracks.iter().filter(|t| !t.is_locked).find_map(clip).is_some_and(|c| {
+                c.sequence.is_none()
+                    && c.generator.is_none()
+                    && self.geometry.x(c.timeline().end()) - self.geometry.x(c.start)
+                        >= 3.0 * TimelineGeometry::MAX_TRIM_HANDLE_WIDTH
+            })
+    }
+
+    /// Timeline keys: the tool letters and the zoom keys of the key map (`set_command_map`), Esc and Delete. `None` = not a
     /// timeline key, the host handles it (transport, undo...).
     pub fn key(&mut self, k: InputKey, mods: InputModifiers, ui: &mut UiCx) -> Option<Vec<TimelineAction>> {
         let out = self.key_inner(k, mods, ui);
@@ -733,13 +731,9 @@ impl TimelinePanel {
                     lane
                 })
             }
-            InputKey::Plus if mods == InputModifiers::NONE => {
-                self.zoom_in();
-                Some(Vec::new())
-            }
-            InputKey::Minus if mods == InputModifiers::NONE => {
-                self.zoom_out();
-                Some(Vec::new())
+            InputKey::Plus | InputKey::Minus if mods == InputModifiers::NONE => {
+                let zoom = *self.own_keys.get(if k == InputKey::Plus { &'=' } else { &'-' })?;
+                self.run_zoom_key(zoom)
             }
             InputKey::Delete | InputKey::Backspace => {
                 if ui.key_repeat {
@@ -755,6 +749,9 @@ impl TimelinePanel {
                     || self.gesture.is_some()
                 {
                     return None;
+                }
+                if let Some(items) = self.delete_picked_items() {
+                    return Some(items);
                 }
                 // The Mac order (`AppController.execute(.delete)`): a selected transition goes first, then a gap (ripple close).
                 if self.selected_transition.is_some() {
@@ -784,19 +781,12 @@ impl TimelinePanel {
                 Some(self.hold_keep_attached(true)) // Fast Cut: attached clips stay on their frame while held
             }
             InputKey::Character(ch) if mods == InputModifiers::NONE => {
-                if ch == '\\' {
-                    self.zoom_to_fit();
-                    return Some(Vec::new());
-                }
-                if ch == '=' {
-                    self.zoom_in();
-                    return Some(Vec::new());
-                }
+                let lower = ch.to_lowercase().next().unwrap_or(ch);
+                let own = *self.own_keys.get(&lower)?;
+                let OwnKey::Tool(tool) = own else { return self.run_zoom_key(own) };
                 if self.gesture.is_some() {
                     return None;
                 }
-                let tool = TimelineTool::from_key(ch)?;
-                let lower = ch.to_lowercase().next().unwrap_or(ch);
                 if !ui.key_repeat
                     && let Some(now) = sq_timeline_ui::ToolStripTools::editor_tool(self.tool_state().tool)
                     && let Some(next) = sq_timeline_ui::ToolStripTools::editor_tool(tool)
@@ -809,6 +799,16 @@ impl TimelinePanel {
             }
             _ => None,
         }
+    }
+
+    fn run_zoom_key(&mut self, k: OwnKey) -> Option<Vec<TimelineAction>> {
+        match k {
+            OwnKey::ZoomIn => self.zoom_in(),
+            OwnKey::ZoomOut => self.zoom_out(),
+            OwnKey::ZoomFit => self.zoom_to_fit(),
+            OwnKey::Tool(_) => return None,
+        }
+        Some(Vec::new())
     }
 
     // MARK: Autoscroll (`autoscrollTick`)
@@ -861,6 +861,7 @@ impl TimelinePanel {
             Gesture::ClipMarker { hit, moved: true, .. } => {
                 let r = self.clip_marker_target(&hit, p);
                 self.timeline.move_clip_marker(hit.marker, hit.clip, r.0);
+                self.preview_edited();
                 self.scrub_snap_time = r.1.map(|s| s.time);
                 Vec::new()
             }

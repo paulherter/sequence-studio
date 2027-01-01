@@ -93,6 +93,8 @@ impl CommandCatalog {
             EditorCommand::Ungroup,
             EditorCommand::Bundle,
             EditorCommand::Unbundle,
+            EditorCommand::Combine,
+            EditorCommand::Unnest,
             EditorCommand::JoinCuts,
             EditorCommand::MakeSubclip,
             EditorCommand::EditOriginal,
@@ -101,7 +103,6 @@ impl CommandCatalog {
             EditorCommand::ToggleAnimationZones,
             EditorCommand::Duplicate,
             EditorCommand::ToggleTrimType,
-            EditorCommand::ToggleTrimMode,
             EditorCommand::MoveSelectionUp,
             EditorCommand::MoveSelectionDown,
             EditorCommand::Delete,
@@ -366,6 +367,6 @@ mod tests {
         assert!(unique.contains(&EditorCommand::ToggleTrackTarget(TrackKind::Audio, 9)));
         assert!(unique.contains(&EditorCommand::SwitchAngle(1)));
         assert!(unique.contains(&EditorCommand::ReplaceMode(ReplaceMode::FromEnd)));
-        assert_eq!(CommandCatalog::plain().len(), 302);
+        assert_eq!(CommandCatalog::plain().len(), 303);
     }
 }

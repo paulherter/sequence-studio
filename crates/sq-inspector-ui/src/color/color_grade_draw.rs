@@ -583,8 +583,7 @@ impl ColorGradeDraw {
         let cap = f64::from(sq_draw::theme::metrics::CAPSULE);
         // A narrow panel (240 pt) moves the slider left so the track keeps `MIN_TRACK`; the labels get what is left of the 110.
         let slider_x = (mx1 - Mac::VALUE_TRAILING - Mac::VALUE_COLUMN - Mac::MIN_TRACK)
-            .min(Mac::CONTROL_X)
-            .max(Mac::LABEL_X + Mac::MIN_LABEL);
+            .clamp(Mac::LABEL_X + Mac::MIN_LABEL, Mac::CONTROL_X);
         let slider = box_rect(slider_x, mx1 - slider_x - Mac::VALUE_TRAILING, Mac::SLIDER, Mac::ROW);
         // A narrow panel lets the popup grow toward its star (up to 96 wide) so "Automatic" is not cut to "Autom…".
         let star_gap = mx1 - Mac::ICON - 6.0 - Mac::CONTROL_X;
@@ -2974,13 +2973,17 @@ mod tests {
         let rows = d.rows(&m, false);
         let id = m.effects()[0].id;
         let header = rows.iter().find(|r| r.style == RowStyle::Section);
-        let Some(header) = header else { return };
+        let Some(header) = header else {
+            sq_os::skip_test!("not checked: let Some(header) = header");
+        };
         let p = CGPoint::new(100.0, header.y + 10.0);
         assert_eq!(d.control_at(&m, false, p), Some(Control::Section(id, ColorSectionKind::BasicCorrection)));
         let eye = ColorGradeDraw::frame_in(&rows, Control::Eyedropper(id));
         assert!(eye.is_some());
         let slider_row = rows.iter().find(|r| r.controls.iter().any(|c| matches!(c.0, Control::Slider(_))));
-        let Some(slider_row) = slider_row else { return };
+        let Some(slider_row) = slider_row else {
+            sq_os::skip_test!("not checked: let Some(slider_row) = slider_row");
+        };
         let hit = d.control_at(&m, false, CGPoint::new(130.0, slider_row.y + 12.0));
         assert!(matches!(hit, Some(Control::Slider(_))));
         assert_eq!(d.control_at(&m, false, CGPoint::new(5.0, 100_000.0)), None);

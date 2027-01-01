@@ -4,6 +4,7 @@
 //! monitor's policy and the shared registry's level are read once a turn; the Preferences switches (Auto preview quality,
 //! Background Work) are read again when the load changed or a second has passed.
 
+use sq_playback::engine::memory_guard::shared_level;
 use sq_playback::engine::power_policy::{MemoryPressure, PowerPolicy};
 use sq_playback::engine::system_watch::{shared_memory_pressure, system_power};
 use sq_uikit::waveform_drawing::MemoryPressure as CacheLevel;
@@ -64,9 +65,10 @@ impl LoadWatch {
         Some(load)
     }
 
-    /// `poll` over the process-wide sources.
+    /// `poll` over the process-wide sources: the OS registry's level or the memory guard's, whichever is higher.
     pub fn poll_system(&mut self, switches: impl FnOnce() -> (bool, bool)) -> Option<Load> {
-        self.poll(Instant::now(), system_power(), shared_memory_pressure().level(), switches)
+        let level = shared_memory_pressure().level().max(shared_level());
+        self.poll(Instant::now(), system_power(), level, switches)
     }
 }
 
@@ -106,5 +108,19 @@ mod tests {
             w.poll(Instant::now(), PowerPolicy::NORMAL, MemoryPressure::Critical, || (false, true)).expect("applies");
         assert_eq!(l.policy.decode_scale_cap, sq_media::video_decoding::DecodeScale::Full);
         assert!(l.policy.pauses_background_jobs);
+    }
+
+    #[test]
+    fn memory_pressure_shrinks_the_frame_cache_for_any_quality_choice() {
+        let mut w = LoadWatch::default();
+        let l =
+            w.poll(Instant::now(), PowerPolicy::NORMAL, MemoryPressure::Warning, || (false, true)).expect("applies");
+        assert_eq!(
+            (l.policy.cache_divisor, l.policy.decode_scale_cap),
+            (2, sq_media::video_decoding::DecodeScale::Full)
+        );
+        let c =
+            w.poll(Instant::now(), PowerPolicy::NORMAL, MemoryPressure::Critical, || (true, true)).expect("applies");
+        assert_eq!(c.policy.cache_divisor, 4);
     }
 }

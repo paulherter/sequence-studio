@@ -54,6 +54,15 @@ impl TimelinePanel {
         out
     }
 
+    /// Whether Delete closes the selected gap now: one is selected, and no transition, clip or caption.
+    pub fn gap_closes(&self, s: &EditorSession) -> bool {
+        self.interaction.gap_selection().is_some()
+            && self.gesture.is_none()
+            && self.selected_transition.is_none()
+            && s.selection().is_empty()
+            && s.caption_selection().is_empty()
+    }
+
     /// Runs `c` when it is a view command: `None` = not one of them (the host goes on), `Some("")` = done, else a status
     /// line. `zooms`: the zoom commands go to the timeline (`CommandRouting.zoomTarget` is `.timeline`); else they pass
     /// on. `owns_delete`: the timeline (or nothing) has the focus, so Delete may close the selected gap; another panel
@@ -79,13 +88,20 @@ impl TimelinePanel {
                 return Some(sq_uikit::localization::SQL10n::string(&EditorCommand::SlipKeyframesStayTool.title()));
             }
             EditorCommand::Delete | EditorCommand::RippleDelete => {
-                // A selected gap closes (the Mac `deleteSelectedGap`, after a selected transition); clips go on to the host.
-                if !owns_delete
-                    || self.gesture.is_some()
-                    || self.selected_transition.is_some()
-                    || !s.selection().is_empty()
-                    || !s.caption_selection().is_empty()
+                if owns_delete
+                    && self.gesture.is_none()
+                    && let Some(actions) = self.delete_picked_items()
                 {
+                    let mut lines = Vec::new();
+                    for a in actions {
+                        let mut none = TimelineHost::new();
+                        let host = host.as_deref_mut().unwrap_or(&mut none);
+                        lines.extend(crate::session_bridge::apply(a, s, host, Some(self)));
+                    }
+                    return Some(lines.join(" "));
+                }
+                // A selected gap closes (the Mac `deleteSelectedGap`, after a selected transition); clips go on to the host.
+                if !owns_delete || !self.gap_closes(s) {
                     return None;
                 }
                 let gap = *self.interaction.gap_selection()?;

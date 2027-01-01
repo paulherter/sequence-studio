@@ -11,6 +11,8 @@
 mod analyses;
 mod engine;
 mod file;
+mod maps;
+mod store;
 
 pub use analyses::{AnalysisKey, GyroAnalyses, GyroBackend, GyroState, GyroflowBackend};
 pub use engine::{GyroEngine, state_of};

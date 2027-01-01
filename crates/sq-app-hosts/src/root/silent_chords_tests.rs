@@ -111,7 +111,7 @@ fn press(c: &Case) -> Option<String> {
 /// What a chord can change that a test can see (the demo root logs every key as an event, so events are left out).
 fn fingerprint(root: &mut AppRoot, rig: &mut crate::test_rig::Rig) -> String {
     format!(
-        "{}|{:?}|{:?}|{:?}|{}|{:?}|{:?}|{}",
+        "{}|{:?}|{:?}|{:?}|{}|{:?}|{:?}",
         serde_json::to_string(rig.session.project()).unwrap_or_default(),
         rig.session.selection(),
         rig.session.playhead(),
@@ -119,7 +119,6 @@ fn fingerprint(root: &mut AppRoot, rig: &mut crate::test_rig::Rig) -> String {
         root.shell.shell().dialog().is_some(),
         root.timeline.inner().panel.edge_selection(),
         root.timeline.inner().panel.tool_state().tool,
-        root.shell.shell().trim.is_active(),
     )
 }
 
@@ -210,7 +209,6 @@ fn silent_chords_change_something_in_their_state() {
         case("MatchLoudness ctrl+alt+l", ch('l'), C | O, Scenario::Plain, None),
         case("AutoDuck ctrl+alt+d", ch('d'), C | O, Scenario::Plain, Some(music)),
         case("JoinCuts ctrl+alt+j", ch('j'), C | O, Scenario::Plain, Some(join)),
-        case("TrimMode ctrl+shift+t", ch('t'), C | S, Scenario::Plain, None),
         // Toggle Trim Type (Ctrl+T on the Mac) cycles the trim type of a selected edit; it needs that edge selection.
         case("ToggleTrimType ctrl+t tail", ch('t'), InputModifiers::CONTROL, Scenario::Plain, Some(tail)),
         case("Ungroup", ch('g'), C | S, Scenario::Plain, Some(group)),
@@ -303,7 +301,7 @@ fn toggle_trim_type_and_export_frame_always_give_a_verdict() {
     let with_edge = press(&case("ToggleTrimType tail", ch('t'), InputModifiers::CONTROL, Scenario::Plain, Some(tail)))
         .unwrap_or_default();
     assert!(with_edge.contains("taken=true") && with_edge.contains("changed=true"), "{with_edge}");
-    // The Program monitor keeps the chord too (Trim mode).
+    // The Program monitor keeps the chord too.
     let mut on_program = case("ToggleTrimType program", ch('t'), InputModifiers::CONTROL, Scenario::Plain, Some(tail));
     on_program.focus = PanelID::ProgramMonitor;
     let line = press(&on_program).unwrap_or_default();

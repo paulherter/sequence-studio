@@ -83,6 +83,9 @@ pub trait ProjectGradeTargetsExt {
     /// The target bar's "Linked" state: true when edits of `id` go to its source's shared grade. False for clips that have
     /// no source (adjustment layers, generators, nested sequences, audio) and for independent ones.
     fn is_grade_linked_to_source(&self, id: Id) -> bool;
+    /// Every clip linked to the same source as `id` (itself included); empty when `id` is not linked to its source. The same
+    /// as asking `is_grade_linked_to_source` for each clip, in one look through the project.
+    fn clips_linked_to_source_of(&self, id: Id) -> Vec<Id>;
     /// How many clips an edit of `id` grades (itself included): 1 when it is not linked.
     fn source_grade_share_count(&self, id: Id) -> usize;
     /// Runs before a color edit of `id` (same undo step): forms the source link the edit goes to. True when something
@@ -136,6 +139,27 @@ impl ProjectGradeTargetsExt for Project {
 
     fn is_grade_linked_to_source(&self, id: Id) -> bool {
         self.source_grade_plan(id).is_some_and(|p| !p.self_independent)
+    }
+
+    fn clips_linked_to_source_of(&self, id: Id) -> Vec<Id> {
+        let Some(media) = self.any_clip(id).map(|c| c.media) else { return Vec::new() };
+        let uses: Vec<&Clip> = self
+            .all_clips()
+            .into_iter()
+            .filter(|c| c.media == media && c.is_source_gradeable() && !c.grade_independent())
+            .collect();
+        // `source_grade_plan`: an unlinked clip stands on its own when its grade differs from the source's shared one.
+        let shared = uses.iter().find(|c| c.grade_link.is_some()).map(|c| comparable_grade(&c.base_grade_effects()));
+        let linked: Vec<Id> = uses
+            .into_iter()
+            .filter(|c| {
+                let Some(shared) = shared.as_ref().filter(|_| c.grade_link.is_none()) else { return true };
+                let own = c.base_grade_effects();
+                own.is_empty() || comparable_grade(&own) == *shared
+            })
+            .map(|c| c.id)
+            .collect();
+        if linked.contains(&id) { linked } else { Vec::new() }
     }
 
     fn source_grade_share_count(&self, id: Id) -> usize {
@@ -353,6 +377,40 @@ mod tests {
         assert!(p.is_grade_linked_to_source(aid) && p.is_grade_linked_to_source(bid));
         assert!(!p.is_grade_linked_to_source(cid));
         assert_eq!(p.source_grade_share_count(aid), 2);
+    }
+
+    #[test]
+    fn the_clips_linked_to_a_source_are_the_ones_that_say_so_one_by_one() {
+        let mut ids = SequentialIds::default();
+        let (m, other) = (ids.next_id(), ids.next_id());
+        let mut clips = vec![
+            clip(&mut ids, 0, m),
+            graded(&mut ids, 4, m, 20.0),
+            graded(&mut ids, 8, m, 20.0),
+            graded(&mut ids, 12, m, -30.0),
+            clip(&mut ids, 16, m),
+            clip(&mut ids, 20, other),
+            graded(&mut ids, 24, m, 20.0),
+        ];
+        clips[4].set_grade_independent(true);
+        let mut lone = clips.clone();
+        lone.truncate(4); // no clip is linked yet
+        let link = ids.next_id();
+        clips[2].grade_link = Some(link);
+        clips[6].grade_link = Some(ids.next_id());
+        for p in [project(clips, &mut ids), project(lone, &mut ids)] {
+            let all: Vec<(Id, Id)> = p.all_clips().iter().map(|c| (c.id, c.media)).collect();
+            for (id, media) in &all {
+                let one_by_one: Vec<Id> = all
+                    .iter()
+                    .filter(|(c, of)| {
+                        of == media && p.is_grade_linked_to_source(*id) && p.is_grade_linked_to_source(*c)
+                    })
+                    .map(|(c, _)| *c)
+                    .collect();
+                assert_eq!(p.clips_linked_to_source_of(*id), one_by_one);
+            }
+        }
     }
 
     #[test]

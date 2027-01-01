@@ -123,12 +123,12 @@ fn export(
     url: &Path,
 ) -> Result<Outcome, ExportError> {
     if !shim::AVAILABLE {
-        eprintln!("skipped: the FFmpeg shim is not linked");
+        sq_os::errln!("skipped: the FFmpeg shim is not linked");
         return Ok(Outcome::Skipped);
     }
     match enc.export(video, audio, s, url, &CancelToken::new(), &mut |_| {}) {
         Err(ExportError::WriterFailed(m)) if m.contains("encoder") && m.contains("could be opened") => {
-            eprintln!("skipped: {m}");
+            sq_os::errln!("skipped: {m}");
             Ok(Outcome::Skipped)
         }
         Ok(_) => Ok(Outcome::Written),
@@ -152,6 +152,8 @@ fn decode(path: &Path) -> (Vec<Vec<u8>>, Vec<i64>) {
         tb_den: info.tb_den,
         hardware: false,
         extra_hw_frames: 0,
+        sw_threads: 0,
+        scrub: false,
     })
     .unwrap();
     let mut frames: Vec<(i64, Vec<u8>)> = Vec::new();
@@ -219,17 +221,47 @@ fn check_video(path: &Path, frames: usize, min_psnr: f64) {
     }
 }
 
+/// The encoder that ran is a hardware one (also with hardware off, where the computer has no software encoder).
+fn in_hardware(enc: &FfmpegExportEncoder) -> bool {
+    let name = enc.last_video_encoder();
+    ["videotoolbox", "amf", "nvenc", "qsv", "_mf", "vaapi"].iter().any(|h| name.contains(h))
+}
+
 #[test]
 fn software_h264_mp4_structure_pictures_and_determinism() {
     let enc = FfmpegExportEncoder::new();
     let (a, b) = (scratch("sw-a.mp4"), scratch("sw-b.mp4"));
     let s = settings(VideoCodec::H264, false);
-    let Outcome::Written = export(&enc, &mut Synth::new(24), None, &s, &a).unwrap() else { return };
-    println!("software H.264 encoder: {}", enc.last_video_encoder());
+    let Outcome::Written = export(&enc, &mut Synth::new(24), None, &s, &a).unwrap() else {
+        sq_os::skip_test!("not checked: let Outcome::Written = export(&enc, &mut Synth::new(24), None, &s, &a)");
+    };
+    sq_os::outln!("software H.264 encoder: {}", enc.last_video_encoder());
     assert_faststart(&a);
     check_video(&a, 24, 38.0);
     export(&enc, &mut Synth::new(24), None, &s, &b).unwrap();
+    if in_hardware(&enc) {
+        // No software H.264 here (the Mac): a hardware encoder may write other bits each time, never a worse picture.
+        check_video(&b, 24, 45.0);
+        return;
+    }
     assert_eq!(decode(&a).0, decode(&b).0, "decoded frames are identical across runs");
+}
+
+/// The check that runs before an export takes the place of an older file.
+#[test]
+fn a_cut_off_or_short_file_is_not_taken_for_a_finished_export() {
+    let path = scratch("cut-off.mp4");
+    let s = settings(VideoCodec::H264, false);
+    let Outcome::Written = export(&FfmpegExportEncoder::new(), &mut Synth::new(24), None, &s, &path).unwrap() else {
+        sq_os::skip_test!("not checked: no H.264 encoder");
+    };
+    let fd = Time::new(1, 30);
+    super::verify::check_video(&path, 24, fd).unwrap();
+    assert!(super::verify::check_video(&path, 240, fd).is_err(), "most pictures are missing");
+    assert!(super::verify::check_audio(&path).is_err(), "no sound track");
+    let whole = std::fs::read(&path).unwrap();
+    std::fs::write(&path, &whole[..400]).unwrap();
+    assert!(super::verify::check_video(&path, 24, fd).is_err());
 }
 
 #[test]
@@ -238,10 +270,10 @@ fn hardware_h264_reaches_45_db() {
     let path = scratch("hw.mp4");
     let Outcome::Written = export(&enc, &mut Synth::new(24), None, &settings(VideoCodec::H264, true), &path).unwrap()
     else {
-        return;
+        sq_os::skip_test!("not checked: let Outcome::Written = export(&enc, &mut Synth::new(24), None, &settin");
     };
     let name = enc.last_video_encoder();
-    println!("H.264 encoder with hardware on: {name}");
+    sq_os::outln!("H.264 encoder with hardware on: {name}");
     let hardware = ["videotoolbox", "amf", "nvenc", "qsv", "_mf"].iter().any(|h| name.contains(h));
     check_video(&path, 24, if hardware { 45.0 } else { 38.0 });
 }
@@ -252,10 +284,10 @@ fn hardware_hevc_reaches_45_db() {
     let path = scratch("hw-hevc.mp4");
     let Outcome::Written = export(&enc, &mut Synth::new(24), None, &settings(VideoCodec::Hevc, true), &path).unwrap()
     else {
-        return;
+        sq_os::skip_test!("not checked: let Outcome::Written = export(&enc, &mut Synth::new(24), None, &settin");
     };
     let name = enc.last_video_encoder();
-    println!("HEVC encoder with hardware on: {name}");
+    sq_os::outln!("HEVC encoder with hardware on: {name}");
     let hardware = ["videotoolbox", "amf", "nvenc", "qsv", "_mf"].iter().any(|h| name.contains(h));
     check_video(&path, 24, if hardware { 45.0 } else { 38.0 });
 }
@@ -266,7 +298,9 @@ fn title_comment_and_chapters_are_written_into_the_file() {
     let path = scratch("tagged.mp4");
     let mut s = settings(VideoCodec::H264, false);
     s.metadata = Some(crate::core::ExportMetadata::new("Summer Reel", "Shot on a phone", Some(0.0), "0:00 Intro"));
-    let Outcome::Written = export(&enc, &mut Synth::new(6), None, &s, &path).unwrap() else { return };
+    let Outcome::Written = export(&enc, &mut Synth::new(6), None, &s, &path).unwrap() else {
+        sq_os::skip_test!("not checked: let Outcome::Written = export(&enc, &mut Synth::new(6), None, &s, &pat");
+    };
     let bytes = std::fs::read(&path).unwrap();
     let has = |t: &str| bytes.windows(t.len()).any(|w| w == t.as_bytes());
     assert!(has("Summer Reel"), "title missing");
@@ -288,7 +322,7 @@ fn an_audio_only_file_carries_the_title_and_comment() {
     let mut audio = SineAudioSource::new(s.audio.sample_rate, 2, Time::new(1, 1), 440, 0.25);
     let mut video = Synth::new(30);
     if !shim::AVAILABLE {
-        return;
+        sq_os::skip_test!("not checked: the FFmpeg shim is not linked");
     }
     if enc.export(&mut video, Some(&mut audio), &s, &path, &CancelToken::new(), &mut |_| {}).is_ok() {
         let bytes = std::fs::read(&path).unwrap();
@@ -302,9 +336,9 @@ fn hevc_mp4_is_tagged_hvc1() {
     let path = scratch("hevc.mp4");
     let Outcome::Written = export(&enc, &mut Synth::new(12), None, &settings(VideoCodec::Hevc, false), &path).unwrap()
     else {
-        return;
+        sq_os::skip_test!("not checked: let Outcome::Written = export(&enc, &mut Synth::new(12), None, &settin");
     };
-    println!("HEVC encoder: {}", enc.last_video_encoder());
+    sq_os::outln!("HEVC encoder: {}", enc.last_video_encoder());
     let bytes = std::fs::read(&path).unwrap();
     // The LGPL build has no libx265: HEVC then falls back to MPEG-4 Part 2, which must not carry the hvc1 tag.
     let fallback = enc.last_video_encoder() == "mpeg4";
@@ -335,7 +369,7 @@ fn hdr_delivery_tags_bt2020_pq_and_hlg_with_mastering_metadata() {
         let mut video = Synth::new(8);
         video.rgba = true;
         let Outcome::Written = export(&enc, &mut video, None, &s, &path).unwrap() else {
-            return;
+            sq_os::skip_test!("not checked: let Outcome::Written = export(&enc, &mut video, None, &s, &path).unwra");
         };
         let bytes = std::fs::read(&path).unwrap();
         assert!(bytes.windows(4).any(|w| w == b"mdcv"), "no mastering display box");
@@ -353,6 +387,54 @@ fn hdr_delivery_tags_bt2020_pq_and_hlg_with_mastering_metadata() {
     }
 }
 
+/// QuickTime goes by the `colr` box, a browser by the stream header. A file that names range, primaries, transfer and
+/// matrix in both leaves neither to guess, so both show the same colours (SQ-023).
+#[test]
+fn an_sdr_file_names_its_colours_in_the_container_and_in_the_stream() {
+    for (codec, name) in [
+        (VideoCodec::H264, "tags-h264.mp4"),
+        (VideoCodec::Hevc, "tags-hevc.mp4"),
+        (VideoCodec::ProRes422HQ, "tags-prores.mov"),
+    ] {
+        let path = scratch(name);
+        let s = settings(codec, codec == VideoCodec::Hevc);
+        let Outcome::Written = export(&FfmpegExportEncoder::new(), &mut Synth::new(4), None, &s, &path).unwrap() else {
+            sq_os::errln!("{name}: no encoder here");
+            continue;
+        };
+        let bytes = std::fs::read(&path).unwrap();
+        let at = bytes.windows(4).position(|w| w == b"colr").unwrap_or_else(|| panic!("{name}: no colr box"));
+        let kind = &bytes[at + 4..at + 8];
+        assert!(kind == b"nclx" || kind == b"nclc", "{name}: {kind:?}");
+        assert_eq!(bytes[at + 8..at + 14], [0, 1, 0, 1, 0, 1], "{name}: BT.709 primaries, transfer, matrix");
+        if kind == b"nclx" {
+            assert_eq!(bytes[at + 14] & 0x80, 0, "{name}: limited range");
+        }
+        // The stream alone, without its container.
+        let raw = scratch(&format!("{name}.{}", if codec == VideoCodec::H264 { "h264" } else { "hevc" }));
+        if codec != VideoCodec::ProRes422HQ {
+            let tool =
+                std::env::var_os("SQ_FFMPEG").map(|r| PathBuf::from(r).join("bin/ffmpeg")).filter(|p| p.exists());
+            let done = std::process::Command::new(tool.unwrap_or_else(|| "ffmpeg".into()))
+                .args(["-v", "error", "-y", "-i"])
+                .arg(&path)
+                .args(["-c", "copy"])
+                .arg(&raw)
+                .status();
+            if !done.is_ok_and(|d| d.success()) {
+                sq_os::errln!("{name}: no ffmpeg tool, the stream was not read alone");
+                continue;
+            }
+        }
+        let file = if codec == VideoCodec::ProRes422HQ { &path } else { &raw };
+        let Some(info) = probe_video(file) else { continue };
+        for want in ["color_range=tv", "color_primaries=bt709", "color_transfer=bt709", "color_space=bt709"] {
+            assert!(info.contains(want), "{name}: {want} missing in:\n{info}");
+        }
+        sq_os::errln!("{name}: container and stream say BT.709, limited");
+    }
+}
+
 #[test]
 fn prores_needs_mov_and_writes_every_frame() {
     let enc = FfmpegExportEncoder::new();
@@ -362,7 +444,9 @@ fn prores_needs_mov_and_writes_every_frame() {
         assert_eq!(err, Err(ExportError::WriterFailed("ProRes needs a .mov file".to_string())));
     }
     let path = scratch("prores.mov");
-    let Outcome::Written = export(&enc, &mut Synth::new(6), None, &s, &path).unwrap() else { return };
+    let Outcome::Written = export(&enc, &mut Synth::new(6), None, &s, &path).unwrap() else {
+        sq_os::skip_test!("not checked: let Outcome::Written = export(&enc, &mut Synth::new(6), None, &s, &pat");
+    };
     assert_eq!(enc.last_video_encoder(), "prores_ks");
     let (pictures, pts) = decode(&path);
     assert_eq!((pictures.len(), pts.len()), (6, 6));
@@ -375,7 +459,9 @@ fn aac_audio_follows_the_picture() {
     let mut s = settings(VideoCodec::H264, false);
     s.audio.enabled = true;
     let mut tone = SineAudioSource::new(s.audio.sample_rate, 2, Time::new(1, 1), 440, 0.25);
-    let Outcome::Written = export(&enc, &mut Synth::new(30), Some(&mut tone), &s, &path).unwrap() else { return };
+    let Outcome::Written = export(&enc, &mut Synth::new(30), Some(&mut tone), &s, &path).unwrap() else {
+        sq_os::skip_test!("not checked: let Outcome::Written = export(&enc, &mut Synth::new(30), Some(&mut ton");
+    };
     let pcm = shim::decode_audio(&path, 48_000, 2).unwrap();
     assert!((pcm.frames - 48_000).abs() <= 2048, "{} audio frames for one second", pcm.frames);
     assert_faststart(&path);
@@ -386,8 +472,7 @@ fn wav_pcm24_is_exact_and_flac_is_lossless() {
     let enc = FfmpegExportEncoder::new();
     for (format, name) in [(AudioFileFormat::Wav, "tone.wav"), (AudioFileFormat::Flac, "tone.flac")] {
         if !shim::AVAILABLE {
-            eprintln!("skipped: the FFmpeg shim is not linked");
-            return;
+            sq_os::skip_test!("skipped: the FFmpeg shim is not linked");
         }
         let mut s = ExportSettings::default().audio;
         s.pcm_bit_depth = 24;
@@ -410,7 +495,7 @@ fn cancel_deletes_the_partial_file() {
     let enc = FfmpegExportEncoder::new();
     let path = scratch("cancel.mp4");
     if !shim::AVAILABLE {
-        return;
+        sq_os::skip_test!("not checked: the FFmpeg shim is not linked");
     }
     let cancel = CancelToken::new();
     let c2 = cancel.clone();
@@ -423,7 +508,7 @@ fn cancel_deletes_the_partial_file() {
     });
     match r {
         Err(ExportError::Cancelled) => assert!(!path.exists(), "the partial file is gone"),
-        Err(ExportError::WriterFailed(m)) => eprintln!("skipped: {m}"),
+        Err(ExportError::WriterFailed(m)) => sq_os::errln!("skipped: {m}"),
         other => panic!("{other:?}"),
     }
 }
@@ -433,14 +518,13 @@ fn a_failing_frame_stops_the_export_and_removes_the_file() {
     let enc = FfmpegExportEncoder::new();
     let path = scratch("fail.mp4");
     if !shim::AVAILABLE {
-        return;
+        sq_os::skip_test!("not checked: the FFmpeg shim is not linked");
     }
     let mut src = Synth::new(20);
     src.fail_at = Some(5);
     let r = enc.export(&mut src, None, &settings(VideoCodec::H264, false), &path, &CancelToken::new(), &mut |_| {});
     if matches!(r, Err(ExportError::WriterFailed(_))) {
-        eprintln!("skipped: no H.264 encoder");
-        return;
+        sq_os::skip_test!("skipped: no H.264 encoder");
     }
     assert_eq!(r, Err(ExportError::Other("render failed".to_string())));
     assert!(!path.exists());
@@ -450,8 +534,7 @@ fn a_failing_frame_stops_the_export_and_removes_the_file() {
 fn gif_and_stills_are_written() {
     let enc = FfmpegExportEncoder::new();
     if !shim::AVAILABLE {
-        eprintln!("skipped: the FFmpeg shim is not linked");
-        return;
+        sq_os::skip_test!("skipped: the FFmpeg shim is not linked");
     }
     let mut s = settings(VideoCodec::H264, false);
     s.frame_output = Some(FrameOutput::Gif);
@@ -465,7 +548,7 @@ fn gif_and_stills_are_written() {
             assert_eq!(u16::from_le_bytes([bytes[6], bytes[7]]), W as u16);
             assert_eq!(Demux::open(&gif).map(|d| d.packets().len()).unwrap_or(6), 6);
         }
-        Err(e) => eprintln!("skipped: {e}"),
+        Err(e) => sq_os::errln!("skipped: {e}"),
     }
     // A still from a half-float frame: PNG signature, EXR magic.
     let half: Vec<u8> = (0..W * H * 4).flat_map(|_| 0x3800u16.to_le_bytes()).collect();
@@ -475,7 +558,7 @@ fn gif_and_stills_are_written() {
         let file = scratch(&format!("still.{}", format.file_extension()));
         match super::sequence::write_one(&half, W, H, W * 8, format, &file) {
             Ok(()) => assert_eq!(&std::fs::read(&file).unwrap()[..4], magic),
-            Err(e) => eprintln!("skipped: {e}"),
+            Err(e) => sq_os::errln!("skipped: {e}"),
         }
     }
 }
@@ -518,10 +601,12 @@ fn constant_quality_reaches_the_encoder_and_orders_the_sizes() {
     for hardware in [false, true] {
         let mut s = settings(VideoCodec::H264, hardware);
         s.video.set_constant_quality(Some(1.0));
-        let Some(high) = size_of(&enc, &s, &format!("cq-high-{hardware}.mp4")) else { return };
+        let Some(high) = size_of(&enc, &s, &format!("cq-high-{hardware}.mp4")) else {
+            sq_os::skip_test!("not checked: let Some(high) = size_of(&enc, &s, &format!(cq-high-hardware.mp4))");
+        };
         s.video.set_constant_quality(Some(0.1));
         let low = size_of(&enc, &s, &format!("cq-low-{hardware}.mp4")).unwrap();
-        println!("constant quality ({}): q 1.0 = {high} B, q 0.1 = {low} B", enc.last_video_encoder());
+        sq_os::outln!("constant quality ({}): q 1.0 = {high} B, q 0.1 = {low} B", enc.last_video_encoder());
         assert!(high > low, "{}: quality 1.0 ({high} B) is not larger than 0.1 ({low} B)", enc.last_video_encoder());
     }
 }
@@ -531,14 +616,15 @@ fn maximum_bitrate_caps_a_software_vbr_file() {
     let enc = FfmpegExportEncoder::new();
     let mut s = settings(VideoCodec::H264, false);
     s.video.bitrate = BitrateMode::Average(20_000_000);
-    let Some(free) = size_of(&enc, &s, "max-free.mp4") else { return };
+    let Some(free) = size_of(&enc, &s, "max-free.mp4") else {
+        sq_os::skip_test!("not checked: let Some(free) = size_of(&enc, &s, max-free.mp4)");
+    };
     if enc.last_video_encoder() == "mpeg4" {
-        eprintln!("skipped: the mpeg4 fallback (LGPL build) has no VBV cap");
-        return;
+        sq_os::skip_test!("skipped: the mpeg4 fallback (LGPL build) has no VBV cap");
     }
     s.video.bitrate = BitrateMode::AverageAndMax { average: 300_000, max: 400_000 };
     let capped = size_of(&enc, &s, "max-capped.mp4").unwrap();
-    println!("maximum bitrate: uncapped {free} B, 400 kbit/s cap {capped} B");
+    sq_os::outln!("maximum bitrate: uncapped {free} B, 400 kbit/s cap {capped} B");
     // 24 frames at 30 fps = 0.8 s: 400 kbit/s is 40 kB, with container overhead and the first buffer fill.
     assert!(capped < free && capped < 80_000, "capped file {capped} B");
 }
@@ -551,7 +637,9 @@ fn constant_bitrate_and_the_speed_row_write_a_decodable_file() {
     s.video.bitrate = BitrateMode::Average(1_000_000);
     s.set_encoder_speed(EncoderSpeed::Fast);
     let path = scratch("cbr-fast.mp4");
-    let Outcome::Written = export(&enc, &mut Synth::new(24), None, &s, &path).unwrap() else { return };
+    let Outcome::Written = export(&enc, &mut Synth::new(24), None, &s, &path).unwrap() else {
+        sq_os::skip_test!("not checked: let Outcome::Written = export(&enc, &mut Synth::new(24), None, &s, &pa");
+    };
     check_video(&path, 24, 25.0);
 }
 
@@ -559,7 +647,7 @@ fn constant_bitrate_and_the_speed_row_write_a_decodable_file() {
 fn the_verifier_reads_back_the_level_of_a_written_wav() {
     let enc = FfmpegExportEncoder::new();
     if !shim::AVAILABLE {
-        return;
+        sq_os::skip_test!("not checked: the FFmpeg shim is not linked");
     }
     // A full-scale-ish 1 kHz tone at -6 dBFS peak, 2 s, written as 24 bit WAV, measured again from the file.
     let path = scratch("verify.wav");
@@ -569,7 +657,7 @@ fn the_verifier_reads_back_the_level_of_a_written_wav() {
     let mut tone = SineAudioSource::new(s.audio.sample_rate, 2, Time::new(2, 1), 1000, 0.5);
     enc.export(&mut Synth::new(60), Some(&mut tone), &s, &path, &CancelToken::new(), &mut |_| {}).unwrap();
     let m = super::measure_output_audio(&path).unwrap().expect("the file has audio");
-    println!("verifier: {:.1} LUFS, true peak {:.2} dBTP", m.integrated_lufs, m.true_peak_db);
+    sq_os::outln!("verifier: {:.1} LUFS, true peak {:.2} dBTP", m.integrated_lufs, m.true_peak_db);
     assert!((m.true_peak_db + 6.0).abs() < 0.6, "true peak {}", m.true_peak_db);
     assert!(m.integrated_lufs.is_finite() && m.integrated_lufs < -6.0);
 }
@@ -578,7 +666,7 @@ fn the_verifier_reads_back_the_level_of_a_written_wav() {
 fn a_normalized_m4a_is_measured_again_and_stays_under_the_ceiling() {
     let enc = FfmpegExportEncoder::new();
     if !shim::AVAILABLE {
-        return;
+        sq_os::skip_test!("not checked: the FFmpeg shim is not linked");
     }
     let path = scratch("normalized.m4a");
     let mut s = ExportSettings::default();
@@ -589,15 +677,16 @@ fn a_normalized_m4a_is_measured_again_and_stays_under_the_ceiling() {
     let report = match enc.export(&mut Synth::new(90), Some(&mut tone), &s, &path, &CancelToken::new(), &mut |_| {}) {
         Ok(r) => r.expect("a loudness report"),
         Err(ExportError::WriterFailed(m)) => {
-            eprintln!("skipped: {m}");
-            return;
+            sq_os::skip_test!("skipped: {m}");
         }
         Err(e) => panic!("{e}"),
     };
     let v = report.verified.expect("the written file was measured");
-    println!(
+    sq_os::outln!(
         "normalized m4a: file {:.2} LUFS / {:.2} dBTP, ceiling {}",
-        v.integrated_lufs, v.true_peak_db, report.ceiling_db
+        v.integrated_lufs,
+        v.true_peak_db,
+        report.ceiling_db
     );
     assert_eq!(report.ceiling_db, -1.0, "the report keeps the ceiling the user asked for");
     assert!(v.true_peak_db <= -1.0 + 0.3, "true peak {}", v.true_peak_db);

@@ -98,6 +98,9 @@ pub mod timeline_freeze_frame;
 mod timeline_fuzz_tests;
 pub mod timeline_join_cuts;
 pub mod timeline_keyframe_navigation;
+pub mod timeline_landing;
+#[cfg(test)]
+mod timeline_landing_tests;
 pub mod timeline_magnetic;
 pub mod timeline_magnetic_moves;
 pub mod timeline_magnetic_ops;

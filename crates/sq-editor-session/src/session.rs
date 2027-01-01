@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use sq_core_color::ProjectGradeLinksExt as _;
@@ -139,6 +140,8 @@ pub(crate) struct AutosaveListing {
 // shortcut: skeleton state the ES groups read; drop the allow when TASKS.md shows no pending! left.
 #[allow(dead_code)]
 pub struct EditorSession {
+    /// Longest UI frame (microseconds) the window loop reported since the Auto quality governor last asked.
+    present_stall_micros: AtomicU64,
     pub(crate) history: History<Project>,
     pub(crate) file_url: Option<PathBuf>,
     pub(crate) active_timeline_id: Option<Id>,
@@ -198,9 +201,13 @@ pub struct EditorSession {
     pub(crate) auto_proxy: Option<Box<dyn SessionProxyServing>>,
     /// Extra monitors (the Trim monitor's engines); dead ones (`is_alive` false) are dropped when one is added.
     pub(crate) auxiliary_engines: Vec<Box<dyn ProgramEngine>>,
+    /// The media set last sent to the engines as playing their proxy at any quality (for engines added later).
+    pub(crate) proxy_playback_media: std::collections::BTreeSet<Id>,
     pub(crate) autosave_store: AutosaveStore,
     /// The last folder listing of `autosave_versions`: the menus ask on every frame and a listing is file IO.
     pub(crate) autosave_listing: std::sync::Mutex<Option<AutosaveListing>>,
+    /// Offline media found by the last `stat()` pass, keyed on the project/media versions; the shell menus ask every frame.
+    pub(crate) missing_media_cache: std::sync::Mutex<Option<MissingMediaCache>>,
     /// Bumped whenever the app writes or deletes an autosave (also from the recovery snapshot worker), so a listing read
     /// before that is never served again; the time window only covers changes from outside.
     pub(crate) autosave_generation: Arc<std::sync::atomic::AtomicU64>,
@@ -298,6 +305,7 @@ impl EditorSession {
         let active_variants = project.active_variants.clone();
         let media_snapshot = CowVec::new();
         let mut session = EditorSession {
+            present_stall_micros: AtomicU64::new(0),
             history: History::with_default_limit(project),
             file_url: deps.file_url,
             active_timeline_id,
@@ -345,8 +353,10 @@ impl EditorSession {
             media: deps.media,
             auto_proxy: None,
             auxiliary_engines: Vec::new(),
+            proxy_playback_media: std::collections::BTreeSet::new(),
             autosave_store: deps.autosave_store,
             autosave_listing: std::sync::Mutex::new(None),
+            missing_media_cache: std::sync::Mutex::new(None),
             autosave_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             save_queue: deps.save_queue,
             clock: deps.clock,
@@ -461,6 +471,20 @@ impl EditorSession {
     }
     pub fn caption_selection(&self) -> &BTreeSet<Id> {
         &self.caption_selection
+    }
+    /// The window loop reports a UI frame (acquire, draw and present) that took `took`: a stall the engine's counters cannot
+    /// see. The Auto quality governor reads it with `take_present_stall`.
+    pub fn note_present_stall(&self, took: Duration) {
+        let micros = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
+        self.present_stall_micros.fetch_max(micros, Ordering::Relaxed);
+    }
+
+    /// The longest reported UI frame since the last call, if any.
+    pub fn take_present_stall(&self) -> Option<Duration> {
+        match self.present_stall_micros.swap(0, Ordering::Relaxed) {
+            0 => None,
+            micros => Some(Duration::from_micros(micros)),
+        }
     }
     pub fn is_playing(&self) -> bool {
         self.is_playing
@@ -631,6 +655,11 @@ impl EditorSession {
     // Swift: EditorSession.swift:386
     pub fn undo_step_depth(&self) -> usize {
         self.history.undo_depth()
+    }
+
+    /// Renames the undo steps made since `depth` (from `undo_step_depth`); returns how many.
+    pub fn rename_steps_since(&mut self, depth: usize, name: &str) -> usize {
+        self.history.rename_steps_since(depth, name)
     }
 
     /// Ties `undo` / `redo` (a change outside the project) to the undo step the edit since `depth` made, so it is ONE
@@ -843,6 +872,14 @@ impl fmt::Debug for EditorSession {
             .field("playhead", &self.playhead)
             .finish_non_exhaustive()
     }
+}
+
+/// The offline media of one `stat()` pass over the project's media.
+pub(crate) struct MissingMediaCache {
+    pub(crate) project: Id,
+    pub(crate) versions: (u64, u64),
+    pub(crate) at: std::time::Instant,
+    pub(crate) missing: Vec<sq_core_model::MediaRef>,
 }
 
 #[cfg(test)]

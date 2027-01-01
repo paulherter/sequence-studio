@@ -122,7 +122,9 @@ impl ShellKeys {
             if m.contains(InputModifiers::SHIFT) {
                 mods |= KeyModifiers::SHIFT;
             }
-            return map.command_for(&KeyBinding::new(key, mods), focus);
+            let pressed = KeyBinding::new(key, mods);
+            let german = || sq_uikit::german_mac::chord(&pressed).and_then(|b| map.command_for(&b, focus));
+            return map.command_for(&pressed, focus).or_else(german);
         }
         WindowsKeyRoute::command(
             key,

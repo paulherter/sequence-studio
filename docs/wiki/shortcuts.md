@@ -19,13 +19,15 @@ A complete list of the default keys in Sequence Studio, with the Mac keys and th
 - Quit is Command-Q on the Mac (the Sequence Studio menu shows Quit Sequence Studio), Alt+F4 on Windows and Ctrl+Q on Linux (File shows Exit). The window's close button, Alt+F4 and the window manager's close ask "Save Changes" first when the project has unsaved changes, like Quit does.
 - The system can take a key before the app sees it. On the Mac: Control-Space (Play to Out) when two input sources are installed, Command-M (Export) is the system Minimize key, and Control-1 to Control-9 (Toggle Target Video Track) when you turned on "Switch to Desktop". On Linux some desktops use Ctrl+Alt chords for themselves (Ctrl+Alt+arrows switch workspaces, Ctrl+Alt+Backspace, Ctrl+Alt+L, Ctrl+Alt+D, Ctrl+Alt+T): if such a key does nothing, change it in Window > Keyboard Shortcuts.
 - On a Windows layout with an AltGr key (German, French and others), AltGr types its characters (@, €, µ, {, [) and never runs a shortcut. The left Ctrl with the left Alt key runs the Ctrl+Alt shortcuts (Quick Export, Actual Size, the Toggle Target Track keys, Video Fade In and Out).
+- On a Mac with a German keyboard the keys sit where Premiere's German set has them, and menus and the shortcut window show them: Ü (or ^) maximizes the panel, Ö and Ä turn the clip down and up, < marks the selection, # fits the sequence, + and - zoom, ⌘´ is Lift and ⌃Ä is Extract. In the tables below these are the US keys `` ` ``, [, ], /, \, =, -, ; and '. Go to Next Keyframe (⌃]) has no key there: use the menu.
 - On Windows and Linux the keys shown follow your keyboard layout, and you press what is shown. A shortcut whose character your layout types with Shift shows that Shift: on a German keyboard New Folder (Ctrl+/) is Ctrl+Shift+7, and Duplicate (Ctrl+Shift+/) is Ctrl+Shift+- (the key at the US slash position). The key left of 1 shows as "Backtick" on a US keyboard and as ^ on a German one. A shortcut that no key of your layout reaches shows no key; use the menu or change it in Window > Keyboard Shortcuts (German: every shortcut with ] and the plain / of Mark Selection; French: the digit 4 and 6 keys of the angle and track keys, and Shift+. of Place on Top). Windows reads the layout from the system; Linux reads it once at start and knows US, UK, German and French (other layouts show the US names).
 - Every key can be changed. Open Window > Keyboard Shortcuts (Mac: Option-Command-K).
 
 ### How keys are routed
 
 - A key is looked up in the focused panel first, then in "Everywhere". A panel never reuses a key that "Everywhere" gives to another command.
-- With the **Controls** panel focused, Cut, Copy, Paste and Delete (Backspace on Windows and Linux) and the same rows of the Edit menu act on what is selected in Controls: keyframes first, otherwise the selected effect or mask. They never cut, copy, paste or delete clips in the timeline, and with nothing selected in Controls they do nothing. The Delete and Ripple Delete rows below are for the Timeline. See [Effects and Motion](effects-and-motion.md).
+- With the **Controls** panel focused, Cut, Copy, Paste and Delete (Backspace on Windows and Linux) and the same rows of the Edit menu act on what is selected in Controls: keyframes first, otherwise the selected effect or mask. They never cut, copy, paste or delete clips in the timeline, and with nothing selected in Controls they do nothing. See [Effects and Motion](effects-and-motion.md).
+- The cutting keys (Q, W, E, S, D, G, +, -, Add Edit, Ripple Delete and their variants) work whatever panel has the focus. While you type in a field they are text or do nothing. Ripple Delete first means what is selected in the focused panel: an effect, a graphics layer, a caption. With a file selected in the Project panel it does nothing.
 - With the **Library** focused, Space plays or pauses the sound or video you selected there. With nothing playable selected, Space plays the sequence.
 - The Timeline, Program monitor and Source monitor share the transport and marking keys (Space, J, K, L, arrow keys, I, O, X, comma and period).
 - While you type in a text field (names, timecode, text, search), plain keys such as Space, J, K, L, Delete and the arrows stay in the field. Undo, Copy, Cut, Paste and Select All edit the text.
@@ -59,12 +61,15 @@ Key sets: the switcher offers Sequence Studio (default), Classic NLE (Premiere-s
 | Mac | Windows and Linux | Command |
 |---|---|---|
 | ⌥⌘0 | Ctrl+Alt+0 | Actual Size |
+| ⌘K | Ctrl+K | Add Edit |
+| ⇧⌘K | Ctrl+Shift+K | Add Edit to All Tracks |
 | M | M | Add Marker |
 | ⌘T | Ctrl+T | Add Title |
 | ⇧⌘D | Ctrl+Shift+D | Apply Audio Transition |
 | ⇧D | Shift+D | Apply Default Transitions to Selection |
 | ⌘D | Ctrl+D | Apply Video Transition |
 | ⌃⇧. | Ctrl+Shift+. | Attach Backtimed |
+| G | G | Audio Gain… |
 | ⇧S | Shift+S | Audio Scrubbing |
 | C | C | Blade Tool |
 | ⌥⌘G | Ctrl+Alt+G | Bundle |
@@ -72,17 +77,24 @@ Key sets: the switcher offers Sequence Studio (default), Classic NLE (Premiere-s
 | ; | ; | Clear Range |
 | ⌥M | Alt+M | Clear Selected Marker |
 | ⇧⌘W | Ctrl+Shift+W | Close Project |
+| ⌥G | Alt+G | Combine… |
 | ⌘C | Ctrl+C | Copy |
 | ⌘X | Ctrl+X | Cut |
 | ⇧X | Shift+X | Cut Out (Mark Start, then Delete Range) |
+| [ | [ | Decrease Audio Gain by 1 dB |
+| ⇧[ | Shift+[ | Decrease Audio Gain by 6 dB |
 | ' | ' | Delete Range |
 | ⌥⇧D | Alt+Shift+D | Draw Tool |
 | ⇧⌘/ | Ctrl+Shift+/ | Duplicate |
+| ⇧F9 | Shift+F9 | Ease In |
+| F9 | F9 | Ease In & Out |
+| ⇧⌘F9 | Ctrl+Shift+F9 | Ease Out |
 | ⌘E | Ctrl+E | Edit Original |
 | ⌥⇧E | Alt+Shift+E | Ellipse Tool |
 | ⇧⌘E | Ctrl+Shift+E | Enable |
 | ⇧E | Shift+E | Export Frame… |
 | ⌘M | Ctrl+M | Export… |
+| W | W | Extend Selected Edit to Playhead |
 | ⇧I | Shift+I | Go to In |
 | ⌃] | Ctrl+] | Go to Next Keyframe |
 | ⇧M | Shift+M | Go to Next Marker |
@@ -96,6 +108,8 @@ Key sets: the switcher offers Sequence Studio (default), Classic NLE (Premiere-s
 | ⌘G | Ctrl+G | Group |
 | H | H | Hand Tool |
 | ⌘I | Ctrl+I | Import… |
+| ] | ] | Increase Audio Gain by 1 dB |
+| ⇧] | Shift+] | Increase Audio Gain by 6 dB |
 | , | , | Insert |
 | ⌥⌘K | Ctrl+Alt+K | Keyboard Shortcuts… |
 | ⇧T | Shift+T | Keyword at Playhead |
@@ -113,6 +127,7 @@ Key sets: the switcher offers Sequence Studio (default), Classic NLE (Premiere-s
 | ⌘/ | Ctrl+/ | New Folder |
 | ⌥⌘N | Ctrl+Alt+N | New Project |
 | ⌘N | Ctrl+N | New Sequence… |
+| ⇧, | Shift+, | Nudge Clip Selection Left 5 Frames |
 | ⌘O | Ctrl+O | Open Project… |
 | . | . | Overwrite |
 | ⌘V | Ctrl+V | Paste |
@@ -121,8 +136,8 @@ Key sets: the switcher offers Sequence Studio (default), Classic NLE (Premiere-s
 | ⌥⌘V | Ctrl+Alt+V | Paste Settings |
 | ⇧. | Shift+. | Place on Top |
 | ⇧K | Shift+K | Play Around |
-| ⇧Space | Shift+Space | Play In to Out with Preroll/Postroll |
 | ⌃⇧Space | Ctrl+Shift+Space | Play from Start |
+| ⇧Space | Shift+Space | Play In to Out with Preroll/Postroll |
 | ⌃Space | Menu only | Play to Out |
 | Space | Space | Play/Pause |
 | ⇧V | Shift+V | Position Tool |
@@ -135,13 +150,20 @@ Key sets: the switcher offers Sequence Studio (default), Classic NLE (Premiere-s
 | ⌥X | Alt+X | Remove In and Out |
 | ⌥O | Alt+O | Remove Out |
 | ⌥⇧0 | Alt+Shift+0 | Reset to Saved Layout |
+| ⌥⌫ (Delete) | Alt+Backspace | Ripple Delete |
+| ⇧⌫ (Delete) | Shift+Backspace | Ripple Delete |
 | B | B | Ripple Tool |
+| E | E | Ripple Trim Next Edit to Playhead |
+| Q | Q | Ripple Trim Previous Edit to Playhead |
+| ⇧W | Shift+W | Roll Next Edit to Playhead |
+| ⇧Q | Shift+Q | Roll Previous Edit to Playhead |
 | N | N | Roll Tool |
 | ⌘S | Ctrl+S | Save |
-| ⇧⌘S | Ctrl+Shift+S | Save As… |
 | ⌥⌘S | Ctrl+Alt+S | Save a Copy… |
 | ⌥⌘T | Ctrl+Alt+T | Save as Template |
+| ⇧⌘S | Ctrl+Shift+S | Save As… |
 | ⇧A | Shift+A | Select Backward Tool |
+| D | D | Select Clip at Playhead |
 | A | A | Select Forward Tool |
 | ⌃⌥. | Ctrl+Alt+. | Select Next Panel |
 | ⌃⌥, | Ctrl+Alt+, | Select Previous Panel |
@@ -152,11 +174,10 @@ Key sets: the switcher offers Sequence Studio (default), Classic NLE (Premiere-s
 | ⇧0 | Shift+0 | Show Color |
 | ⇧5 | Shift+5 | Show Controls |
 | ⇧7 | Shift+7 | Show Effects |
-| ⇧9 | Shift+9 | Show Text & Graphics |
-| ⇧, | Shift+, | Nudge Clip Selection Left 10 Frames |
 | ⇧4 | Shift+4 | Show Program |
 | ⇧1 | Shift+1 | Show Project |
 | ⇧2 | Shift+2 | Show Source |
+| ⇧9 | Shift+9 | Show Text & Graphics |
 | ⇧3 | Shift+3 | Show Timeline |
 | L | L | Shuttle Forward |
 | J | J | Shuttle Reverse |
@@ -166,19 +187,22 @@ Key sets: the switcher offers Sequence Studio (default), Classic NLE (Premiere-s
 | U | U | Slide Tool |
 | Y | Y | Slip Tool |
 | ⌥⌘- | Ctrl+Alt+- | Smaller |
-| F9 | F9 | Ease In & Out |
-| ⇧F9 | Shift+F9 | Ease In |
-| ⇧⌘F9 | Ctrl+Shift+F9 | Ease Out |
+| S | S | Snap |
 | ← | Left | Step Back 1 Frame |
-| ⇧← | Shift+Left | Step Back 10 Frames |
+| ⇧← | Shift+Left | Step Back 5 Frames |
 | → | Right | Step Forward 1 Frame |
-| ⇧→ | Shift+Right | Step Forward 10 Frames |
+| ⇧→ | Shift+Right | Step Forward 5 Frames |
 | R | R | Stretch Tool |
 | T | T | Text Tool |
 | ⌥⌘C | Ctrl+Alt+C | Transcribe and Create Captions |
+| ⌥W | Alt+W | Trim Next Edit to Playhead |
+| ⌥Q | Alt+Q | Trim Previous Edit to Playhead |
 | ⌥⇧⌘G | Ctrl+Alt+Shift+G | Unbundle |
 | ⌘Z | Ctrl+Z | Undo |
 | ⇧⌘G | Ctrl+Shift+G | Ungroup |
+| = | = | Zoom In |
+| - | - | Zoom Out |
+| \ | \ | Zoom to Fit |
 | Z | Z | Zoom Tool |
 
 ### Timeline
@@ -186,18 +210,13 @@ Key sets: the switcher offers Sequence Studio (default), Classic NLE (Premiere-s
 | Mac | Windows and Linux | Command |
 |---|---|---|
 | ⌃⌥A | Ctrl+Alt+A | Add Audio Track |
-| ⌘K | Ctrl+K | Add Edit |
-| ⇧⌘K | Ctrl+Shift+K | Add Edit to All Tracks |
 | ⌃⇧H | Ctrl+Shift+H | Add Frame Hold |
 | ⌃⌥K | Menu only | Add Keyframe |
 | ⌃⌥V | Menu only | Add Video Track |
 | ⌃E | Menu only | Append to Main Track |
-| G | G | Audio Gain… |
 | ⌃⌥D | Ctrl+Alt+D | Bake Live Duck to Keys |
 | ⌃⌫ (Delete) | Ctrl+Backspace | Close Gap at Playhead |
 | ⌃G | Menu only | Create Storyline |
-| [ | [ | Decrease Audio Gain by 1 dB |
-| ⇧[ | Shift+[ | Decrease Audio Gain by 6 dB |
 | ⌥- | Alt+- | Decrease Audio Track Height |
 | ⌘- | Ctrl+- | Decrease Video Track Height |
 | ⌫ (Delete) | Backspace | Delete |
@@ -206,7 +225,6 @@ Key sets: the switcher offers Sequence Studio (default), Classic NLE (Premiere-s
 | ⇧⌘A | Ctrl+Shift+A | Deselect All |
 | ⌃⇧D | Menu only | Detach Audio |
 | ⇧= | Shift+= | Expand All Tracks |
-| W | W | Extend Selected Edit to Playhead |
 | ⌃⌥[ | Ctrl+Alt+[ | Fade In |
 | ⌃⌥] | Ctrl+Alt+] | Fade Out |
 | ⇧G | Shift+G | Fast Cut |
@@ -217,8 +235,6 @@ Key sets: the switcher offers Sequence Studio (default), Classic NLE (Premiere-s
 | ⇧↑ | Shift+Up | Go to Previous Edit on Any Track |
 | ⇧↘ | Shift+End | Go to Selected Clip End |
 | ⇧↖ | Shift+Home | Go to Selected Clip Start |
-| ] | ] | Increase Audio Gain by 1 dB |
-| ⇧] | Shift+] | Increase Audio Gain by 6 dB |
 | ⌥= | Alt+= | Increase Audio Track Height |
 | ⌘= | Ctrl+= | Increase Video Track Height |
 | ⌃W | Ctrl+W | Insert Spacer |
@@ -244,9 +260,9 @@ Key sets: the switcher offers Sequence Studio (default), Classic NLE (Premiere-s
 | ⌃⌥← | Menu only | Nudge Audio Edit Left 1 Frame |
 | ⌃⌥→ | Menu only | Nudge Audio Edit Right 1 Frame |
 | ⌘← | Ctrl+Left | Nudge Clip Selection Left 1 Frame |
-| ⇧⌘← | Ctrl+Shift+Left | Nudge Clip Selection Left 10 Frames |
+| ⇧⌘← | Ctrl+Shift+Left | Nudge Clip Selection Left 5 Frames |
 | ⌘→ | Ctrl+Right | Nudge Clip Selection Right 1 Frame |
-| ⇧⌘→ | Ctrl+Shift+Right | Nudge Clip Selection Right 10 Frames |
+| ⇧⌘→ | Ctrl+Shift+Right | Nudge Clip Selection Right 5 Frames |
 | ⌃⌥⇧← | Menu only | Nudge Video Edit Left 1 Frame |
 | ⌃⌥⇧→ | Menu only | Nudge Video Edit Right 1 Frame |
 | ⌥⇧⌘V | Ctrl+Alt+Shift+V | Paste to Targeted Track |
@@ -255,14 +271,8 @@ Key sets: the switcher offers Sequence Studio (default), Classic NLE (Premiere-s
 | ⌃⌥⇧P | Ctrl+Alt+Shift+P | Replace Clip from Project |
 | ⌃⌥⇧R | Ctrl+Alt+Shift+R | Replace Clip from Source |
 | ⌃⌥R | Ctrl+Alt+R | Reverse Clip |
-| ⇧⌫ (Delete) | Shift+Backspace | Ripple Delete |
 | ⌃⇧⌫ (Delete) | Ctrl+Shift+Backspace | Ripple Delete in Storyline |
-| E | E | Ripple Trim Next Edit to Playhead |
-| Q | Q | Ripple Trim Previous Edit to Playhead |
-| ⇧W | Shift+W | Roll Next Edit to Playhead |
-| ⇧Q | Shift+Q | Roll Previous Edit to Playhead |
 | ⌘A | Ctrl+A | Select All |
-| D | D | Select Clip at Playhead |
 | ⌥] | Alt+] | Select Layer Above |
 | ⌥[ | Alt+[ | Select Layer Below |
 | ⌘↓ | Ctrl+Down | Select Next Clip |
@@ -270,14 +280,13 @@ Key sets: the switcher offers Sequence Studio (default), Classic NLE (Premiere-s
 | F | F | Show in Source |
 | ⇧R | Shift+R | Show in Timeline |
 | ⌥, | Alt+, | Slide Clip Selection Left 1 Frame |
-| ⌥⇧, | Alt+Shift+, | Slide Clip Selection Left 10 Frames |
+| ⌥⇧, | Alt+Shift+, | Slide Clip Selection Left 5 Frames |
 | ⌥. | Alt+. | Slide Clip Selection Right 1 Frame |
-| ⌥⇧. | Alt+Shift+. | Slide Clip Selection Right 10 Frames |
+| ⌥⇧. | Alt+Shift+. | Slide Clip Selection Right 5 Frames |
 | ⌥⌘← | Ctrl+Alt+Left | Slip Clip Selection Left 1 Frame |
-| ⌥⇧⌘← | Ctrl+Alt+Shift+Left | Slip Clip Selection Left 10 Frames |
+| ⌥⇧⌘← | Ctrl+Alt+Shift+Left | Slip Clip Selection Left 5 Frames |
 | ⌥⌘→ | Ctrl+Alt+Right | Slip Clip Selection Right 1 Frame |
-| ⌥⇧⌘→ | Ctrl+Alt+Shift+Right | Slip Clip Selection Right 10 Frames |
-| S | S | Snap |
+| ⌥⇧⌘→ | Ctrl+Alt+Shift+Right | Slip Clip Selection Right 5 Frames |
 | ⌃⌥S | Menu only | Solo Selected Tracks |
 | ⌘R | Ctrl+R | Speed… |
 | 1 | 1 | Switch to Angle 1 |
@@ -289,7 +298,7 @@ Key sets: the switcher offers Sequence Studio (default), Classic NLE (Premiere-s
 | 7 | 7 | Switch to Angle 7 |
 | 8 | 8 | Switch to Angle 8 |
 | 9 | 9 | Switch to Angle 9 |
-| ⌘0 | Ctrl+0 | Toggle Audio Targets |
+| ⌘9 | Ctrl+9 | Toggle Audio Targets |
 | ⌃⌥1 | Ctrl+Alt+1 | Toggle Target Audio Track 1 |
 | ⌃⌥2 | Ctrl+Alt+2 | Toggle Target Audio Track 2 |
 | ⌃⌥3 | Ctrl+Alt+3 | Toggle Target Audio Track 3 |
@@ -309,19 +318,13 @@ Key sets: the switcher offers Sequence Studio (default), Classic NLE (Premiere-s
 | ⌃8 | Ctrl+8 | Toggle Target Video Track 8 |
 | ⌃9 | Menu only | Toggle Target Video Track 9 |
 | ⌃T | Menu only | Toggle Trim Type |
-| ⌘9 | Ctrl+9 | Toggle Video Targets |
+| ⌘0 | Ctrl+0 | Toggle Video Targets |
 | ⌥← | Alt+Left | Trim Backward |
-| ⌥⇧← | Alt+Shift+Left | Trim Backward 10 Frames |
+| ⌥⇧← | Alt+Shift+Left | Trim Backward 5 Frames |
 | ⌥→ | Alt+Right | Trim Forward |
-| ⌥⇧→ | Alt+Shift+Right | Trim Forward 10 Frames |
-| ⌃⇧T | Ctrl+Shift+T | Trim Mode |
-| ⌥W | Alt+W | Trim Next Edit to Playhead |
-| ⌥Q | Alt+Q | Trim Previous Edit to Playhead |
-| = | = | Zoom In |
+| ⌥⇧→ | Alt+Shift+Right | Trim Forward 5 Frames |
 | ⌃= | Menu only | Zoom In Vertically |
-| - | - | Zoom Out |
 | ⌃- | Menu only | Zoom Out Vertically |
-| \ | \ | Zoom to Fit |
 
 ### Program monitor
 
@@ -344,7 +347,6 @@ Key sets: the switcher offers Sequence Studio (default), Classic NLE (Premiere-s
 | 8 | 8 | Switch to Angle 8 |
 | 9 | 9 | Switch to Angle 9 |
 | ⌃T | Menu only | Toggle Trim Type |
-| ⌃⇧T | Ctrl+Shift+T | Trim Mode |
 
 ### Source monitor
 
@@ -498,6 +500,7 @@ These are in the menus. You can give them a key in Window > Keyboard Shortcuts.
 | Top and Bottom 50/50, Animated | Clip > Multi-Clip > Split Screen > Animated |
 | Trim to In/Out | Clip > Arrange |
 | Unlink | Clip > Link and Group |
+| Unnest | Clip > Link and Group |
 | Voice Chain | Clip > Audio Options > Voice |
 | Voiceover from Text… | Clip > Audio Options > Voice |
 | Web 2.2 | View > View Gamma |
@@ -522,7 +525,7 @@ The key map lives in `crates/sq-uikit`; the Keyboard Shortcuts window is in `cra
 
 - `editor_command.rs`: `EditorCommand` (every command) and `CommandScope` (`Global`, `Timeline`, `Program`, `Source`, `Project`, `EffectControls`). `command_catalog.rs` lists the commands.
 - `key_binding.rs`: `Key`, `KeyModifiers`, `KeyBinding`. `command_map.rs`: `CommandMap` with `entries: Vec<Entry { scope, binding, command }>` and a lookup table. `command_for(binding, focus)` looks in the focused panel's scope first, then in `Global`. A duplicate (scope, binding) pair keeps the first entry.
-- Default sets: `CommandMap::sq_default_for(platform)` is the Classic NLE set (`premiere_default_for`) with a few overrides (Q and E ripple trim, W extends an edit, Shift+T is Keyword at Playhead, Trim mode on Ctrl+Shift+T). Only the Quick Apply key differs between the Mac and other systems. `KeymapPreset` (`Sq`, `Premiere`, `FinalCut`) names the three built-in sets.
+- Default sets: `CommandMap::sq_default_for(platform)` is the Classic NLE set (`premiere_default_for`) with a few overrides (Q and E ripple trim, W extends an edit, Shift+T is Keyword at Playhead). Only the Quick Apply key differs between the Mac and other systems. `KeymapPreset` (`Sq`, `Premiere`, `FinalCut`) names the three built-in sets.
 - `keymap_store.rs`: `KeymapConfig` (preset, `overrides`, `custom_sets`, `active_set_id`) is saved as JSON under the defaults key `sq.keymap` (`KeymapStore::load` and `save`). The user's keys are stored as overrides over the active template, so a new default reaches users who did not change that key. `Keymap::apply`, `diff`, `conflicts` (`SameScope`, `ShadowedInPanel`, `ShadowsGlobal`, `Reserved`), `assign` and `unbind` are the editing rules. `Keymap::reserved()` lists five keys that cannot be assigned. `.sqkeys` files are JSON with a format tag (`KeymapSet::export_data`, `from_exported`).
 - Import: `crates/sq-core-project/src/foreign_keymap.rs` and `foreign_keymap_formats.rs` read Premiere `.kys` and DaVinci Resolve layouts into neutral `ForeignChord`s, with command tables in `premiere_command_table.rs` and `fcpcommand_table.rs` (Final Cut `.commandset`). `sq-uikit/src/keymap_import.rs` (`KeymapImport::build`) merges them over the default: an imported command loses its base keys first, the imported binding wins a clash, and two imported claims on one key go to the first in file order.
 - Windows and Linux: `key_binding_text.rs` has `KeyBindingText` (Mac glyph text and Windows text, with parsing) and `WindowsKeyRoute` (Ctrl stands for Command first and for Mac Control second; `candidates`, `command`, `shadowed`). `layout_keys.rs` matches a key press to a binding on the active layout (`chords`, `choose`, `cap`), and `key_character_resolver.rs` maps typed characters to physical keys. `menu_keys.rs` decides which Command-key bindings belong to menu items.

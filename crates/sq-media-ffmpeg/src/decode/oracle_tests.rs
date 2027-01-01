@@ -42,7 +42,7 @@ fn ffmpeg() -> Command {
 fn ready() -> bool {
     let ok = shim::AVAILABLE && ffmpeg().arg("-version").output().is_ok_and(|o| o.status.success());
     if !ok {
-        eprintln!("skipped: the FFmpeg shim is not linked or no ffmpeg command is available");
+        sq_os::errln!("skipped: the FFmpeg shim is not linked or no ffmpeg command is available");
     }
     ok
 }
@@ -78,7 +78,7 @@ fn make_clip(name: &str, encoder: &str, pix_fmt: &str) -> Option<PathBuf> {
         .output()
         .ok()?;
     if !out.status.success() || !path.exists() {
-        eprintln!("skipped {name}: ffmpeg has no working {encoder} encoder");
+        sq_os::errln!("skipped {name}: ffmpeg has no working {encoder} encoder");
         return None;
     }
     Some(path)
@@ -166,9 +166,11 @@ fn hevc_10_bit_frames_equal_ffmpeg() {
 #[test]
 fn demuxer_reads_samples_in_decode_order() {
     if !ready() {
-        return;
+        sq_os::skip_test!("not checked: the ffmpeg tools or the FFmpeg shim are not ready here");
     }
-    let Some(clip) = make_clip("samples.mp4", "mpeg4", "yuv420p") else { return };
+    let Some(clip) = make_clip("samples.mp4", "mpeg4", "yuv420p") else {
+        sq_os::skip_test!("not checked: let Some(clip) = make_clip(samples.mp4, mpeg4, yuv420p)");
+    };
     let d = FFmpegDemuxer::open(&clip).unwrap();
     assert_eq!(d.format_description().codec, "mpeg4");
     assert_eq!(d.rotation(), 0);
@@ -191,7 +193,7 @@ fn demuxer_reads_samples_in_decode_order() {
 #[test]
 fn audio_matches_ffmpeg_resampling() {
     if !ready() {
-        return;
+        sq_os::skip_test!("not checked: the ffmpeg tools or the FFmpeg shim are not ready here");
     }
     let wav = scratch("tone.wav");
     let made = ffmpeg()
@@ -233,14 +235,15 @@ fn audio_matches_ffmpeg_resampling() {
 #[test]
 fn vp9_webm_samples_decode_their_first_frames() {
     if !shim::AVAILABLE {
-        eprintln!("skipped: the FFmpeg shim is not linked");
-        return;
+        sq_os::skip_test!("skipped: the FFmpeg shim is not linked");
     }
-    let Some(home) = std::env::var_os("HOME") else { return };
+    let Some(home) = std::env::var_os("HOME") else {
+        sq_os::skip_test!("not checked: let Some(home) = std::env::var_os(HOME)");
+    };
     for name in ["sample-vp9-vorbis.webm", "sample-vp9-vorbis-long.webm"] {
         let path = PathBuf::from(&home).join("Documents/SequenceStudio/TestMedia").join(name);
         if !path.exists() {
-            eprintln!("skipped {name}: not present");
+            sq_os::errln!("skipped {name}: not present");
             continue;
         }
         let demuxer = Arc::new(FFmpegDemuxer::open(&path).unwrap());
@@ -275,7 +278,7 @@ fn make_sized_clip(name: &str, encoders: &[&str], pix_fmt: &str, size: &str, sec
             }
         }
     }
-    eprintln!("skipped {name}: ffmpeg has no working encoder of {encoders:?}");
+    sq_os::errln!("skipped {name}: ffmpeg has no working encoder of {encoders:?}");
     None
 }
 
@@ -296,7 +299,7 @@ fn check_hw_equals_software(name: &str, encoders: &[&str], pix_fmt: &str, sixtee
     let Some(clip) = make_sized_clip(name, encoders, pix_fmt, "2560x1440", 1) else { return };
     let (demuxer, hw) = open_decoder(&clip, true);
     if !hw.is_hardware() {
-        eprintln!("skipped {name}: the GPU decoder did not open ({})", hw.decoder_name());
+        sq_os::errln!("skipped {name}: the GPU decoder did not open ({})", hw.decoder_name());
         return;
     }
     let (_, sw) = open_decoder(&clip, false);
@@ -335,7 +338,7 @@ fn check_hw_equals_software(name: &str, encoders: &[&str], pix_fmt: &str, sixtee
             differing += u64::from(d > 0);
         }
     }
-    eprintln!(
+    sq_os::errln!(
         "{name}: {} frames, hw {} vs sw: max diff {max}, mean {:.5}, {differing} of {count} samples differ",
         a.len(),
         hw.decoder_name(),
@@ -371,11 +374,14 @@ fn hardware_hevc_8_bit_frames_match_software() {
 #[test]
 #[ignore]
 fn bench_decode() {
-    let Some(clip) = std::env::var_os("SQ_BENCH_CLIP").map(PathBuf::from) else { return };
+    let Some(clip) = std::env::var_os("SQ_BENCH_CLIP").map(PathBuf::from) else {
+        sq_os::skip_test!("not checked: let Some(clip) = std::env::var_os(SQ_BENCH_CLIP).map(PathBuf::from)");
+    };
     let hardware = std::env::var("SQ_BENCH_HW").is_ok_and(|v| v == "1");
     let download = std::env::var("SQ_BENCH_DOWNLOAD").is_ok_and(|v| v == "1");
     let (demuxer, dec) = open_decoder(&clip, hardware);
-    let n = demuxer.index().count();
+    let limit = std::env::var("SQ_BENCH_FRAMES").ok().and_then(|v| v.parse::<usize>().ok());
+    let n = limit.map_or(demuxer.index().count(), |l| l.min(demuxer.index().count()));
     let start = std::time::Instant::now();
     let mut done = 0;
     for from in (0..n).step_by(4) {
@@ -388,11 +394,99 @@ fn bench_decode() {
         done += frames.len();
     }
     let secs = start.elapsed().as_secs_f64();
-    println!(
-        "BENCH {} hw={} frames={done} wall={secs:.2}s fps={:.1}",
+    sq_os::outln!(
+        "test result: BENCH {} hw={} frames={done} wall={secs:.2}s fps={:.1}",
         dec.decoder_name(),
         dec.is_hardware(),
         done as f64 / secs
+    );
+}
+
+/// Scrub benchmark (not run by default): `SQ_BENCH_CLIP=<file> SQ_BENCH_PREVIEW=0|1 SQ_BENCH_PATTERN=jump|walk cargo test
+/// -p sq-media-ffmpeg --release bench_scrub -- --ignored --nocapture`. Software decode. `key`: as `jump` but the GOP's first frame (what showing the nearest key frame costs); `jump`: one frame at 24 spread
+/// positions, each its own GOP (a fast drag: seek + decode up to the target); `walk`: the playhead steps 1 frame at a time
+/// through one GOP, asking one frame per step as a scrub without the GOP window does. Prints ms per step and the frames
+/// the decoder had to run through (`SQ_TRACE`-free: only wall time).
+#[test]
+#[ignore]
+fn bench_scrub() {
+    let Some(clip) = std::env::var_os("SQ_BENCH_CLIP").map(PathBuf::from) else { return }; // skip-ok: bench prints numbers, asserts nothing by design
+    let preview = std::env::var("SQ_BENCH_PREVIEW").is_ok_and(|v| v == "1");
+    let pattern = std::env::var("SQ_BENCH_PATTERN").unwrap_or_else(|_| "jump".into());
+    let (demuxer, dec) = open_decoder(&clip, false);
+    dec.set_preview(preview);
+    let n = demuxer.index().count();
+    let targets: Vec<usize> = if pattern == "walk" {
+        (0..24).map(|i| n / 2 + 3 + i).collect()
+    } else if pattern == "key" {
+        // The sync sample of each jump target's GOP (the bench clips have a key frame every 29 frames).
+        (0..24).map(|i| ((i * 7919 + 13) % (n - 1)) / 29 * 29).collect()
+    } else {
+        (0..24).map(|i| (i * 7919 + 13) % (n - 1)).collect()
+    };
+    // "strip": the key strip of the engine (key_strip.rs). Fill = decode each target GOP's key frame once (idle, background);
+    // then every jump shows the stored key picture at once (first picture) while the exact frame decodes as in "jump".
+    if pattern == "strip" {
+        let jumps: Vec<usize> = (0..24).map(|i| (i * 7919 + 13) % (n - 1)).collect();
+        let mut strip: std::collections::HashMap<usize, Vec<DecodedFrame>> = std::collections::HashMap::new();
+        let mut fill = Vec::new();
+        for t in &jumps {
+            let g = demuxer.index().decode_start_index(*t);
+            let t0 = std::time::Instant::now();
+            strip.entry(g).or_insert_with(|| block_on(dec.decode(g..=g)).unwrap());
+            fill.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        let (mut first, mut exact) = (Vec::new(), Vec::new());
+        for t in &jumps {
+            let t0 = std::time::Instant::now();
+            let hit = strip.get(&demuxer.index().decode_start_index(*t)).map(|f| f.len());
+            std::hint::black_box(hit);
+            first.push(t0.elapsed().as_secs_f64() * 1000.0);
+            let t1 = std::time::Instant::now();
+            std::hint::black_box(block_on(dec.decode(*t..=*t)).unwrap());
+            exact.push(t1.elapsed().as_secs_f64() * 1000.0);
+        }
+        let p50 = |v: &mut Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        sq_os::outln!(
+            "test result: BENCH_SCRUB strip gops={} fill-p50={:.1}ms first-picture-p50={:.4}ms exact-frame-p50={:.1}ms",
+            strip.len(),
+            p50(&mut fill),
+            p50(&mut first),
+            p50(&mut exact)
+        );
+        return; // skip-ok: bench prints numbers, asserts nothing by design
+    }
+    let mut ms = Vec::new();
+    for t in targets {
+        let t0 = std::time::Instant::now();
+        let frames = block_on(dec.decode(t..=t)).unwrap();
+        std::hint::black_box(&frames);
+        ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    let plan = dec.thread_plan();
+    // Back to playback: the next decode with the preview switched off must be on the shared budget again.
+    dec.set_preview(false);
+    assert_eq!(
+        dec.thread_plan(),
+        crate::shim::ThreadPlan::Playback,
+        "an idle decoder demotes at the end of the scrub, not at its next decode"
+    );
+    block_on(dec.decode(0..=0)).unwrap();
+    let after = dec.thread_plan();
+    let mut sorted = ms.clone();
+    sorted.sort_by(f64::total_cmp);
+    sq_os::outln!(
+        "test result: BENCH_SCRUB plan={plan:?} after-scrub={after:?} {} {pattern} preview={preview} threads-env={:?} n={} p50={:.1}ms p95={:.1}ms max={:.1}ms steps={:?}",
+        dec.decoder_name(),
+        std::env::var("SQ_DEC_THREADS").ok(),
+        ms.len(),
+        sorted[ms.len() / 2],
+        sorted[ms.len() * 95 / 100],
+        sorted[ms.len() - 1],
+        ms.iter().map(|m| m.round() as i64).collect::<Vec<_>>()
     );
 }
 
@@ -409,17 +503,19 @@ fn make_interlaced_clip(name: &str, order: &str) -> Option<PathBuf> {
     if out.status.success() && path.exists() {
         return Some(path);
     }
-    eprintln!("skipped {name}: ffmpeg cannot write an interlaced MPEG-2 clip");
+    sq_os::errln!("skipped {name}: ffmpeg cannot write an interlaced MPEG-2 clip");
     None
 }
 
 #[test]
 fn the_demuxer_reports_the_field_order_of_an_interlaced_stream() {
     if !ready() {
-        return;
+        sq_os::skip_test!("not checked: the ffmpeg tools or the FFmpeg shim are not ready here");
     }
     for (order, expected) in [("tff", FieldOrder::TopFirst), ("bff", FieldOrder::BottomFirst)] {
-        let Some(clip) = make_interlaced_clip(&format!("fields-{order}.mov"), order) else { return };
+        let Some(clip) = make_interlaced_clip(&format!("fields-{order}.mov"), order) else {
+            sq_os::skip_test!("not checked: let Some(clip) = make_interlaced_clip(&format!(fields-order.mov), orde");
+        };
         let info = FFmpegDemuxer::open(&clip).unwrap().track_info();
         assert_eq!(info.field_order, Some(expected), "{order}");
     }
@@ -428,9 +524,11 @@ fn the_demuxer_reports_the_field_order_of_an_interlaced_stream() {
 #[test]
 fn a_deinterlacing_decoder_hands_out_the_progressive_picture_of_the_stored_one() {
     if !ready() {
-        return;
+        sq_os::skip_test!("not checked: the ffmpeg tools or the FFmpeg shim are not ready here");
     }
-    let Some(clip) = make_interlaced_clip("deint.mov", "tff") else { return };
+    let Some(clip) = make_interlaced_clip("deint.mov", "tff") else {
+        sq_os::skip_test!("not checked: let Some(clip) = make_interlaced_clip(deint.mov, tff)");
+    };
     let demuxer = Arc::new(FFmpegDemuxer::open(&clip).unwrap());
     let order = demuxer.track_info().field_order;
     assert_eq!(order, Some(FieldOrder::TopFirst));
@@ -455,7 +553,7 @@ fn a_deinterlacing_decoder_hands_out_the_progressive_picture_of_the_stored_one()
 #[test]
 fn a_variable_frame_rate_clip_is_conformed_to_the_planned_constant_slots() {
     if !ready() {
-        return;
+        sq_os::skip_test!("not checked: the ffmpeg tools or the FFmpeg shim are not ready here");
     }
     // Frames 0,1,2 of every five survive: presentation times 0,1,2,5,6,7,... frames (gaps of two frames).
     let src = scratch("vfr-src.mp4");
@@ -468,8 +566,7 @@ fn a_variable_frame_rate_clip_is_conformed_to_the_planned_constant_slots() {
         .ok()
         .filter(|o| o.status.success());
     if made.is_none() {
-        eprintln!("skipped: ffmpeg cannot write the VFR clip");
-        return;
+        sq_os::skip_test!("skipped: ffmpeg cannot write the VFR clip");
     }
     // The clip is rotated by its display matrix: the conform keeps it.
     let rotated = scratch("vfr-rot.mp4");
@@ -495,8 +592,7 @@ fn a_variable_frame_rate_clip_is_conformed_to_the_planned_constant_slots() {
     let seen = std::cell::Cell::new(0.0);
     let result = crate::conform::conform_to_constant_frame_rate(&src, &dst, fd, &|p| seen.set(p), &|| false);
     if let Err(e) = &result {
-        eprintln!("skipped: no ProRes encoder? {e}");
-        return;
+        sq_os::skip_test!("skipped: no ProRes encoder? {e}");
     }
     assert_eq!(seen.get(), 1.0);
     let out = FFmpegDemuxer::open(&dst).unwrap();
@@ -515,7 +611,7 @@ fn a_variable_frame_rate_clip_is_conformed_to_the_planned_constant_slots() {
 #[test]
 fn conform_keeps_every_audio_track_with_its_rate_and_channels() {
     if !ready() {
-        return;
+        sq_os::skip_test!("not checked: the ffmpeg tools or the FFmpeg shim are not ready here");
     }
     let src = scratch("conform-multi.mov");
     let made = ffmpeg()
@@ -530,15 +626,13 @@ fn conform_keeps_every_audio_track_with_its_rate_and_channels() {
         .ok()
         .filter(|o| o.status.success());
     if made.is_none() {
-        eprintln!("skipped: ffmpeg cannot write the three-track clip");
-        return;
+        sq_os::skip_test!("skipped: ffmpeg cannot write the three-track clip");
     }
     assert_eq!(FFmpegAudioSource::track_channels(&src).unwrap(), vec![2, 1, 6]);
     let dst = scratch("conform-multi-out.mov");
     let fd = sq_core_time::Time::new(1, 25);
     if let Err(e) = crate::conform::conform_to_constant_frame_rate(&src, &dst, fd, &|_| (), &|| false) {
-        eprintln!("skipped: no ProRes encoder? {e}");
-        return;
+        sq_os::skip_test!("skipped: no ProRes encoder? {e}");
     }
     assert_eq!(FFmpegAudioSource::track_channels(&dst).unwrap(), vec![2, 1, 6]);
     assert_eq!(shim::audio_track_rates(&dst).unwrap(), vec![44_100, 22_050, 48_000]);
@@ -555,7 +649,7 @@ fn conform_keeps_every_audio_track_with_its_rate_and_channels() {
 #[test]
 fn a_four_mono_track_file_plays_the_channels_the_map_names() {
     if !ready() {
-        return;
+        sq_os::skip_test!("not checked: the ffmpeg tools or the FFmpeg shim are not ready here");
     }
     // Four mono tracks of constant levels 0.1 .. 0.4 (a camera with four microphones).
     let src = scratch("four-mono.mov");
@@ -566,8 +660,7 @@ fn a_four_mono_track_file_plays_the_channels_the_map_names() {
     }
     cmd.args(["-map", "0", "-map", "1", "-map", "2", "-map", "3", "-c:a", "pcm_s16le"]).arg(&src);
     if !cmd.output().is_ok_and(|o| o.status.success()) {
-        eprintln!("skipped: ffmpeg cannot write the four-track file");
-        return;
+        sq_os::skip_test!("skipped: ffmpeg cannot write the four-track file");
     }
     assert_eq!(FFmpegAudioSource::track_channels(&src).unwrap(), vec![1, 1, 1, 1]);
     // Mono tracks are copied to both sides at unity, as Swift plays them (see `FFmpegAudioSource::load`).
@@ -597,7 +690,7 @@ fn a_four_mono_track_file_plays_the_channels_the_map_names() {
 #[test]
 fn streamed_mono_samples_equal_the_whole_decode() {
     if !ready() {
-        return;
+        sq_os::skip_test!("not checked: the ffmpeg tools or the FFmpeg shim are not ready here");
     }
     let wav = scratch("speech-stereo.wav");
     let made = ffmpeg()
@@ -620,7 +713,7 @@ fn streamed_mono_samples_equal_the_whole_decode() {
 #[test]
 fn prores_4444_carries_its_fourcc_to_the_decoder() {
     if !ready() {
-        return;
+        sq_os::skip_test!("not checked: the ffmpeg tools or the FFmpeg shim are not ready here");
     }
     let src = scratch("prores4444.mov");
     let made = ffmpeg()
@@ -631,8 +724,7 @@ fn prores_4444_carries_its_fourcc_to_the_decoder() {
         .ok()
         .filter(|o| o.status.success());
     if made.is_none() {
-        eprintln!("skipped: ffmpeg cannot write ProRes 4444");
-        return;
+        sq_os::skip_test!("skipped: ffmpeg cannot write ProRes 4444");
     }
     let demux = shim::Demux::open(&src).unwrap();
     let info = demux.info();
@@ -650,6 +742,8 @@ fn prores_4444_carries_its_fourcc_to_the_decoder() {
         tb_den: info.tb_den,
         hardware: false,
         extra_hw_frames: 0,
+        sw_threads: 0,
+        scrub: false,
     })
     .unwrap();
     let data = demux.read(0).unwrap();
@@ -670,7 +764,7 @@ fn a_negative_start_clip_opens_fast_and_decodes_its_first_shown_frame() {
         .map(|d| format!("{d}/ffmpeg"))
         .find(|p| Path::new(p).exists())
     else {
-        return;
+        sq_os::skip_test!("not checked: let Some(ffmpeg) = [/opt/homebrew/bin, /usr/local/bin, /usr/bin]");
     };
     let dir = std::env::temp_dir().join(format!("sq-negstart-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
@@ -687,9 +781,8 @@ fn a_negative_start_clip_opens_fast_and_decodes_its_first_shown_frame() {
             -preset ultrafast -bf 2 -g 60 -x264-params open-gop=1 -pix_fmt yuv420p -c:a aac -shortest";
         let args: Vec<&str> = make.split_whitespace().chain([src.to_str().unwrap()]).collect();
         if !run(&args) {
-            eprintln!("skipped: this ffmpeg has no libx264 (LGPL build)");
             let _ = std::fs::remove_dir_all(&dir);
-            return;
+            sq_os::skip_test!("skipped: this ffmpeg has no libx264 (LGPL build)");
         }
         assert!(run(&["-ss", "4.1", "-i", src.to_str().unwrap(), "-t", "3", "-c", "copy", cut.to_str().unwrap()]));
         cut
@@ -704,4 +797,474 @@ fn a_negative_start_clip_opens_fast_and_decodes_its_first_shown_frame() {
     assert_eq!(frames.len(), 1);
     assert!(began.elapsed().as_secs_f64() < 2.0, "open + frame 0 took {:?}", began.elapsed());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A stream-copied cut of a B-frame, GOP-structured clip that starts between keyframes (a negative-pts preroll hidden by
+/// the edit list), the way a camera clip is trimmed with `ffmpeg -ss -t -c copy`. `x264` are encoder options, `cut` the
+/// `-ss` and `-t` seconds.
+fn make_cut_clip(name: &str, codec: &[&str], rate: &str, cut: (&str, &str)) -> Option<PathBuf> {
+    let full = scratch(&format!("full-{name}"));
+    let path = scratch(name);
+    let made = ffmpeg()
+        .args(["-y", "-v", "error", "-f", "lavfi", "-i", &format!("testsrc2=size=128x96:rate={rate}:duration=20")])
+        .args(["-pix_fmt", "yuv420p"])
+        .args(codec)
+        .arg(&full)
+        .output()
+        .ok()?;
+    let cut = made.status.success()
+        && ffmpeg()
+            .args(["-y", "-v", "error", "-ss", cut.0, "-t", cut.1, "-i"])
+            .arg(&full)
+            .args(["-c", "copy"])
+            .arg(&path)
+            .output()
+            .ok()?
+            .status
+            .success();
+    if cut && path.exists() {
+        return Some(path);
+    }
+    sq_os::errln!("skipped {name}: ffmpeg cannot write a clip with {codec:?}");
+    None
+}
+
+#[test]
+fn every_frame_of_a_stream_copied_cut_decodes_including_the_last_ones() {
+    if !ready() {
+        sq_os::skip_test!("not checked: the ffmpeg tools or the FFmpeg shim are not ready here");
+    }
+    let (mut failures, mut ran) = (Vec::new(), 0);
+    let codecs: [(&[&str], &str); 4] = [
+        (&["-c:v", "mpeg4", "-bf", "2", "-g", "30"], "30"),
+        (&["-c:v", "libx264", "-x264-params", "bframes=3:b-pyramid=normal:keyint=30:open-gop=0"], "30"),
+        (&["-c:v", "libx264", "-x264-params", "bframes=2:keyint=30:open-gop=1"], "30000/1001"),
+        (&["-c:v", "libx265", "-x265-params", "bframes=3:keyint=30:open-gop=1"], "30"),
+    ];
+    let mut variants = Vec::new();
+    for (codec, rate) in codecs {
+        for ss in ["5.0", "5.3", "5.7", "5.9", "5.97", "6.0"] {
+            for t in ["8", "7.9"] {
+                variants.push((codec, rate, (ss, t)));
+            }
+        }
+    }
+    let expected = variants.len();
+    for (n, (codec, rate, cut)) in variants.into_iter().enumerate() {
+        let Some(clip) = make_cut_clip(&format!("cut{n}.mp4"), codec, rate, cut) else {
+            panic!("cut {n} ({codec:?} {rate} {cut:?}): the clip could not be made, so nothing was checked");
+        };
+        ran += 1;
+        let demuxer = Arc::new(FFmpegDemuxer::open(&clip).unwrap());
+        let count = demuxer.index().count();
+        let dec = FFmpegVideoDecoder::new(Arc::clone(&demuxer), Id::from_u128(1), false, 0).unwrap();
+        // The last six frames first (a seek straight to the end), then the whole clip in order, then the tail again.
+        let tail = block_on(dec.decode(count - 6..=count - 1));
+        if let Err(e) = tail {
+            failures.push(format!("{codec:?} {cut:?}: last 6 of {count}: {e}"));
+        }
+        let all = block_on(dec.decode(0..=count - 1));
+        match all {
+            // B22: an open-GOP cut has leading pictures without references at its head; they are not lost, the first
+            // decodable picture holds their slots, so the count is the whole clip and every picture sits in its own slot.
+            Ok(f) if f.len() == count && f.iter().zip(demuxer.index().entries()).all(|(d, e)| d.pts() == e.pts) => {}
+            Ok(f) => failures.push(format!("{codec:?} {cut:?}: all {count} gave {} (or a slot differs)", f.len())),
+            Err(e) => failures.push(format!("{codec:?} {cut:?}: all {count}: {e}")),
+        }
+    }
+    assert!(failures.is_empty(), "ran {ran}: {failures:#?}");
+    assert_eq!(ran, expected, "every cut must be checked, none skipped");
+}
+
+/// Open-GOP x264 and x265 sources (leading B-frames that reference the previous GOP), 20 s, encoded once each.
+fn open_gop_sources() -> Vec<(&'static str, PathBuf)> {
+    // Made once per test process. The tests run in parallel and share the scratch folder: every caller used to encode the
+    // same two files again (`ffmpeg -y`) while another test cut from them, so a cut read a half-written source and failed
+    // ("the clip could not be made") or came out short (the demuxer could not open it).
+    static SOURCES: std::sync::OnceLock<Vec<(&'static str, PathBuf)>> = std::sync::OnceLock::new();
+    SOURCES.get_or_init(encode_open_gop_sources).clone()
+}
+
+fn encode_open_gop_sources() -> Vec<(&'static str, PathBuf)> {
+    let sources: [(&str, &[&str], &str); 2] = [
+        ("x264", &["-c:v", "libx264", "-x264-params", "bframes=2:keyint=30:open-gop=1"], "30000/1001"),
+        ("x265", &["-c:v", "libx265", "-x265-params", "bframes=3:keyint=30:open-gop=1"], "30"),
+    ];
+    let mut made = Vec::new();
+    for (name, codec, rate) in sources {
+        let full = scratch(&format!("opengop-full-{name}.mp4"));
+        let ok = ffmpeg()
+            .args(["-y", "-v", "error", "-f", "lavfi", "-i", &format!("testsrc2=size=128x96:rate={rate}:duration=20")])
+            .args(["-pix_fmt", "yuv420p"])
+            .args(codec)
+            .arg(&full)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if ok && full.exists() {
+            made.push((name, full));
+        } else {
+            sq_os::errln!("skipped {name}: ffmpeg cannot write an open-GOP clip");
+        }
+    }
+    made
+}
+
+/// `-ss <start> -t <length> -c copy` of `full`: a cut by another tool that begins at a sync sample whose leading B-frames
+/// have no previous GOP.
+fn stream_copy_cut(full: &Path, name: &str, start: f64, length: f64) -> Option<PathBuf> {
+    let path = scratch(name);
+    let ok = ffmpeg()
+        .args(["-y", "-v", "error", "-ss", &format!("{start:.3}"), "-t", &format!("{length:.3}"), "-i"])
+        .arg(full)
+        .args(["-c", "copy"])
+        .arg(&path)
+        .output()
+        .ok()?
+        .status
+        .success();
+    (ok && path.exists()).then_some(path)
+}
+
+/// Every frame slot of `0..=count-1` decodes (whole clip, and each prefix range), none is `Truncated`, and each sits at its
+/// own presentation time. Returns what failed.
+fn head_failures(clip: &Path, label: &str) -> Vec<String> {
+    let demuxer = Arc::new(FFmpegDemuxer::open(clip).unwrap());
+    let count = demuxer.index().count();
+    let dec = FFmpegVideoDecoder::new(Arc::clone(&demuxer), Id::from_u128(1), false, 0).unwrap();
+    let mut failures = Vec::new();
+    for range in [0..=count - 1, 0..=0, 0..=5.min(count - 1), 3.min(count - 1)..=count - 1] {
+        match block_on(dec.decode(range.clone())) {
+            Ok(frames) => {
+                let times: Vec<_> = frames.iter().map(DecodedFrame::pts).collect();
+                let wanted: Vec<_> = range.clone().map(|i| demuxer.index().entries()[i].pts).collect();
+                if times != wanted {
+                    failures.push(format!("{label} {range:?} of {count}: gave {} frames, slots differ", frames.len()));
+                }
+            }
+            Err(e) => failures.push(format!("{label} {range:?} of {count}: {e}")),
+        }
+    }
+    failures
+}
+
+/// check: T21-H1. A clip cut by another tool at an open GOP has leading B-frames at its head that reference a GOP the file
+/// does not have. The decoder drops them (`origin` rule), and the whole range came back `Truncated`: the export or the
+/// player lost every frame instead of holding the first decodable picture for the missing head.
+#[test]
+fn check_t21_h1_a_missing_head_frame_holds_the_first_decodable_picture() {
+    if !ready() {
+        sq_os::skip_test!("not checked: the ffmpeg tools or the FFmpeg shim are not ready here");
+    }
+    let sources = open_gop_sources();
+    if sources.is_empty() {
+        sq_os::skip_test!("not checked: no encoder for an open-GOP source");
+    }
+    let mut failures = Vec::new();
+    for (name, full) in &sources {
+        for (n, (start, length)) in
+            [(5.0, 8.0), (5.3, 7.9), (5.9, 8.0), (5.9, 7.9), (5.97, 8.0), (5.97, 7.9)].into_iter().enumerate()
+        {
+            let Some(clip) = stream_copy_cut(full, &format!("h1-{name}-{n}.mp4"), start, length) else {
+                panic!(
+                    "cut h1-{name}-{n} (-ss {start} -t {length}): the clip could not be made, so nothing was checked"
+                );
+            };
+            failures.extend(head_failures(&clip, &format!("{name} -ss {start} -t {length}")));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Property: for random cut points (seeded, so a failure repeats) on the open-GOP sources every requested frame comes back
+/// and none is `Truncated`.
+#[test]
+fn random_cut_points_of_an_open_gop_clip_decode_every_requested_frame() {
+    if !ready() {
+        sq_os::skip_test!("not checked: the ffmpeg tools or the FFmpeg shim are not ready here");
+    }
+    let sources = open_gop_sources();
+    if sources.is_empty() {
+        sq_os::skip_test!("not checked: no encoder for an open-GOP source");
+    }
+    let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut failures = Vec::new();
+    for (name, full) in &sources {
+        for n in 0..40 {
+            // Mostly just before a keyframe (every second): the cuts that start on a GOP whose leading frames lost their reference.
+            let start = (2 + next() % 12) as f64 - (next() % 120) as f64 / 1000.0;
+            let length = 1.0 + (next() % 6_000) as f64 / 1000.0;
+            let Some(clip) = stream_copy_cut(full, &format!("h1p-{name}-{n}.mp4"), start, length) else {
+                panic!(
+                    "cut h1p-{name}-{n} (-ss {start} -t {length}): the clip could not be made, so nothing was checked"
+                );
+            };
+            let demuxer = Arc::new(FFmpegDemuxer::open(&clip).unwrap());
+            let count = demuxer.index().count();
+            let dec = FFmpegVideoDecoder::new(Arc::clone(&demuxer), Id::from_u128(1), false, 0).unwrap();
+            // Ranges that begin in the head (the leading frames) or anywhere else.
+            let first = if next() % 2 == 0 { (next() as usize) % 8.min(count) } else { (next() as usize) % count };
+            let last = first + (next() as usize) % (count - first);
+            let range = first..=last;
+            match block_on(dec.decode(range.clone())) {
+                Ok(frames) if frames.len() == range.clone().count() => {}
+                Ok(frames) => {
+                    failures.push(format!("{name} -ss {start} -t {length} {range:?}: {} frames", frames.len()))
+                }
+                Err(e) => {
+                    let alone: Vec<_> = range.clone().filter(|i| block_on(dec.decode(*i..=*i)).is_err()).collect();
+                    let head: Vec<_> = (0..8.min(count))
+                        .map(|i| {
+                            let e = demuxer.index().entries()[i];
+                            (i, e.pts, e.duration, demuxer.index().reference_start_ordinal(i))
+                        })
+                        .collect();
+                    failures.push(format!(
+                        "{name} -ss {start} -t {length} {range:?} of {count}: {e}; alone failing {alone:?}; head {head:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// A clip whose last packets are damaged (the noise filter corrupts the last 12 packets), so FFmpeg cannot hand out the
+/// pictures of the tail: the way a stream copy that dropped the references of the last B-frames behaves.
+fn make_damaged_tail_clip(name: &str) -> Option<PathBuf> {
+    let whole = scratch(&format!("whole-{name}"));
+    let path = scratch(name);
+    let made = ffmpeg()
+        .args(["-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=128x96:rate=30:duration=4"])
+        .args(["-c:v", "mpeg4", "-bf", "2", "-g", "30", "-pix_fmt", "yuv420p"])
+        .arg(&whole)
+        .output()
+        .ok()?;
+    let damaged = made.status.success()
+        && ffmpeg()
+            .args(["-y", "-v", "error", "-i"])
+            .arg(&whole)
+            .args(["-c", "copy", "-bsf:v", "noise=amount='if(gte(n\\,108)\\,1\\,0)'"])
+            .arg(&path)
+            .output()
+            .ok()?
+            .status
+            .success();
+    (damaged && path.exists()).then_some(path)
+}
+
+#[test]
+fn frames_at_the_end_that_never_decode_show_the_last_good_picture() {
+    if !ready() {
+        sq_os::skip_test!("not checked: the ffmpeg tools or the FFmpeg shim are not ready here");
+    }
+    let Some(clip) = make_damaged_tail_clip("damaged-tail.mp4") else {
+        sq_os::skip_test!("not checked: let Some(clip) = make_damaged_tail_clip(damaged-tail.mp4)");
+    };
+    let demuxer = Arc::new(FFmpegDemuxer::open(&clip).unwrap());
+    let count = demuxer.index().count();
+    let dec = FFmpegVideoDecoder::new(Arc::clone(&demuxer), Id::from_u128(1), false, 0).unwrap();
+    // The last six frames after a seek (the export's read-ahead batch), the whole clip, and the last frame alone.
+    let bad: Vec<_> =
+        (0..count).filter_map(|i| block_on(dec.decode(i..=i)).err().map(|e| (i, e.to_string()))).collect();
+    assert!(bad.is_empty(), "single frames {bad:?}");
+    for range in [count - 6..=count - 1, 0..=count - 1, count - 1..=count - 1] {
+        let frames = block_on(dec.decode(range.clone())).unwrap_or_else(|e| panic!("FAILED {range:?} of {count}: {e}"));
+        assert_eq!(frames.len(), range.clone().count(), "{range:?}");
+        let times: Vec<_> = frames.iter().map(DecodedFrame::pts).collect();
+        let wanted: Vec<_> = range.map(|i| demuxer.index().entries()[i].pts).collect();
+        assert_eq!(times, wanted, "every frame sits in its own slot");
+    }
+}
+
+/// `SQ_EOF_FILE`: a real stream-copied camera cut. Every frame of its last 60 decodes alone and as one batch, and the demuxer's
+/// numbers are printed (`--nocapture`).
+#[test]
+fn a_real_stream_copied_cut_decodes_its_last_frames() {
+    let Some(clip) = std::env::var_os("SQ_EOF_FILE").map(PathBuf::from) else {
+        sq_os::skip_test!("not checked: let Some(clip) = std::env::var_os(SQ_EOF_FILE).map(PathBuf::from)");
+    };
+    let demuxer = Arc::new(FFmpegDemuxer::open(&clip).unwrap());
+    let count = demuxer.index().count();
+    let entries = demuxer.index().entries();
+    let zero: Vec<_> = (0..count).filter(|i| entries[*i].duration == sq_core_time::Time::ZERO).collect();
+    sq_os::errln!(
+        "count {count} packets {} zero-duration {} first {:?} last {:?}",
+        demuxer.packet_count(),
+        zero.len(),
+        zero.first(),
+        zero.last()
+    );
+    for (i, entry) in entries.iter().enumerate().take(count).skip(count.saturating_sub(40)) {
+        sq_os::errln!(
+            "idx {i} pts {:?} dur {:?} ref_start {}",
+            entry.pts,
+            entry.duration,
+            demuxer.index().reference_start_ordinal(i)
+        );
+    }
+    let dec = FFmpegVideoDecoder::new(Arc::clone(&demuxer), Id::from_u128(1), false, 0).unwrap();
+    let bad: Vec<_> = (count - 60..count)
+        .filter_map(|i| {
+            sq_os::errln!("decoding {i}");
+            let r = block_on(dec.decode(i..=i));
+            sq_os::errln!("decoded {i} ok={}", r.is_ok());
+            r.err().map(|e| (i, e.to_string()))
+        })
+        .collect();
+    assert!(bad.is_empty(), "single frames {bad:?}");
+    let range = count - 20..=count - 1;
+    let began = std::time::Instant::now();
+    let frames = block_on(dec.decode(range.clone())).unwrap_or_else(|e| panic!("FAILED {range:?} of {count}: {e}"));
+    sq_os::errln!("last 20 took {:?}", began.elapsed());
+    assert_eq!(frames.len(), range.count());
+    // The export's way: forward batches from the start (continuing decodes), through the last frame.
+    let began = std::time::Instant::now();
+    let mut next = 0;
+    while next < count {
+        let end = (next + 6).min(count) - 1;
+        block_on(dec.decode(next..=end)).unwrap_or_else(|e| panic!("FAILED forward {next}..={end} of {count}: {e}"));
+        next = end + 1;
+    }
+    sq_os::errln!("forward took {:?}", began.elapsed());
+}
+
+/// Same-cause search (B29): one missing head picture or one cut audio packet must not fail a whole derived job. A clip with
+/// audio, cut inside an open GOP by a stream copy: the audio decode and its waveform input (`mono_samples`), a proxy-style
+/// sequential decode of every frame in chunks, and single-frame thumbnails (first, middle, last, each on a fresh decoder).
+#[test]
+fn derived_jobs_survive_an_open_gop_cut_audio_proxy_thumbnails_waveform() {
+    if !ready() {
+        sq_os::skip_test!("not checked: the ffmpeg tools or the FFmpeg shim are not ready here");
+    }
+    let full = scratch("derived-full.mp4");
+    let made = ffmpeg()
+        .args(["-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=128x96:rate=30:duration=20"])
+        .args(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=20"])
+        .args([
+            "-pix_fmt",
+            "yuv420p",
+            "-c:v",
+            "libx264",
+            "-x264-params",
+            "bframes=2:keyint=30:open-gop=1",
+            "-c:a",
+            "aac",
+        ])
+        .arg(&full)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !made {
+        sq_os::skip_test!("not checked: no x264/aac encoder for the open-GOP source");
+    }
+    let mut failures = Vec::new();
+    let (cuts, mut checked) = ([(5.0, 8.0), (5.9, 7.9), (5.97, 8.0)], 0);
+    for (n, (start, length)) in cuts.into_iter().enumerate() {
+        let label = format!("-ss {start} -t {length}");
+        let Some(clip) = stream_copy_cut(&full, &format!("derived-{n}.mp4"), start, length) else {
+            panic!("cut derived-{n} ({label}): the clip could not be made, so nothing was checked");
+        };
+        checked += 1;
+        // Audio: the whole track opens and decodes, and the waveform input is about as long as the picture.
+        match FFmpegAudioSource::open(&clip, 48_000) {
+            Ok(src) if src.frame_count() > 0 => {}
+            Ok(_) => failures.push(format!("{label}: audio has no frames")),
+            Err(e) => failures.push(format!("{label}: audio open: {e}")),
+        }
+        match FFmpegAudioSource::mono_samples(&clip, 16_000) {
+            Ok(s) if s.len() as f64 > 16_000.0 * (length - 1.5) => {}
+            Ok(s) => failures.push(format!("{label}: waveform input only {} samples", s.len())),
+            Err(e) => failures.push(format!("{label}: waveform input: {e}")),
+        }
+        // Proxy: every frame in sequential chunks of 16, as a transcode reads them.
+        let demuxer = Arc::new(FFmpegDemuxer::open(&clip).unwrap());
+        let count = demuxer.index().count();
+        let dec = FFmpegVideoDecoder::new(Arc::clone(&demuxer), Id::from_u128(1), false, 0).unwrap();
+        for first in (0..count).step_by(16) {
+            let range = first..=(first + 15).min(count - 1);
+            if let Err(e) = block_on(dec.decode(range.clone())) {
+                failures.push(format!("{label}: proxy chunk {range:?} of {count}: {e}"));
+            }
+        }
+        // Thumbnails: one frame each on a fresh decoder.
+        for i in [0, count / 2, count - 1] {
+            let dec = FFmpegVideoDecoder::new(Arc::clone(&demuxer), Id::from_u128(1), false, 0).unwrap();
+            if let Err(e) = block_on(dec.decode(i..=i)) {
+                failures.push(format!("{label}: thumbnail {i} of {count}: {e}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+    assert_eq!(checked, cuts.len(), "every cut must be checked, none skipped");
+}
+
+/// check: B30-hold (software). Property over seeded random seeks on an oracle clip and the open-GOP cuts: a seek to frame N
+/// gives exactly the picture a decode from the start gives for N (the head hold never replaces a frame that decodes), and a
+/// decode from the start repeats a picture only before the first sync frame, where no picture is ever delivered.
+#[test]
+fn check_b30_hold_a_seek_to_any_frame_gives_that_frame_and_holds_only_where_nothing_decodes() {
+    if !ready() {
+        sq_os::skip_test!("not checked: the ffmpeg tools or the FFmpeg shim are not ready here");
+    }
+    let mut clips: Vec<(String, PathBuf)> = Vec::new();
+    clips.extend(make_clip("prop-h264.mp4", "libx264", "yuv420p").map(|p| ("h264".to_string(), p)));
+    for (name, full) in open_gop_sources() {
+        for (n, (start, length)) in [(5.0, 3.0), (5.3, 2.9), (5.97, 3.0)].into_iter().enumerate() {
+            let cut = format!("prop-{name}-{n}.mp4");
+            clips.extend(stream_copy_cut(&full, &cut, start, length).map(|p| (format!("{name} -ss {start}"), p)));
+        }
+    }
+    if clips.is_empty() {
+        sq_os::skip_test!("not checked: no encoder for the clips");
+    }
+    let mut seed = 0x2545_F491_4F6C_DD1D_u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed as usize
+    };
+    let mut failures = Vec::new();
+    for (label, clip) in &clips {
+        let (demuxer, dec) = open_decoder(clip, false);
+        let count = demuxer.index().count();
+        let whole: Vec<u32> = match block_on(dec.decode(0..=count - 1)) {
+            Ok(frames) if frames.len() == count => frames.iter().map(hash).collect(),
+            Ok(frames) => {
+                failures.push(format!("{label}: {} of {count} frames from the start", frames.len()));
+                continue;
+            }
+            Err(e) => {
+                failures.push(format!("{label}: from the start: {e}"));
+                continue;
+            }
+        };
+        let first_sync = demuxer.index().entries().iter().position(|e| e.is_sync).unwrap_or(0);
+        for i in first_sync..count - 1 {
+            if whole[i] == whole[i + 1] {
+                failures.push(format!("{label}: frame {i} from the start is a copy of frame {}", i + 1));
+            }
+        }
+        let (_, reused) = open_decoder(clip, false);
+        for n in 0..24 {
+            let target = if n % 2 == 0 { next() % 12.min(count) } else { next() % count };
+            let (_, fresh) = open_decoder(clip, false);
+            for (kind, d) in [("reused", &reused), ("fresh", &fresh)] {
+                match block_on(d.decode(target..=target)) {
+                    Ok(got) if got.len() == 1 && hash(&got[0]) == whole[target] => {}
+                    Ok(got) => failures.push(format!(
+                        "{label}: seek to {target} ({kind} decoder) gave {} frame(s), not the picture of frame {target}",
+                        got.len()
+                    )),
+                    Err(e) => failures.push(format!("{label}: seek to {target} ({kind} decoder): {e}")),
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }

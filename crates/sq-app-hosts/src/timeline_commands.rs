@@ -56,6 +56,10 @@ pub struct TimelineLinkState {
     /// The panel facts the menu rules read (Source clip, Project selection, edge, Controls clip), published by the root
     /// every frame (Swift `shell.panels` and `factProviders`).
     facts: ShellPanelFacts,
+    /// Texts are picked in an open timeline lane and the timeline has the focus: Edit > Delete means them.
+    pub(crate) lane_items_picked: bool,
+    /// Ripple Delete, which works from every panel, closes a selected gap or removes the texts picked in an open lane.
+    pub(crate) ripple_in_panel: bool,
     /// The selected timeline edges (Swift `timelinePanel.interaction.edgeSelection`, read by Quick Apply).
     edges: Option<sq_editor_session::EdgeSelection>,
     /// The Library's saved presets, which Quick Apply lists next to the effects (Swift `connectQuickApply`).
@@ -94,6 +98,14 @@ impl TimelineHooks {
 impl ShellHooks for TimelineHooks {
     fn media_clipboard(&self) -> Option<sq_editor_session::PasteContent> {
         self.0.borrow().media_clipboard.as_ref().map(crate::MediaClipboard::read)
+    }
+
+    fn media_clipboard_offer(&self) -> Option<sq_editor_session::PasteOffer> {
+        self.0.borrow().media_clipboard.as_ref().map(crate::MediaClipboard::offer)
+    }
+
+    fn media_clipboard_job(&self) -> Option<Box<dyn FnOnce() -> sq_editor_session::PasteContent + Send>> {
+        self.0.borrow().media_clipboard.as_ref().and_then(crate::MediaClipboard::job)
     }
 
     /// The Quick Apply palette (Option+Space): effects, transitions, presets, the supported menu commands and macros
@@ -167,6 +179,15 @@ impl ShellHooks for TimelineHooks {
         }
         if matches!(c, C::ToggleSafeAreas | C::ToggleOverlays) {
             self.0.borrow_mut().monitor_view.push(c);
+            return true;
+        }
+        // Texts picked in an open lane go alone (`TimelinePanel::delete_picked_items`); else Delete means the clips.
+        if matches!(c, C::Delete | C::RippleDelete) && self.0.borrow().lane_items_picked {
+            self.0.borrow_mut().queue.push(c);
+            return true;
+        }
+        if c == C::RippleDelete && self.0.borrow().ripple_in_panel {
+            self.0.borrow_mut().queue.push(c);
             return true;
         }
         if !is_view_command(&c) {
@@ -333,6 +354,7 @@ pub fn is_view_command(c: &C) -> bool {
             | C::TrimBackward5
             | C::TrimForward5
             | C::SaveAsTemplate
+            | C::Combine
             | C::CreateAnglesClip
             | C::ToggleAnimationZones
             | C::EditMarker
@@ -435,8 +457,6 @@ impl TimelineLinkState {
 
 /// Where a command runs: the panel in view, who has the keyboard focus.
 pub struct CommandScope {
-    /// The zoom commands go to the timeline (no monitor has the focus).
-    pub zooms: bool,
     /// The timeline (or nothing) has the focus.
     pub owns_delete: bool,
 }
@@ -451,7 +471,7 @@ pub fn run(
     defaults: &mut dyn SettingsStore,
 ) -> Option<String> {
     let line = panel
-        .run_view_command(c, session, scope.zooms, Some(host), scope.owns_delete, defaults)
+        .run_view_command(c, session, true, Some(host), scope.owns_delete || *c == C::RippleDelete, defaults)
         .or_else(|| panel.run_speed_command(c, session))?;
     (!line.is_empty()).then_some(line)
 }

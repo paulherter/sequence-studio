@@ -4,7 +4,6 @@
 
 use crate::export_host::{self, ExportSetup, ExportSnapshot, SharedSnapshot};
 use sq_app_shell::{A11yAction, AppEvent, AppHost, HostCx};
-use sq_core_edit::timeline_trim_mode::TrimPoint;
 use sq_draw::{A11y, Canvas, DrawTheme, InputEvent};
 use sq_draw_shell::{NoHooks, ShellCx, ShellEvent, ShellFlow, ShellHooks, ShellHost as DrawShell, ShellMenu};
 use sq_editor_session::{Change, EditorSession};
@@ -26,6 +25,8 @@ pub struct ShellHost {
     hooks: Box<dyn ShellHooks>,
     /// Menus built in `sync` (the only call that sees the session), installed by `layout`; `None` while the bar is up to date.
     menus: Option<Vec<ShellMenu>>,
+    /// The pointer drags something: the bar waits for the release (see [`ShellHost::note_pointer`]).
+    dragging: bool,
     pub(crate) deferred: Vec<ShellDeferred>,
     /// The project the export jobs read, refreshed by `sync`.
     snapshot: SharedSnapshot,
@@ -49,6 +50,7 @@ impl ShellHost {
             inner: shell,
             hooks: hooks.unwrap_or_else(|| Box::new(NoHooks)),
             menus: None,
+            dragging: false,
             deferred: Vec::new(),
             snapshot: SharedSnapshot::default(),
             start_spots: Vec::new(),
@@ -86,6 +88,11 @@ impl ShellHost {
     /// Pip on the start window needs a steady stream of frames (no input drives him).
     pub fn start_mascot_animating(&self) -> bool {
         self.inner.start_mascot_animating()
+    }
+
+    /// A Paste is waiting for its clipboard read: an idle window needs frames to take the result.
+    pub fn paste_waits(&self) -> bool {
+        self.inner.pending_paste_waits()
     }
 
     /// Whether the start window is up (it takes every event).
@@ -156,13 +163,6 @@ impl ShellHost {
         self.inner.menu_enabled(session, self.hooks.as_ref(), c)
     }
 
-    /// Opens Trim mode at an edit (a double-click on a clip edge) and stops playback.
-    pub fn enter_trim_mode(&mut self, cx: &mut HostCx, p: TrimPoint, pointer_before: bool) {
-        let measure = cx.measure();
-        let mut sc = ShellCx { session: cx.session, measure, ui: cx.ui, hooks: self.hooks.as_mut() };
-        self.inner.enter_trim_mode(&mut sc, p, pointer_before);
-    }
-
     /// The first-run Welcome Tour (`presentWelcomeOnce`): not while the start screen or a dialog is up, never in the
     /// screenshot harness (`SQ_SHARED_UI_SHOT`).
     fn present_welcome_once(&mut self, cx: &mut HostCx) {
@@ -203,9 +203,25 @@ pub fn route_shell(events: Vec<ShellEvent>, flows: Vec<ShellFlow>) -> (Vec<Shell
     (deferred, status)
 }
 
+impl ShellHost {
+    /// Every pointer event of the window. A drag edits the project on every step, and a new bar costs more than the rest
+    /// of the step (`shell_menu_cache.rs`), while nobody can open a menu with the button down: the bar waits for the release.
+    pub(crate) fn note_pointer(&mut self, e: &InputEvent) {
+        match e {
+            InputEvent::MouseDragged { .. } => self.dragging = true,
+            InputEvent::MouseDown { .. } | InputEvent::MouseUp { .. } | InputEvent::MouseMoved { .. } => {
+                self.dragging = false;
+            }
+            _ => {}
+        }
+    }
+}
+
 impl AppHost for ShellHost {
     fn sync(&mut self, session: &EditorSession) {
-        if let Some(menus) = self.inner.refresh_menus(session, self.hooks.as_ref()) {
+        if (!self.dragging || self.inner.menu_bar.open().is_some())
+            && let Some(menus) = self.inner.refresh_menus(session, self.hooks.as_ref())
+        {
             self.menus = Some(menus);
         }
         let project = session.project();
@@ -226,6 +242,12 @@ impl AppHost for ShellHost {
             None => self.inner.menu_bar.set_origin(self.inner.menu_bar.origin(), m),
         }
         self.inner.relayout_dialog(m);
+        let measure = cx.measure();
+        if self.inner.pending_paste_waits() {
+            let mut sc = ShellCx { session: cx.session, measure, ui: cx.ui, hooks: self.hooks.as_mut() };
+            self.inner.poll_paste(&mut sc);
+            self.route(cx); // a finished Paste started an import
+        }
         let measure = cx.measure();
         let sc = ShellCx { session: cx.session, measure, ui: cx.ui, hooks: self.hooks.as_mut() };
         self.start_spots = self.inner.a11y_start(&sc);

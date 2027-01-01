@@ -284,6 +284,8 @@ impl CommandSupport {
                 | EditorCommand::Ungroup
                 | EditorCommand::Bundle
                 | EditorCommand::Unbundle
+                | EditorCommand::Combine
+                | EditorCommand::Unnest
                 | EditorCommand::JoinCuts
                 | EditorCommand::MakeSubclip
                 | EditorCommand::EditOriginal

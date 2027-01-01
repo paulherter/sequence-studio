@@ -1,5 +1,6 @@
 //! Captions panel: the caption list, search, the Create Captions model and the caption presets.
 
+pub mod caption_frame;
 pub mod captions_tab_draw;
 pub mod generated_caption_presets;
 pub mod list_draw;

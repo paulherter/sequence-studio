@@ -4,7 +4,7 @@ use super::audio::AudioFeed;
 use super::hdr_stage::{to_p010, to_p010_f16};
 use super::pipeline::pump;
 use super::pixels::pixels_of;
-use crate::core::encoder_support::no_encoder_message;
+use crate::core::encoder_support::{answered, no_encoder_message, settle_encoder};
 use crate::core::{
     AudioSource, CancelToken, EncoderSpeed, ExportError, ExportSettings, FrameSource, HdrTransfer, LoudnessReport,
     VideoCodec, VideoProfile,
@@ -62,6 +62,9 @@ pub(super) fn write(
     cancel: &CancelToken,
     progress: &mut dyn FnMut(f64),
 ) -> Result<(Option<LoudnessReport>, String), ExportError> {
+    let mut settled = settings.clone();
+    settle_encoder(&mut settled, answered);
+    let settings = &settled;
     let v = &settings.video;
     if v.codec.is_pro_res() && !url.extension().is_some_and(|e| e.eq_ignore_ascii_case("mov")) {
         return Err(ExportError::WriterFailed("ProRes needs a .mov file".to_string()));
@@ -127,7 +130,7 @@ pub(super) fn write(
         cll: hdr.map(|h| h.content_light_level_data()).unwrap_or_default(),
         ..EncodeConfig::default()
     };
-    let _ = std::fs::remove_file(url);
+    let _ = std::fs::remove_file(url); // `url` is the staged file (core/staging.rs), never the one the user has
     let mut enc = Encoder::open(&cfg).map_err(|e| {
         let asked = matches!(v.codec, VideoCodec::H264 | VideoCodec::Hevc);
         if e.code == ENCODER_NOT_FOUND && asked {
@@ -181,6 +184,7 @@ pub(super) fn write(
         Ok(())
     })?;
     enc.finish().map_err(writer_error)?;
+    super::verify::check_video(url, total, fd)?;
     // The encoder is lossy: read the loudness and true peak back from the file.
     let report = report.map(|mut r| {
         r.verified = super::verify::measure_output_audio(url).ok().flatten();

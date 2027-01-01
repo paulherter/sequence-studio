@@ -40,7 +40,7 @@ pub struct TimelineHeaderHost {
 }
 
 /// The scope of a header button: zoom always targets the timeline, Delete is not a header button.
-const SCOPE: CommandScope = CommandScope { zooms: true, owns_delete: false };
+const SCOPE: CommandScope = CommandScope { owns_delete: false };
 
 impl TimelineHeaderHost {
     /// A host with the stored defaults of the tool strip.

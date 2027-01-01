@@ -416,9 +416,9 @@ mod tests {
 
     #[test]
     fn panel_binding_overlapping_global_import_is_noted() {
-        // Blade at Playhead (Timeline) and the Blade tool both on B.
-        let r = KeymapImport::build_default(&[cmd("BladeAtPlayhead", &["b"]), cmd("SelectToolBlade", &["b"])]);
-        assert_eq!(r.map.command_for(&plain('b'), Some(PanelID::Timeline)), Some(EditorCommand::AddEdit));
+        // Solo (Timeline) and the Blade tool both on B.
+        let r = KeymapImport::build_default(&[cmd("Solo", &["b"]), cmd("SelectToolBlade", &["b"])]);
+        assert_eq!(r.map.command_for(&plain('b'), Some(PanelID::Timeline)), Some(EditorCommand::Solo));
         assert_eq!(
             r.map.command_for(&plain('b'), Some(PanelID::ProgramMonitor)),
             Some(EditorCommand::Tool(EditorTool::Razor))

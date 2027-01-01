@@ -15,6 +15,37 @@ pub fn working_set_bytes() -> Option<u64> {
     (ok != 0).then_some(counters.WorkingSetSize as u64)
 }
 
+/// The system's low-memory notification (`CreateMemoryResourceNotification`): signalled while available physical memory is low.
+pub struct LowMemoryWatch(windows_sys::Win32::Foundation::HANDLE);
+
+// SAFETY: the handle is only passed to `QueryMemoryResourceNotification` and `CloseHandle`, both fine from any thread.
+unsafe impl Send for LowMemoryWatch {}
+
+impl LowMemoryWatch {
+    pub fn new() -> Option<LowMemoryWatch> {
+        use windows_sys::Win32::System::Memory::{CreateMemoryResourceNotification, LowMemoryResourceNotification};
+        // SAFETY: plain call with an enum value; a null handle means failure.
+        let h = unsafe { CreateMemoryResourceNotification(LowMemoryResourceNotification) };
+        (!h.is_null()).then_some(LowMemoryWatch(h))
+    }
+
+    /// Whether the system reports low memory right now.
+    pub fn is_low(&self) -> bool {
+        use windows_sys::Win32::System::Memory::QueryMemoryResourceNotification;
+        let mut state = 0;
+        // SAFETY: the handle is live (closed in `drop`), `state` is a valid out value.
+        let ok = unsafe { QueryMemoryResourceNotification(self.0, &mut state) };
+        ok != 0 && state != 0
+    }
+}
+
+impl Drop for LowMemoryWatch {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from `CreateMemoryResourceNotification` and is closed once.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

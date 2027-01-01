@@ -52,13 +52,21 @@ pub struct SessionEngine {
     /// Listening level, Dim, Solo and Mute for the output (`None` without an output).
     monitor: Arc<crate::meter_tap::MonitorControl>,
     shown_generation: u64,
+    /// The frame the window's picture holds (its position, whether it is exact): not the newest composite, which is
+    /// composed ahead for a later slot.
+    in_window: Option<(Time, bool)>,
     reported: Time,
+    /// The target of the last paused seek, which the engine may not have reached yet: `position` answers it so a redraw, a
+    /// step or an audio scrub started right after a seek works from where the seek went, not from the old frame.
+    pending_seek: std::cell::Cell<Option<Time>>,
     rate: PlaybackRate,
     /// The play range and loop the session set; the render thread owns the behavior.
     play_range: Option<TimeRange>,
     loops: bool,
     quality: DecodeScale,
     power_policy: sq_playback::engine::power_policy::PowerPolicy,
+    /// The frame cache budget the session chose (the engine gets 1/`cache_divisor` of it under memory pressure); 0 = none yet.
+    frame_cache_base: usize,
     sent_media: Vec<MediaRef>,
     /// Maps composites into display-ready textures on the GPU (`None` without a GPU: CPU pictures).
     display: Option<DisplayPath>,
@@ -97,6 +105,41 @@ pub(crate) fn bench_shown(engine: &dyn ProgramEngine) -> Option<Time> {
     Some(e.handle.latest_shown()?.position)
 }
 
+/// The newest shown composite's position and whether it holds the exact pictures of that frame (not a stand-in).
+pub(crate) fn bench_shown_exact(engine: &dyn ProgramEngine) -> Option<(Time, bool)> {
+    let e = engine.as_any().downcast_ref::<SessionEngine>()?;
+    let s = e.handle.latest_shown()?;
+    Some((s.position, s.exact))
+}
+
+/// The frame of the picture the window draws, for the logs of what a present showed.
+pub(crate) fn in_window(engine: &dyn ProgramEngine) -> Option<(Time, bool)> {
+    engine.as_any().downcast_ref::<SessionEngine>()?.in_window
+}
+
+/// Bytes in the engine's frame cache now (the bench's memory line).
+pub(crate) fn bench_cache_bytes(engine: &dyn ProgramEngine) -> Option<usize> {
+    let e = engine.as_any().downcast_ref::<SessionEngine>()?;
+    Some(e.handle.status().cache_bytes)
+}
+
+/// The newest shown composite read back to the CPU for `--bench-verify`: its position, the engine's own exact flag and the
+/// RGBA8 pixels (`None` while nothing is shown or when the readback fails).
+pub(crate) struct ShownPixels {
+    pub position: Time,
+    pub exact: bool,
+    pub size: (u32, u32),
+    pub rgba: Vec<u8>,
+}
+
+pub(crate) fn bench_shown_pixels(engine: &dyn ProgramEngine) -> Option<ShownPixels> {
+    let e = engine.as_any().downcast_ref::<SessionEngine>()?;
+    let shown = e.handle.latest_shown()?;
+    let frame = shown.frame.as_ref()?;
+    let rgba = e.gpu.as_ref()?.read_texture(frame.planes.first()?).ok()?;
+    Some(ShownPixels { position: shown.position, exact: shown.exact, size: frame.size, rgba })
+}
+
 /// Why a clip's sound is silent. A file that is gone is offline, like other missing media, not "unreadable".
 fn silent_sound_message(path: &std::path::Path, e: &MediaError) -> String {
     if path.exists() {
@@ -120,11 +163,37 @@ pub fn display_timing() -> Arc<sq_playback::engine::DisplayTiming> {
     Arc::clone(TIMING.get_or_init(Arc::default))
 }
 
-pub type WakeSlot = Arc<OnceLock<Arc<dyn Fn() + Send + Sync>>>;
+/// What an app and its engines share: the wake-up (filled once the window exists) and the app's own queue of audio
+/// status lines. `Deref`s to the wake cell, so `slot.get()` / `slot.set(..)` work on it.
+#[derive(Default)]
+pub struct WakeLink {
+    wake: OnceLock<Arc<dyn Fn() + Send + Sync>>,
+    /// The queue lines go to: its own until `connect_wake` swaps in the app's (one queue per app, shared by all its slots).
+    notices: std::sync::Mutex<sq_app_shell::NoticeQueue>,
+}
+
+impl std::ops::Deref for WakeLink {
+    type Target = OnceLock<Arc<dyn Fn() + Send + Sync>>;
+    fn deref(&self) -> &Self::Target {
+        &self.wake
+    }
+}
+
+pub type WakeSlot = Arc<WakeLink>;
 
 /// Lets the engines holding `slot` wake `app`'s window loop (a no-op post marks the frame dirty). A composite the engine
 /// published before the slot was filled found nobody to wake, so the loop is woken once now.
 pub fn connect_wake(slot: &WakeSlot, app: &sq_app_shell::Headless) {
+    app.with(|a| {
+        let app_queue = Arc::clone(&a.services_mut().audio_notices);
+        let mut own = slot.notices.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !Arc::ptr_eq(&own, &app_queue) {
+            // Lines posted before the window existed move over; later ones go straight to the app's queue.
+            let early = sq_app_hosts::audio_notice::take(&own);
+            app_queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(early);
+            *own = app_queue;
+        }
+    });
     if let Some(tx) = app.with(|a| a.sender())
         && slot
             .set(Arc::new({
@@ -157,8 +226,9 @@ fn audio_event_line(event: &OutputEvent) -> Option<String> {
 /// Writes an audio failure to the app log and shows it in the status bar.
 fn report_audio(line: &str, wake: &WakeSlot) {
     crate::applog::error(line);
-    eprintln!("{line}");
-    sq_app_hosts::audio_notice::post(line);
+    sq_os::errln!("{line}");
+    let queue = Arc::clone(&wake.notices.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    sq_app_hosts::audio_notice::post(&queue, line);
     if let Some(f) = wake.get() {
         f();
     }
@@ -239,6 +309,11 @@ pub fn engine(
         })));
     let mut deps = EngineDeps::new(crate::proxy::monitor_opener(opener), clock);
     deps.gpu = gpu.clone();
+    deps.idle_decoders = sq_playback::engine::memory_budget::MemoryBudget::current(
+        |k| std::env::var(k).ok(),
+        sq_platform::physical_memory().unwrap_or(16 << 30),
+    )
+    .idle_decoders();
     deps.display = Some(display_timing());
     deps.on_shown = Some(Arc::new(move || {
         if let Some(f) = wake.get() {
@@ -265,6 +340,8 @@ pub fn engine(
     deps.color =
         Some(Arc::new(LayerColorResolver::new(Some(Arc::new(luts)), Arc::new(move |id| lookup_media.info(id)))));
     let display = gpu.as_ref().and_then(|g| DisplayPath::new(Arc::clone(g)));
+    // The per-frame bench trace reads the ring fill through this probe (only called while `SQ_BENCH_CSV` is on).
+    sq_playback::engine::frame_trace::set_audio_probe(audio.as_ref().map(AudioOut::interval_fill_probe));
     Box::new(SessionEngine {
         display,
         handle: RenderEngine::spawn(deps),
@@ -278,12 +355,15 @@ pub fn engine(
         _meter_thread: meter_thread,
         monitor,
         shown_generation: 0,
+        in_window: None,
         reported: Time::ZERO,
+        pending_seek: std::cell::Cell::new(None),
         rate: PlaybackRate::ZERO,
         play_range: None,
         loops: false,
         quality: DecodeScale::Full,
         power_policy: sq_playback::engine::power_policy::PowerPolicy::NORMAL,
+        frame_cache_base: 0,
         sent_media: Vec::new(),
         perf_logged: std::env::var_os("SQ_PERF").map(|_| std::time::Instant::now()),
         shows_captions: true,
@@ -300,12 +380,6 @@ fn media_refs<'a>(media: &dyn SessionMediaResolving, timelines: impl Iterator<It
     ids.into_iter()
         .filter_map(|id| media.file_path(id).map(|p| MediaRef { id, path: p.to_string_lossy().into_owned() }))
         .collect()
-}
-
-/// True when the render thread published at most one composite more while a picture was read back (the ring holds
-/// `OUTPUT_RING` textures; one more may be in flight), so the texture read was not overwritten.
-fn read_is_safe(read: u64, newest: Option<u64>) -> bool {
-    newest.is_none_or(|n| n.saturating_sub(read) <= (sq_render::program::OUTPUT_RING as u64).saturating_sub(3))
 }
 
 /// The composite of `shown` read back to the CPU (`None` without a composite).
@@ -332,13 +406,32 @@ pub struct DisplayPath {
     textures: Option<(GpuTexture, GpuTexture)>,
 }
 
+/// The scope pictures are drawn by the shared `Scopes.scopeDraw` kernel on the app's GPU (the panel keeps the CPU drawing as
+/// the fallback when this returns `None`).
+fn install_scope_drawer(gpu: &Arc<Gpu>) {
+    use sq_draw::monitor::scope_graticule::ScopeKind;
+    use sq_render::gpu_effects::scope_passes::{ScopeDrawKind, ScopePasses};
+    let passes = ScopePasses::new(gpu);
+    sq_draw_monitor::install_gpu_drawer(Arc::new(move |kind, counts, width, height, gain| {
+        let k = match kind {
+            ScopeKind::Waveform => ScopeDrawKind::Waveform,
+            ScopeKind::Parade => ScopeDrawKind::Parade,
+            ScopeKind::Vectorscope => ScopeDrawKind::Vectorscope,
+            ScopeKind::Histogram => ScopeDrawKind::Histogram,
+        };
+        let pixels = passes.draw_image(counts, k, width as u32, height as u32, gain).ok()?;
+        (pixels.len() == width * height * 4).then_some(RgbaImage { width, height, pixels })
+    }));
+}
+
 impl DisplayPath {
     pub const PATH: &'static str = "GPU copy + GPU display gamma, sampled by the window (no readback)";
 
     pub fn new(gpu: Arc<Gpu>) -> Option<DisplayPath> {
         let gamma = sq_draw::display_gamma::GpuDisplayGamma::new(Arc::clone(&gpu))
-            .map_err(|e| eprintln!("display gamma pass: {e}"))
+            .map_err(|e| sq_os::errln!("display gamma pass: {e}"))
             .ok()?;
+        install_scope_drawer(&gpu);
         Some(DisplayPath { gpu, gamma, textures: None })
     }
 
@@ -362,7 +455,7 @@ impl DisplayPath {
         self.gpu.submit(cmds);
         let gamma = picture.view_choices().gamma().gamma();
         if let Err(e) = self.gamma.apply(source, &display, gamma) {
-            eprintln!("display gamma pass: {e}");
+            sq_os::errln!("display gamma pass: {e}");
             return Some(read_picture(&self.gpu, shown));
         }
         let gpu = Arc::clone(&self.gpu);
@@ -390,33 +483,30 @@ pub(crate) fn pump(
     picture: &MonitorPicture,
     shown_generation: &mut u64,
 ) -> Option<Arc<Shown>> {
-    // A read the render thread lapped is read again from the newest composite (its wake may already be spent).
-    for _ in 0..3 {
-        let shown = handle.latest_shown()?;
-        if shown.generation == *shown_generation {
-            return None;
-        }
-        let taken = match display.as_deref_mut() {
-            Some(display) => display.take(&shown, picture),
-            None => Some(gpu.and_then(|gpu| read_picture(gpu, &shown))),
-        };
-        // The compositor rotates its output textures: when the render thread got a whole ring ahead during the
-        // read (or the queued copy), the texture may hold a newer, half-drawn composite.
-        if read_is_safe(shown.generation, handle.latest_shown().map(|s| s.generation)) {
-            *shown_generation = shown.generation;
-            if let Some(image) = taken {
-                picture.set(image);
-            }
-            let reader = shown.linear.clone().zip(display.as_deref().map(|d| &d.gpu).or(gpu)).map(|(t, g)| {
-                let g = Arc::clone(g);
-                Arc::new(move || read_linear(&g, &t)) as sq_app_hosts::LinearReader
-            });
-            picture.set_linear(reader);
-            probe_applied(&shown);
-            return Some(shown);
-        }
+    let shown = handle.shown_for_slot(display_timing().next_slot())?;
+    if shown.generation == *shown_generation {
+        return None;
     }
-    None
+    // `shown` holds its composite's texture: the compositor never draws a newer one into it.
+    let taken = match display {
+        Some(ref mut display) => display.take(&shown, picture),
+        None => Some(gpu.and_then(|gpu| read_picture(gpu, &shown))),
+    };
+    *shown_generation = shown.generation;
+    if let Some(image) = taken {
+        picture.set(image);
+    }
+    let reader = shown.linear.clone().zip(display.map(|d| &d.gpu).or(gpu)).map(|(t, g)| {
+        let g = Arc::clone(g);
+        Arc::new(move || read_linear(&g, &t)) as sq_app_hosts::LinearReader
+    });
+    picture.set_linear(reader);
+    probe_applied(&shown);
+    if sq_core_time::frame_trace::enabled() {
+        let s = handle.status();
+        crate::frame_log::shown(shown.exact, s.skipped_frames, s.late_frames);
+    }
+    Some(shown)
 }
 
 /// What the window does with a new composite before it can draw it, for the engine benchmark: the app's display path,
@@ -465,6 +555,7 @@ impl SessionEngine {
         // A composite without a picture clears the monitor (an empty timeline, a clip still opening); only a real video picture
         // counts as the first one, or every first-picture check measures the black placeholder.
         if let Some(shown) = handed {
+            self.in_window = Some((shown.position, shown.exact));
             let real = shown.frame.is_some();
             sq_core_time::milestones::mark(if real {
                 "first picture handed to the monitor"
@@ -489,7 +580,13 @@ impl SessionEngine {
 impl ProgramEngine for SessionEngine {
     fn play_counts(&self) -> sq_editor_session::PlayCounts {
         let s = self.handle.status();
-        sq_editor_session::PlayCounts { shown: s.shown_frames, skipped: s.skipped_frames, late: s.late_frames, run: s.run, clock_running: s.clock_running }
+        sq_editor_session::PlayCounts {
+            shown: s.shown_frames,
+            skipped: s.skipped_frames,
+            late: s.late_frames,
+            run: s.run,
+            clock_running: s.clock_running,
+        }
     }
     fn set_timeline(&mut self, timeline: &Timeline, sequences: &BTreeMap<Id, Timeline>) {
         let refs = media_refs(self.media.as_ref(), std::iter::once(timeline).chain(sequences.values()));
@@ -560,12 +657,23 @@ impl ProgramEngine for SessionEngine {
         });
     }
 
+    fn set_proxy_playback_media(&mut self, ids: &std::collections::BTreeSet<Id>) {
+        self.handle.set_proxy_playback_media(ids.iter().copied().collect());
+    }
+
     fn proxies_changed(&mut self, ids: &std::collections::BTreeSet<Id>) {
         self.handle.proxies_changed(ids.iter().copied().collect());
     }
 
     fn position(&self) -> Time {
-        self.handle.status().position
+        let at = self.handle.status().position;
+        match self.pending_seek.get() {
+            Some(t) if t != at => t,
+            _ => {
+                self.pending_seek.set(None);
+                at
+            }
+        }
     }
 
     fn rate(&self) -> PlaybackRate {
@@ -583,17 +691,26 @@ impl ProgramEngine for SessionEngine {
         self.rate = rate;
         self.handle.play(rate);
         self.settle();
+        self.pending_seek.set(None);
     }
 
     fn pause(&mut self) {
         self.rate = PlaybackRate::ZERO;
         self.handle.pause();
         self.settle();
+        self.pending_seek.set(None);
     }
 
     fn seek(&mut self, t: Time) {
         self.handle.seek(t);
-        self.settle();
+        // A paused seek (scrub, click on the ruler) does not wait: the picture comes through the frame poll and the engine
+        // keeps only the newest queued seek. A jump while playing waits, so `position`/`rate` answer for it.
+        if self.rate() != PlaybackRate::ZERO {
+            self.settle();
+            self.pending_seek.set(None);
+        } else {
+            self.pending_seek.set(Some(t));
+        }
     }
 
     fn meter_reading(&self) -> Option<sq_editor_session::MeterReading> {
@@ -634,6 +751,7 @@ impl ProgramEngine for SessionEngine {
         let from = self.audio_scrubbing.then(|| self.position());
         self.handle.step(i32::try_from(frames).unwrap_or(0));
         self.settle();
+        self.pending_seek.set(None);
         if let (Some(from), Some(scrub)) = (from, &self.scrub) {
             scrub.step(from, self.position());
         }
@@ -651,6 +769,7 @@ impl ProgramEngine for SessionEngine {
             scrub.scrub(t, scrub_nanos());
         }
         self.handle.scrub(t);
+        self.pending_seek.set(None);
     }
 
     fn end_scrub(&mut self) {
@@ -669,6 +788,10 @@ impl ProgramEngine for SessionEngine {
         self.handle.set_quality(self.power_policy.viewer_scale(quality));
     }
 
+    fn set_view_size(&mut self, width: u32, height: u32) {
+        self.handle.set_view_size(width, height);
+    }
+
     fn power_policy(&self) -> sq_playback::engine::power_policy::PowerPolicy {
         self.power_policy
     }
@@ -678,9 +801,13 @@ impl ProgramEngine for SessionEngine {
         if policy == self.power_policy {
             return;
         }
+        let divisor_changed = policy.cache_divisor != self.power_policy.cache_divisor;
         self.power_policy = policy;
         self.handle.set_quality(policy.viewer_scale(self.quality));
         self.handle.set_prefetch_halved(policy.halves_prefetch);
+        if divisor_changed && self.frame_cache_base > 0 {
+            self.handle.set_frame_cache_bytes(self.frame_cache_base / policy.cache_divisor.max(1) as usize);
+        }
     }
 
     /// The app's frame pump calls this once per frame: the place to bring the newest picture over.
@@ -688,8 +815,8 @@ impl ProgramEngine for SessionEngine {
         self.pump_picture();
         if self.perf_logged.is_some_and(|t| t.elapsed().as_secs() >= 1) && !self.rate.is_paused() {
             self.perf_logged = Some(std::time::Instant::now());
-            eprintln!("engine: {:?}", self.handle.status());
-            eprintln!("engine: {:?}", self.handle.query(|e| e.stats().report()));
+            sq_os::errln!("engine: {:?}", self.handle.status());
+            sq_os::errln!("engine: {:?}", self.handle.query(|e| e.stats().report()));
         }
         let now = self.handle.status().position;
         (now != std::mem::replace(&mut self.reported, now)).then_some(now)
@@ -716,7 +843,8 @@ impl ProgramEngine for SessionEngine {
     }
 
     fn set_frame_cache_bytes(&mut self, bytes: usize) {
-        self.handle.set_frame_cache_bytes(bytes);
+        self.frame_cache_base = bytes;
+        self.handle.set_frame_cache_bytes(bytes / self.power_policy.cache_divisor.max(1) as usize);
     }
 
     fn play_range(&self) -> Option<TimeRange> {
@@ -749,7 +877,29 @@ mod tests {
         assert!(msg.contains("offline") && !msg.contains("unreadable"), "{msg}");
     }
 
-    use super::read_is_safe;
+    /// The program and the Source engine each have a slot (`add_root_with`); both connect to one app and a notice from
+    /// either reaches that app's queue, also one posted before its slot was connected.
+    #[test]
+    fn notices_from_both_engines_of_one_app_reach_the_app() {
+        use super::{WakeSlot, connect_wake, report_audio};
+        use sq_app_shell::{AppDeps, Headless};
+        use sq_runtime::{Clock, SystemClock};
+        use std::sync::Arc;
+        let deps = AppDeps::headless(Arc::new(SystemClock::new()) as Arc<dyn Clock>);
+        let (session, _) =
+            crate::untitled_session(&std::env::temp_dir().join(format!("sq-notices-{}", std::process::id())));
+        let app = Headless::new(session, deps, 800, 600);
+        let (program, source) = (WakeSlot::default(), WakeSlot::default());
+        report_audio("early", &source);
+        connect_wake(&program, &app);
+        connect_wake(&source, &app);
+        report_audio("program lost", &program);
+        report_audio("source lost", &source);
+        let queue = app.with(|a| Arc::clone(&a.services_mut().audio_notices)).expect("app");
+        let mut got = sq_app_hosts::audio_notice::take(&queue);
+        got.sort();
+        assert_eq!(got, ["early", "program lost", "source lost"]);
+    }
 
     /// The engine starts before the window exists: a composite it published while the wake slot was still empty reaches no
     /// one, so filling the slot wakes the loop once and the first turn takes the picture.
@@ -783,14 +933,6 @@ mod tests {
             2,
             "a second connect must not wake again (the slot is already filled)"
         );
-    }
-
-    #[test]
-    fn a_read_is_dropped_when_the_render_thread_lapped_the_ring() {
-        assert!(read_is_safe(5, Some(5)));
-        assert!(read_is_safe(5, Some(6)));
-        assert!(!read_is_safe(5, Some(7)));
-        assert!(read_is_safe(5, None));
     }
 }
 
@@ -867,6 +1009,28 @@ mod audio_event_tests {
     }
 
     #[test]
+    fn a_paused_seek_answers_its_target_at_once_and_a_redraw_lands_on_it() {
+        let media = Arc::new(MovingFile(std::sync::Mutex::new(PathBuf::from("/gone/a.mp4"))));
+        let mut engine =
+            engine(media as Arc<dyn SessionMediaResolving>, MonitorPicture::default(), WakeSlot::default());
+        let mut ids = sq_core_time::SequentialIds::default();
+        let mut track = Track::new(Id::from_u128(2), TrackKind::Video);
+        let range = sq_core_time::TimeRange::new(Time::ZERO, Time::seconds(4));
+        let clip = Clip::new(Id::from_u128(4), "a", Id::from_u128(3), TrackKind::Video, range, Time::ZERO);
+        assert!(track.insert(clip, &mut ids).is_ok());
+        let timeline =
+            Timeline::new(Id::from_u128(1), "T", sq_core_model::SequenceFormat::new(Time::new(1, 25)), vec![track]);
+        engine.set_timeline(&timeline, &BTreeMap::new());
+        engine.seek(Time::seconds(1));
+        engine.seek(Time::seconds(3));
+        assert_eq!(engine.position(), Time::seconds(3), "no stale read right after a seek that did not wait");
+        engine.redraw();
+        let Some(e) = engine.as_any().downcast_ref::<SessionEngine>() else { panic!("a SessionEngine") };
+        e.settle();
+        assert_eq!(e.handle.status().position, Time::seconds(3), "the redraw seeks to the newest target");
+    }
+
+    #[test]
     fn a_relink_sends_the_new_file_to_the_engine_without_a_timeline_push() {
         let media = Arc::new(MovingFile(std::sync::Mutex::new(PathBuf::from("/gone/a.mp4"))));
         let mut engine = engine(
@@ -915,7 +1079,7 @@ mod audio_event_tests {
     #[test]
     fn a_playing_tone_moves_the_position_with_the_wall_clock_and_the_meter() {
         if !sq_media_ffmpeg::shim::AVAILABLE {
-            return;
+            sq_os::skip_test!("not checked: the FFmpeg shim is not linked");
         }
         let dir = std::env::temp_dir().join(format!("sq-tone-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp folder");
@@ -956,7 +1120,7 @@ mod audio_event_tests {
     fn write_the_tone_project() {
         use sq_core_model::{MediaFingerprint, MediaRef, Project};
         let (Some(file), Some(wav)) = (std::env::var_os("SQ_TONE_PROJECT"), std::env::var_os("SQ_TONE_WAV")) else {
-            return;
+            return; // skip-ok: opt-in tool, not a check
         };
         let media = Id::from_u128(100);
         let reference = MediaRef::new(media, "tone", &wav.to_string_lossy(), MediaFingerprint::new(1));

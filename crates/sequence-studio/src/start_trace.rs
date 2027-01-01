@@ -30,6 +30,7 @@ fn since_begin() -> f64 {
 
 /// One line: `name` happened now.
 pub fn mark(name: &str) {
+    sq_os::trace::mark_dyn("start", name);
     if enabled() {
         applog::info(&format!("start trace +{:.0} ms: {name}", since_begin()));
     }
@@ -77,7 +78,7 @@ pub fn slow_turn(took: Duration, times: sq_app_shell::TurnTimes, hosts: &[(&'sta
         applog::info(&line);
     }
     if crate::latency_log::on() {
-        eprintln!("{line}");
+        sq_os::errln!("{line}");
     }
 }
 

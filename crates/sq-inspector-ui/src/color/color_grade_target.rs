@@ -2,7 +2,7 @@
 //! What the Color panel, the eyedropper and Auto work on, and which clip the panel grades.
 
 use super::color_clip_row::ColorClipRow;
-use sq_core_color::{ClipGradeExt, ClipGradeLinksExt, ProjectGradeLinksExt};
+use sq_core_color::{ClipGradeExt, ProjectGradeLinksExt};
 use sq_core_edit::color_grade_targets::{ClipGradeTargetsExt, ProjectGradeTargetsExt, TimelineGradeTargetsExt};
 use sq_core_effects::adjustment_clip::ClipAdjustmentExt;
 use sq_core_model::{Clip, Project, Timeline, TrackKind};
@@ -248,7 +248,7 @@ impl ColorSourceListItem {
         for (_, _, c) in cuts {
             if let Some(&i) = index.get(&c.media) {
                 out[i].clips.push(c.id);
-                if !c.color_grade_effects().is_empty() {
+                if c.has_color_grade() {
                     out[i].graded = true;
                 }
                 if Self::grade_text_of(c) != out[i].grade_text {
@@ -266,7 +266,7 @@ impl ColorSourceListItem {
                 media: c.media,
                 name: file.unwrap_or_else(|| c.name.clone()),
                 clips: vec![c.id],
-                graded: !c.color_grade_effects().is_empty(),
+                graded: c.has_color_grade(),
                 is_adjustment: c.is_adjustment(),
                 grade_text: Self::grade_text_of(c),
             });
@@ -275,7 +275,7 @@ impl ColorSourceListItem {
     }
 
     pub(crate) fn grade_text_of(c: &Clip) -> String {
-        ColorClipRow::grade_text(!c.color_grade_effects().is_empty(), c.color_graph().as_ref()).to_string()
+        ColorClipRow::grade_text_active(c.has_color_grade(), c.color_graph_is_active()).to_string()
     }
 
     /// The cut a pick of this row grades: `picked` when it is one of them, else the first cut that is "Linked" (its grade
@@ -285,6 +285,38 @@ impl ColorSourceListItem {
             return p;
         }
         self.clips.iter().copied().find(|c| project.is_grade_linked_to_source(*c)).unwrap_or(self.clips[0])
+    }
+}
+
+/// The Clips list, rebuilt only when the project changed (`Change::PROJECT` version), the active sequence switched or a
+/// different project object is shown. The Color page asks for it several times per frame; building it walks every clip.
+#[derive(Default)]
+pub struct ColorSourceListCache {
+    key: Option<(u64, Option<Id>)>,
+    items: std::rc::Rc<Vec<ColorSourceListItem>>,
+    /// Leave the adjustment layers out (the Clips strip shows picture sources only).
+    tiles_only: bool,
+    /// How often the list was built (tests).
+    pub builds: u32,
+}
+
+impl ColorSourceListCache {
+    pub fn new(tiles_only: bool) -> Self {
+        ColorSourceListCache { tiles_only, ..Default::default() }
+    }
+
+    pub fn items(&mut self, session: &sq_editor_session::EditorSession) -> std::rc::Rc<Vec<ColorSourceListItem>> {
+        let key = (session.version(sq_editor_session::Change::PROJECT), session.active_timeline().map(|t| t.id));
+        if self.key != Some(key) {
+            let mut v = ColorSourceListItem::items(session.active_timeline(), Some(session.project()));
+            if self.tiles_only {
+                v.retain(|i| !i.is_adjustment);
+            }
+            self.items = std::rc::Rc::new(v);
+            self.key = Some(key);
+            self.builds += 1;
+        }
+        std::rc::Rc::clone(&self.items)
     }
 }
 
@@ -300,29 +332,8 @@ impl ColorGradeOutline {
             ColorTargetResolution::Clip(id) => {
                 let mut out = BTreeSet::from([*id]);
                 out.extend(project.grade_link_members(*id));
-                if project.is_grade_linked_to_source(*id) {
-                    let media = project
-                        .timelines
-                        .iter()
-                        .flat_map(|t| t.tracks.iter())
-                        .flat_map(|tr| tr.clips())
-                        .find(|c| c.id == *id)
-                        .map(|c| c.media);
-                    if let Some(media) = media {
-                        for t in project.timelines.iter() {
-                            for tr in t.tracks.iter() {
-                                for c in tr.clips() {
-                                    if c.media == media
-                                        && c.is_source_gradeable()
-                                        && project.is_grade_linked_to_source(c.id)
-                                    {
-                                        out.insert(c.id);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                // Uses of a source share its grade before the first edit writes the link.
+                out.extend(project.clips_linked_to_source_of(*id));
                 out
             }
         }
@@ -332,6 +343,26 @@ impl ColorGradeOutline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_list_is_rebuilt_only_when_the_project_changes() {
+        let project = Project::new(Id::from_u128(1), "P", Vec::new(), Vec::new());
+        let mut session = sq_editor_session::EditorSession::new(
+            project,
+            sq_editor_session::SessionDeps::headless(std::env::temp_dir().join("sq-color-list-cache-tests")),
+        );
+        let mut cache = ColorSourceListCache::new(false);
+        for _ in 0..50 {
+            cache.items(&session);
+        }
+        assert_eq!(cache.builds, 1, "50 draws of an unchanged project build the list once");
+        session.notify(sq_editor_session::Change::PLAYHEAD);
+        cache.items(&session);
+        assert_eq!(cache.builds, 1, "playhead moves do not rebuild it");
+        session.notify(sq_editor_session::Change::PROJECT);
+        cache.items(&session);
+        assert_eq!(cache.builds, 2, "a project change rebuilds it");
+    }
 
     #[test]
     fn no_timeline_asks_to_open_a_sequence() {
@@ -368,6 +399,30 @@ mod tests {
         s.selection_changed(&BTreeSet::new(), None);
         assert_eq!(s.pick(), Some(Id::from_u128(1)));
         assert_eq!(s.notice(), None);
+    }
+
+    /// A click on a clip asks for this on the main thread, also on the Edit page. Every clip looked through the whole project
+    /// again: 2,220 clips held the window for 1.4 s.
+    #[test]
+    fn the_outline_of_a_clip_in_a_long_project_takes_one_look_through_it() {
+        use sq_core_model::{SequenceFormat, Track, TrackKind};
+        use sq_core_time::{IdSource as _, SequentialIds, Time, TimeRange};
+        let mut ids = SequentialIds::default();
+        let media = ids.next_id();
+        let clips: Vec<Clip> = (0..6000)
+            .map(|n| {
+                let source = TimeRange::new(Time::ZERO, Time::new(1, 1));
+                Clip::new(ids.next_id(), "c", media, TrackKind::Video, source, Time::new(n, 1))
+            })
+            .collect();
+        let first = clips[0].id;
+        let mut track = Track::new(ids.next_id(), TrackKind::Video);
+        track.set_clips(clips);
+        let timeline = Timeline::new(ids.next_id(), "T", SequenceFormat::new(Time::new(1, 25)), vec![track]);
+        let project = Project::new(ids.next_id(), "P", Vec::new(), vec![timeline]);
+        let t = std::time::Instant::now();
+        assert_eq!(ColorGradeOutline::clips(&ColorTargetResolution::Clip(first), &project).len(), 6000);
+        assert!(t.elapsed() < std::time::Duration::from_secs(1), "took {:?}", t.elapsed());
     }
 
     #[test]

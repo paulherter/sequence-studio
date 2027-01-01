@@ -9,6 +9,7 @@ use sq_core_model::{
 use sq_core_time::{Id, IdSource, Time, TimeRange};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use crate::timeline_landing::{land, sort_out};
 use crate::timeline_range_edits::TimelineRangeEditsExt as _;
 
 const KINDS: [TrackKind; 2] = [TrackKind::Video, TrackKind::Audio];
@@ -316,16 +317,16 @@ impl TimelineClipboardExt for Timeline {
             edited.insert(&placements, t, ids)?; // `insert` keeps the relative offsets
             *self = edited;
         } else {
-            let mut relinks: BTreeMap<Id, Id> = BTreeMap::new();
-            for p in &placements {
-                let i = work.tracks.iter().position(|x| x.id == p.1).ok_or(EditError::ClipNotFound)?;
+            let mut pasted: Vec<(Clip, usize)> = Vec::with_capacity(placements.len());
+            for (c, track) in &placements {
+                let i = work.tracks.iter().position(|x| x.id == *track).ok_or(EditError::ClipNotFound)?;
                 if work.tracks[i].is_locked {
                     return Err(EditError::TrackLocked);
                 }
-                let mut c = p.0.clone();
-                c.start = t + p.0.start;
-                work.tracks[i].overwrite_relinking(c, &mut relinks, ids)?;
+                pasted.push((Clip { start: t + c.start, ..c.clone() }, i));
             }
+            let (leads, along) = sort_out(pasted);
+            land(&mut work.tracks, leads, along, ids)?;
             clear_main_track_attachments(&mut work.tracks);
             self.tracks = work.tracks;
         }
@@ -482,13 +483,10 @@ impl TimelineClipboardExt for Timeline {
         for m in &group {
             work[m.track].remove(m.clip.id);
         }
-        let mut relinks: BTreeMap<Id, Id> = BTreeMap::new();
         group.sort_by_key(|m| m.clip.start);
-        for m in &group {
-            let mut c = m.clip.clone();
-            c.start += d;
-            work[m.track].overwrite_relinking(c, &mut relinks, ids)?;
-        }
+        let moved = group.into_iter().map(|m| (Clip { start: m.clip.start + d, ..m.clip }, m.track)).collect();
+        let (leads, along) = sort_out(moved);
+        land(&mut work, leads, along, ids)?;
         self.tracks = work;
         Ok(d)
     }

@@ -19,7 +19,9 @@ fn solid(w: usize, h: usize, v: f32) -> Image {
 
 #[test]
 fn scopes_count_every_pixel_of_a_flat_gray_picture() -> R {
-    let Some(gpu) = gpu() else { return Ok(()) };
+    let Some(gpu) = gpu() else {
+        sq_os::skip_test_ok!("no GPU adapter");
+    };
     let (w, h, v) = (64usize, 32usize, 0.18f32);
     let layout = ScopeLayout::default();
     let passes = ScopePasses::new(&gpu);
@@ -64,7 +66,9 @@ fn scopes_count_every_pixel_of_a_flat_gray_picture() -> R {
 
 #[test]
 fn an_empty_look_passes_the_picture_and_scanlines_darken_rows() -> R {
-    let Some(gpu) = gpu() else { return Ok(()) };
+    let Some(gpu) = gpu() else {
+        sq_os::skip_test_ok!("no GPU adapter");
+    };
     let img = video_image(32, 32, |x, y| ((x * 7) as u8, (y * 7) as u8, 128));
     let passes = LookPasses::new(&gpu);
     let src = upload(&gpu, &img);
@@ -101,7 +105,9 @@ fn look_uniforms_carry_each_effect_in_its_row() {
 
 #[test]
 fn anti_flicker_matches_the_column_reference() -> R {
-    let Some(gpu) = gpu() else { return Ok(()) };
+    let Some(gpu) = gpu() else {
+        sq_os::skip_test_ok!("no GPU adapter");
+    };
     let rows = 16usize;
     let column: Vec<f32> = (0..rows).map(|y| if y % 3 == 0 { 0.9 } else { 0.1 + 0.02 * y as f32 }).collect();
     let img = Image::from_fn(4, rows, |_, y| Float4::new(column[y], column[y] * 0.5, 0.25, 1.0));
@@ -128,7 +134,9 @@ fn anti_flicker_matches_the_column_reference() -> R {
 
 #[test]
 fn mask_scope_takes_the_post_image_inside_the_mask_and_the_pre_image_outside() -> R {
-    let Some(gpu) = gpu() else { return Ok(()) };
+    let Some(gpu) = gpu() else {
+        sq_os::skip_test_ok!("no GPU adapter");
+    };
     let (w, h) = (32usize, 32usize);
     let (pre, post) = (upload(&gpu, &solid(w, h, 0.2)), upload(&gpu, &solid(w, h, 0.8)));
     let square = MaskShape::new(vec![

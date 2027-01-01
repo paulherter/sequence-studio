@@ -21,6 +21,11 @@ pub trait FrameSource: Send {
     fn frame_duration(&self) -> Time;
     /// Frame `index`, rendered on demand.
     fn frame(&mut self, index: usize) -> Result<ExportFrame, ExportError>;
+    /// Finishes what the frames still need (a missing analysis of an effect) before the first one is asked for. An error
+    /// ends the export before a file exists. `progress` (0...1) is called only when there is work to do.
+    fn prepare(&mut self, _cancel: &CancelToken, _progress: &mut dyn FnMut(f64)) -> Result<(), ExportError> {
+        Ok(())
+    }
 }
 
 /// A frame source that can be split into independent sources over sub-ranges of its frames: each segment renders and

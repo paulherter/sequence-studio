@@ -364,6 +364,7 @@ impl ShellHost {
     /// Sequence > Add Title (Ctrl+T): the title lines at the playhead.
     pub fn add_title(&mut self, cx: &mut ShellCx) {
         cx.session.stop_playback();
+        self.title_to_type = Some(None);
         let env = &self.flow_env;
         let Some(store) = env.services.look_store() else {
             self.flash(crate::shell_platform_text::ShellPlatformText::not_available());
@@ -378,7 +379,9 @@ impl ShellHost {
         }
         let at = cx.session.playhead();
         cx.session.seek(at);
-        self.flash("Title added. Double-click a line to type.");
+        let made = cx.session.graphic_layer_selection().and_then(|g| Some((g.clip, g.layers.first().copied()?)));
+        self.title_to_type = Some(made);
+        self.flash("Title added.");
     }
 
     /// Apply Video / Audio Transition and Apply Default Transitions to Selection, at the timeline's selected edits.

@@ -140,7 +140,7 @@ impl AudioClockHandle {
         self.clock.now()
     }
 
-    /// Running, but no audio was consumed for 250 ms (2 s while priming): the engine should fall back to the host clock.
+    /// Running, but no audio was consumed for 250 ms (5 s while priming): the engine should fall back to the host clock.
     pub fn stalled(&self) -> bool {
         self.clock.sample().1
     }
@@ -263,6 +263,12 @@ impl AudioOut {
         self.player.latency()
     }
 
+    /// A probe for the per-frame bench trace: the smallest ring fill (frames) since its last call (`None` when idle).
+    pub fn interval_fill_probe(&self) -> Arc<dyn Fn() -> Option<u64> + Send + Sync> {
+        let player = Arc::clone(&self.player);
+        Arc::new(move || player.take_interval_min_fill())
+    }
+
     pub fn stats(&self) -> OutputStats {
         self.player.stats(self.ring_frames)
     }
@@ -284,8 +290,7 @@ impl Drop for AudioOut {
         if let Some(d) = self.device.take() {
             let _ = d.join();
         }
-        if let Some(m) = self.mixer.take() {
-            let _ = m.join();
-        }
+        // The mixer reads the sound files itself: one on a sleeping disk must not hold Quit.
+        sq_os::thread::join_within(self.mixer.take(), sq_os::thread::QUIT_PATIENCE);
     }
 }

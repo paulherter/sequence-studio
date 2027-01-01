@@ -13,7 +13,7 @@ use sq_media::demuxing::{BoxFuture, DemuxedFormat, DemuxedSample, Demuxing};
 use sq_media::media_error::MediaError;
 use sq_media::media_opener::{MediaOpener, OpenedMedia};
 use sq_media::sample_index::{Entry, SampleIndex};
-use sq_media::video_decoding::{DecodedFrame, VideoDecoding};
+use sq_media::video_decoding::{DecodedFrame, FrameSink, StopCheck, VideoDecoding};
 use sq_render::program::CpuPlanes;
 use std::collections::HashMap;
 use std::ops::RangeInclusive;
@@ -26,6 +26,21 @@ pub const FPS: i64 = 25;
 pub const PIXELS: usize = 16;
 /// Bytes of one fake NV12 picture.
 pub const PICTURE_BYTES: usize = PIXELS * PIXELS * 3 / 2;
+
+/// The text a settle or wait timeout fails with: `what` and `state`, after the stacks of every thread went to stderr (and to
+/// `SQ_HANG_DUMP_DIR/hang-<pid>-<what>.txt` when that is set). A hang anywhere in the engine then shows which thread waits
+/// on which lock, channel or system call. Never asks the render thread (`handle.query`): it may be the blocked one.
+pub fn hang_report(what: &str, state: &dyn std::fmt::Debug) -> String {
+    let stacks = sq_os::stacks::all_thread_stacks();
+    sq_os::errln!("timed out waiting for {what}: {state:?}\nall thread stacks:\n{stacks}");
+    if let Some(dir) = std::env::var_os("SQ_HANG_DUMP_DIR") {
+        let name: String = what.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+        let file = Path::new(&dir).join(format!("hang-{}-{name}.txt", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(file, format!("timed out waiting for {what}: {state:?}\n{stacks}"));
+    }
+    format!("timed out waiting for {what}: {state:?}")
+}
 
 pub fn id(n: u128) -> Id {
     Id::from_u128(n)
@@ -55,6 +70,17 @@ pub struct FileLog {
     pub opens: AtomicUsize,
     /// The decoder answers every request with no picture at all (a decoder that is stuck or has nothing new to give).
     pub silent: AtomicBool,
+    /// The decoder takes `delay` per picture, hands each over as it is done and honors the stop check (a real decoder).
+    pub streaming: AtomicBool,
+    /// Pictures decoded in streaming mode (the work a stop saves).
+    pub streamed: AtomicUsize,
+    /// The decoder has a scrub preview mode (a software decoder that skips its loop filter): set before the file opens.
+    pub previews: AtomicBool,
+    /// Milliseconds an open of this file takes (a proxy on a slow disk); read at every open.
+    pub open_ms: AtomicUsize,
+    /// The preview mode is on (the engine's `set_preview`). A decode reads it once at its start and stamps every picture
+    /// of that call with it, like a real decoder that is in the middle of a GOP when the mode changes.
+    pub preview_on: AtomicBool,
 }
 
 impl FileLog {
@@ -70,6 +96,24 @@ struct FakeDecoder {
     log: Arc<FileLog>,
 }
 
+impl FakeDecoder {
+    fn picture(&self, i: usize) -> DecodedFrame {
+        // The whole luma plane holds the index (a composite of two frames differs).
+        let mut bytes = vec![128u8; PICTURE_BYTES];
+        bytes[..PIXELS * PIXELS].fill(u8::try_from(i % 256).unwrap_or(0));
+        let pts = Time::new(i as i64, FPS);
+        let frame = SQFrame::new(
+            PIXELS,
+            PIXELS,
+            SQFramePixelFormat::Nv12,
+            SQFrameColorSpace::Rec709,
+            pts,
+            Arc::new(CpuPlanes { bytes: bytes.into() }),
+        );
+        DecodedFrame::new(self.media, Time::new(1, FPS), frame)
+    }
+}
+
 impl VideoDecoding for FakeDecoder {
     fn info(&self) -> &VideoTrackInfo {
         &self.info
@@ -79,28 +123,42 @@ impl VideoDecoding for FakeDecoder {
     }
     fn decode(&self, range: RangeInclusive<usize>) -> BoxFuture<'_, Result<Vec<DecodedFrame>, MediaError>> {
         Box::pin(async move {
+            let preview = self.log.preview_on.load(Ordering::SeqCst);
             self.log.ranges.lock().unwrap_or_else(PoisonError::into_inner).push((*range.start(), *range.end()));
             std::thread::sleep(self.delay);
             if self.log.silent.load(Ordering::SeqCst) {
                 return Ok(Vec::new());
             }
-            Ok(range
-                .map(|i| {
-                    // The whole luma plane holds the index (a composite of two frames differs).
-                    let mut bytes = vec![128u8; PICTURE_BYTES];
-                    bytes[..PIXELS * PIXELS].fill(u8::try_from(i % 256).unwrap_or(0));
-                    let pts = Time::new(i as i64, FPS);
-                    let frame = SQFrame::new(
-                        PIXELS,
-                        PIXELS,
-                        SQFramePixelFormat::Nv12,
-                        SQFrameColorSpace::Rec709,
-                        pts,
-                        Arc::new(CpuPlanes { bytes: bytes.into() }),
-                    );
-                    DecodedFrame::new(self.media, Time::new(1, FPS), frame)
-                })
-                .collect())
+            let stamp = |mut f: DecodedFrame| {
+                if preview {
+                    f.frame = f.frame.with_quality(sq_frame::sqframe::DecodeQuality::Preview);
+                }
+                f
+            };
+            Ok(range.map(|i| stamp(self.picture(i))).collect())
+        })
+    }
+    fn decode_until(
+        &self,
+        range: RangeInclusive<usize>,
+        needed_from: Option<usize>,
+        deliver: FrameSink,
+        stop: StopCheck,
+    ) -> BoxFuture<'_, Result<Vec<DecodedFrame>, MediaError>> {
+        if !self.log.streaming.load(Ordering::SeqCst) {
+            return self.decode_needed_from(range, needed_from, deliver);
+        }
+        Box::pin(async move {
+            self.log.ranges.lock().unwrap_or_else(PoisonError::into_inner).push((*range.start(), *range.end()));
+            for i in range {
+                if stop() {
+                    break;
+                }
+                std::thread::sleep(self.delay);
+                self.log.streamed.fetch_add(1, Ordering::SeqCst);
+                deliver(self.picture(i));
+            }
+            Ok(Vec::new())
         })
     }
     fn invalidate(&self) {}
@@ -148,10 +206,24 @@ impl FakeOpener {
 }
 
 impl FakeOpener {
+    /// A file whose decoder takes `delay` per picture, delivers each as it is done and stops between pictures.
+    pub fn add_streaming(&self, path: &str, frames: i64, delay: Duration) -> Arc<FileLog> {
+        let log = self.add(path, frames, delay);
+        log.streaming.store(true, Ordering::SeqCst);
+        log
+    }
+
     /// A file whose decoder never delivers a picture (every decode answers with none, and no error).
     pub fn add_silent(&self, path: &str, frames: i64) -> Arc<FileLog> {
         let log = self.add(path, frames, Duration::ZERO);
         log.silent.store(true, Ordering::SeqCst);
+        log
+    }
+
+    /// A file whose decoder has a scrub preview mode: pictures of a decode that started in it are stamped `Preview`.
+    pub fn add_previewing(&self, path: &str, frames: i64, delay: Duration) -> Arc<FileLog> {
+        let log = self.add(path, frames, delay);
+        log.previews.store(true, Ordering::SeqCst);
         log
     }
 
@@ -175,6 +247,7 @@ impl FakeOpener {
         let (frames, delay, log) =
             files.lock().unwrap_or_else(PoisonError::into_inner).get(&key).cloned().ok_or(MediaError::Unreadable)?;
         log.opens.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(log.open_ms.load(Ordering::SeqCst) as u64));
         let entries = (0..frames)
             .map(|i| Entry {
                 pts: Time::new(i, FPS),
@@ -190,10 +263,12 @@ impl FakeOpener {
                 index: SampleIndex::new(entries),
                 format: DemuxedFormat::new("fake", PIXELS as i64, PIXELS as i64, Vec::new()),
             }),
-            decoder: Arc::new(FakeDecoder { info: info.clone(), media, delay, log }),
+            decoder: Arc::new(FakeDecoder { info: info.clone(), media, delay, log: Arc::clone(&log) }),
             info,
             label: "16x16 fake".into(),
-            set_preview: None,
+            set_preview: log.previews.load(Ordering::SeqCst).then(|| {
+                Arc::new(move |on| log.preview_on.store(on, Ordering::SeqCst)) as Arc<dyn Fn(bool) + Send + Sync>
+            }),
             full_range: false,
         })
     }
@@ -279,15 +354,7 @@ impl Rig {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        let state = self.handle.query(|e| {
-            format!(
-                "position {:?} wanted {:?} cache {} err {:?}",
-                e.position(),
-                e.wanted_keys(),
-                e.cache_len(),
-                e.last_error()
-            )
-        });
-        panic!("timed out waiting for {what}: {state:?}");
+        // The status is shared state: no question to the render thread here, it may be the one that hangs.
+        panic!("{}", hang_report(what, &self.handle.status()));
     }
 }

@@ -92,6 +92,8 @@ struct Shared {
     inflight: AtomicUsize,
     errors: AtomicUsize,
     last_status: AtomicI32,
+    /// The lowest tag (decode ordinal) of a sample the hardware answered a status for; `usize::MAX` when none.
+    first_failed: AtomicUsize,
 }
 
 unsafe extern "C-unwind" fn on_frame(
@@ -118,6 +120,8 @@ unsafe extern "C-unwind" fn on_frame(
         }
         _ => {
             shared.last_status.store(if rc == 0 { -1 } else { rc }, Ordering::Relaxed);
+            // Before the count: a reader that sees the count sees the tag.
+            shared.first_failed.fetch_min(source as usize, Ordering::Relaxed);
             shared.errors.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -176,7 +180,14 @@ impl Session {
         };
         let attrs =
             CFDictionary::<CFString, CFType>::from_slices(&[kp, ki, km], &[&**pixel, &**empty, CFBoolean::new(true)]);
-        let hw_key = CFString::from_static_str("RequireHardwareAcceleratedVideoDecoder");
+        // `SQ_VT_ALLOW_SW=1` (A/B, default off; not compiled for macOS on Linux): "Enable" instead of "Require", so a stream
+        // the hardware refuses stays in VideoToolbox (software path, IOSurface output) instead of falling to FFmpeg.
+        let allow_sw = std::env::var("SQ_VT_ALLOW_SW").is_ok_and(|v| v == "1");
+        let hw_key = CFString::from_static_str(if allow_sw {
+            "EnableHardwareAcceleratedVideoDecoder"
+        } else {
+            "RequireHardwareAcceleratedVideoDecoder"
+        });
         let spec = CFDictionary::<CFString, CFType>::from_slices(&[&*hw_key], &[CFBoolean::new(true)]);
 
         let shared = Box::new(Shared {
@@ -185,6 +196,7 @@ impl Session {
             inflight: AtomicUsize::new(0),
             errors: AtomicUsize::new(0),
             last_status: AtomicI32::new(0),
+            first_failed: AtomicUsize::new(usize::MAX),
         });
         let record = VTDecompressionOutputCallbackRecord {
             decompressionOutputCallback: Some(on_frame),
@@ -216,6 +228,16 @@ impl Session {
     /// Frames the hardware failed to decode since the session was created, and the last status.
     pub fn failures(&self) -> (usize, i32) {
         (self.shared.errors.load(Ordering::Relaxed), self.shared.last_status.load(Ordering::Relaxed))
+    }
+
+    /// The tag of the earliest sample (in decode order) the hardware failed on since the session was created.
+    pub fn first_failed_tag(&self) -> Option<usize> {
+        Some(self.shared.first_failed.load(Ordering::Relaxed)).filter(|&t| t != usize::MAX)
+    }
+
+    /// Forgets the failed tag: the next one read belongs to samples answered from now on.
+    pub fn forget_failed_tag(&self) {
+        self.shared.first_failed.store(usize::MAX, Ordering::Relaxed);
     }
 
     /// Queues one compressed sample (length-prefixed NAL units for H.264/HEVC); `tag` comes back with its picture.
@@ -312,8 +334,24 @@ impl Drop for Session {
 
 /// What must outlive the GPU's reads of an imported frame: the pixel buffer and its Metal textures.
 pub struct Keep {
-    _buffer: PixelBuffer,
-    _textures: Vec<CFRetained<CVMetalTexture>>,
+    // Order matters (fields drop top to bottom): the textures release their usage of the buffer's backing through the
+    // cache, so they go first and the cache last. A pixel buffer recycled by VideoToolbox keeps a backing that points at
+    // the cache of its earlier import; that cache must never be freed while any frame is alive.
+    textures: Vec<CFRetained<CVMetalTexture>>,
+    buffer: Option<PixelBuffer>,
+    _cache: CFRetained<CVMetalTextureCache>,
+}
+
+/// Serializes every call that touches the shared texture cache's bookkeeping (create, flush, texture release): Apple does
+/// not document concurrent use of one cache from several decoder threads and the graveyard thread as safe.
+static CACHE_LOCK: Mutex<()> = Mutex::new(());
+
+impl Drop for Keep {
+    fn drop(&mut self) {
+        let _guard = CACHE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        self.textures.clear();
+        self.buffer = None;
+    }
 }
 
 // SAFETY: held only to be released later; CoreVideo objects are thread-safe reference-counted objects.
@@ -328,6 +366,13 @@ pub struct Imported {
     pub kind: PixelKind,
     pub keep: Keep,
 }
+
+struct SharedCache(CFRetained<CVMetalTextureCache>);
+// SAFETY: CVMetalTextureCache is documented thread-safe.
+unsafe impl Send for SharedCache {}
+
+/// The caches made so far, keyed by MTLDevice address; entries are never removed (the device lives as long as the app).
+static SHARED_CACHES: Mutex<Vec<(usize, SharedCache)>> = Mutex::new(Vec::new());
 
 /// A CVMetalTextureCache on the wgpu device's MTLDevice.
 pub struct Importer {
@@ -349,12 +394,19 @@ impl Importer {
                 .ok_or(Failure::Unsupported("the wgpu device is not a Metal device".to_string()))?;
             hal_device.raw_device().clone()
         };
+        let key = Retained::as_ptr(&mtl) as usize;
+        let mut shared = SHARED_CACHES.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, cache)) = shared.iter().find(|(k, _)| *k == key) {
+            return Ok(Importer { device: device.clone(), cache: cache.0.clone() });
+        }
         let mut raw: *mut CVMetalTextureCache = null_mut();
         // SAFETY: plain CoreVideo create call with a valid out pointer.
         let rc = unsafe { CVMetalTextureCache::create(None, None, &mtl, None, NonNull::from(&mut raw)) };
         let cache = NonNull::new(raw).filter(|_| rc == 0).ok_or(status(rc))?;
         // SAFETY: create returned +1 ownership.
         let cache = unsafe { CFRetained::from_raw(cache) };
+        // One cache per Metal device for the life of the process (a handful of bytes): see `Keep`.
+        shared.push((key, SharedCache(cache.clone())));
         Ok(Importer { device: device.clone(), cache })
     }
 
@@ -370,7 +422,7 @@ impl Importer {
         }
         let size =
             (CVPixelBufferGetWidthOfPlane(&buffer.0, 0) as u32, CVPixelBufferGetHeightOfPlane(&buffer.0, 0) as u32);
-        Ok(Imported { planes, size, kind, keep: Keep { _buffer: buffer, _textures: textures } })
+        Ok(Imported { planes, size, kind, keep: Keep { textures, buffer: Some(buffer), _cache: self.cache.clone() } })
     }
 
     fn import_plane(
@@ -388,6 +440,7 @@ impl Importer {
             (_, true) => (MTLPixelFormat::RG16Unorm, wgpu::TextureFormat::Rg16Unorm),
         };
         let mut out: *mut CVMetalTexture = null_mut();
+        let guard = CACHE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         // SAFETY: valid cache and pixel buffer, out pointer valid for the call.
         let rc = unsafe {
             CVMetalTextureCache::create_texture_from_image(
@@ -402,6 +455,7 @@ impl Importer {
                 NonNull::from(&mut out),
             )
         };
+        drop(guard);
         let cv = NonNull::new(out).filter(|_| rc == 0).ok_or(status(rc))?;
         // SAFETY: +1 from the create call.
         let cv = unsafe { CFRetained::from_raw(cv) };
@@ -442,6 +496,7 @@ impl Importer {
 
     /// Releases textures the cache still holds (call now and then while decoding).
     pub fn flush(&self) {
+        let _guard = CACHE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         self.cache.flush(0);
     }
 }

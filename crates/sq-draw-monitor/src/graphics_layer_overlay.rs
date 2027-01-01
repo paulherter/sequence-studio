@@ -168,6 +168,11 @@ impl GraphicsLayerOverlay {
         CGPoint::new(r.mid_x() + q.x * s, r.mid_y() + q.y * s)
     }
 
+    /// The Draw tool or a corner handle owns a press at `p`.
+    pub(crate) fn owns_press(&self, p: CGPoint, r: CGRect) -> bool {
+        self.is_shown && (self.snapshot.is_drawing || self.handle_at(p, r).is_some())
+    }
+
     fn handle_at(&self, p: CGPoint, r: CGRect) -> Option<(Id, GraphicsCorner)> {
         let h = self.snapshot.handled.as_ref().filter(|h| h.corners.len() == 4)?;
         for (i, c) in GraphicsCorner::ALL.into_iter().enumerate() {

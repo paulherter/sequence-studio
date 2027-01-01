@@ -71,7 +71,7 @@ mod tests {
         let ok = shim::AVAILABLE
             && ffmpeg_commands().iter_mut().any(|c| c.arg("-version").output().is_ok_and(|o| o.status.success()));
         if !ok {
-            eprintln!("skipped: the FFmpeg shim is not linked or no ffmpeg command is available");
+            sq_os::errln!("skipped: the FFmpeg shim is not linked or no ffmpeg command is available");
         }
         ok
     }
@@ -110,7 +110,7 @@ mod tests {
     #[test]
     fn long_gop_in_every_container_needs_a_proxy() {
         if !ready() {
-            return;
+            sq_os::skip_test!("not checked: the ffmpeg tools or the FFmpeg shim are not ready here");
         }
         let dir = TempDir::new();
         // A plain mp4 (answered from the header), Matroska and a fragmented mp4 (packets are read).
@@ -131,7 +131,7 @@ mod tests {
     #[test]
     fn intra_only_codecs_are_skipped_as_intra() {
         if !ready() {
-            return;
+            sq_os::skip_test!("not checked: the ffmpeg tools or the FFmpeg shim are not ready here");
         }
         let dir = TempDir::new();
         let clips = [
@@ -149,7 +149,7 @@ mod tests {
     #[test]
     fn unreadable_files_fail_the_probe() {
         if !shim::AVAILABLE {
-            return;
+            sq_os::skip_test!("not checked: the FFmpeg shim is not linked");
         }
         let dir = TempDir::new();
         let (garbage, empty) = (dir.join("garbage.mp4"), dir.join("empty.mov"));
@@ -165,7 +165,7 @@ mod tests {
     #[test]
     fn the_platform_prober_makes_the_auto_generator_queue_long_gop_clips() {
         if !ready() {
-            return;
+            sq_os::skip_test!("not checked: the ffmpeg tools or the FFmpeg shim are not ready here");
         }
         let dir = TempDir::new();
         let long = long_gop(&dir, "long.mp4", "320x180", 150, &[]).expect("long-GOP clip");
@@ -193,7 +193,7 @@ mod tests {
     #[test]
     fn a_4k_long_gop_clip_is_probed_in_under_200_ms() {
         if !ready() {
-            return;
+            sq_os::skip_test!("not checked: the ffmpeg tools or the FFmpeg shim are not ready here");
         }
         let dir = TempDir::new();
         let Some(path) = long_gop(&dir, "uhd.mp4", "3840x2160", 90, &[]) else { panic!("ffmpeg makes a 4K clip") };
@@ -215,7 +215,7 @@ mod tests {
                 })
                 .min()
                 .unwrap_or((Duration::MAX, String::new()));
-            eprintln!("seek probe of {} ({four_cc}): {best:?}", file.display());
+            sq_os::errln!("seek probe of {} ({four_cc}): {best:?}", file.display());
             assert!(best < Duration::from_millis(200), "{}: {best:?}", file.display());
         }
     }

@@ -92,7 +92,9 @@ fn test_dir_is_removed_on_drop() {
 #[test]
 fn no_test_code_resolves_the_real_user_folders() {
     fn walk(dir: &std::path::Path, hits: &mut Vec<String>) {
-        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            sq_os::skip_test!("not checked: let Ok(entries) = std::fs::read_dir(dir)");
+        };
         for e in entries.flatten() {
             let p = e.path();
             if p.is_dir() {

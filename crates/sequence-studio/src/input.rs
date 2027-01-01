@@ -5,164 +5,16 @@ use crate::caption::{TitleAction, TitleClicks, WindowHit};
 use sq_draw::ui_cx::DrawCursor;
 use sq_draw::{InputKey, InputModifiers};
 use sq_os::Platform;
-use sq_uikit::layout_keys;
-use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::CursorIcon;
 
 pub use sq_draw::pointer::{Pointer, modifiers};
+pub use sq_draw::window_keys::{Stroke, press, stroke_key};
 
-/// The key of a real window event and whether Shift stays a modifier of it: the layout's character without modifiers, or
-/// the US key position when the character is no key of the map. Windows and Linux match by the rule of
-/// `sq_uikit::layout_keys` (a character Shift types on the key, German Shift+7 = `/`, counts as that character, Shift used
-/// up); the Mac keeps the plain rule of [`resolve_key`]. `mods` are the modifiers held, as [`modifiers`] made them.
-pub fn event_key(e: &winit::event::KeyEvent, mods: InputModifiers) -> Option<(InputKey, bool)> {
-    let shift = mods.contains(InputModifiers::SHIFT);
-    let bare = e.key_without_modifiers();
-    if Platform::current() == Platform::Mac {
-        return resolve_key(&bare, e.physical_key).map(|k| (k, shift));
-    }
-    let (ctrl, alt) = (mods.contains(InputModifiers::COMMAND), mods.contains(InputModifiers::OPTION));
-    let binds = |c: char, s: bool| {
-        sq_uikit::command_map::CommandMap::current_binds_press(
-            sq_uikit::key_binding::Key::Char(layout_keys::map_char(c)),
-            ctrl,
-            alt,
-            s,
-        )
-    };
-    resolve_pc_key(&bare, e.physical_key, shift, sq_os::keyboard::active().as_deref(), &binds)
-}
-
-/// [`event_key`] on a keyboard layout, for a press of `shift` state; `binds` says whether the key map binds a character with
-/// a Shift state and the modifiers held.
-pub fn resolve_pc_key(
-    logical: &Key,
-    physical: PhysicalKey,
-    shift: bool,
-    layout: Option<&sq_os::keyboard::ActiveKeyboard>,
-    binds: &dyn Fn(char, bool) -> bool,
-) -> Option<(InputKey, bool)> {
-    let base = resolve_key(logical, physical)?;
-    if !matches!(base, InputKey::Character(_) | InputKey::Plus | InputKey::Minus) {
-        return Some((base, shift));
-    }
-    let plain = match logical {
-        Key::Character(s) if s.chars().count() == 1 => s.chars().next(),
-        _ => None,
-    };
-    let position = match physical_key(physical) {
-        Some(InputKey::Character(c)) => Some(c),
-        Some(InputKey::Minus) => Some('-'),
-        _ => None,
-    };
-    let shifted = layout.and_then(|l| l.probes.iter().find(|p| Some(p.position) == position)).and_then(|p| p.shifted);
-    let cs = layout_keys::chords(plain, shifted, position, shift);
-    Some(match layout_keys::choose(&cs, binds) {
-        Some((c, s)) => (input_key_of(c), s),
-        None => (base, shift),
-    })
-}
-
-/// The key a typed character is: `-` and `+` have their own keys in the draw UI.
-fn input_key_of(c: char) -> InputKey {
-    match c {
-        '-' => InputKey::Minus,
-        '+' => InputKey::Plus,
-        c => InputKey::Character(c),
-    }
-}
-
-/// `m` with Shift set or cleared.
-pub fn with_shift(m: InputModifiers, shift: bool) -> InputModifiers {
-    if m.contains(InputModifiers::SHIFT) == shift {
-        return m;
-    }
-    let rest = [InputModifiers::COMMAND, InputModifiers::OPTION, InputModifiers::SECONDARY, InputModifiers::CONTROL]
-        .into_iter()
-        .filter(|f| m.contains(*f))
-        .fold(InputModifiers::NONE, |acc, f| acc | f);
-    if shift { rest | InputModifiers::SHIFT } else { rest }
-}
-
-/// `logical` is the layout's key without modifiers. Letters and digits follow the cap (Ctrl+Z is the key marked Z), the
-/// mapped punctuation follows the character; every other character (German `#`, `ß`, `ü`, `ö`, `ä`, dead keys, non-Latin
-/// letters) falls back to the key position, as Swift (`PhysicalKeys`, by key code) and Premiere do: the `#` key sits where
-/// `\` is on a US keyboard, so it is Fit Sequence.
-pub fn resolve_key(logical: &Key, physical: PhysicalKey) -> Option<InputKey> {
-    match key(logical) {
-        Some(InputKey::Character(c)) if c.is_ascii_alphanumeric() || layout_keys::MAPPED_PUNCTUATION.contains(c) => {
-            Some(InputKey::Character(c))
-        }
-        Some(k @ (InputKey::Plus | InputKey::Minus)) => Some(k),
-        Some(InputKey::Character(c)) if c.is_control() => physical_key(physical),
-        Some(k @ InputKey::Character(_)) => physical_key(physical).or(Some(k)),
-        Some(k) => Some(k),
-        None => match logical {
-            Key::Named(_) => None,
-            _ => physical_key(physical),
-        },
-    }
-}
-
-/// The US-layout character of a key position (Swift `PhysicalKeys`).
-fn physical_key(p: PhysicalKey) -> Option<InputKey> {
-    let PhysicalKey::Code(code) = p else { return None };
-    let c = match code {
-        KeyCode::Backslash => '\\',
-        KeyCode::Equal => '=',
-        KeyCode::Minus => '-',
-        KeyCode::BracketLeft => '[',
-        KeyCode::BracketRight => ']',
-        KeyCode::Quote => '\'',
-        KeyCode::Semicolon => ';',
-        KeyCode::Comma => ',',
-        KeyCode::Slash => '/',
-        KeyCode::Period => '.',
-        KeyCode::Backquote => '`',
-        KeyCode::IntlBackslash => '<',
-        KeyCode::KeyA => 'a',
-        KeyCode::KeyB => 'b',
-        KeyCode::KeyC => 'c',
-        KeyCode::KeyD => 'd',
-        KeyCode::KeyE => 'e',
-        KeyCode::KeyF => 'f',
-        KeyCode::KeyG => 'g',
-        KeyCode::KeyH => 'h',
-        KeyCode::KeyI => 'i',
-        KeyCode::KeyJ => 'j',
-        KeyCode::KeyK => 'k',
-        KeyCode::KeyL => 'l',
-        KeyCode::KeyM => 'm',
-        KeyCode::KeyN => 'n',
-        KeyCode::KeyO => 'o',
-        KeyCode::KeyP => 'p',
-        KeyCode::KeyQ => 'q',
-        KeyCode::KeyR => 'r',
-        KeyCode::KeyS => 's',
-        KeyCode::KeyT => 't',
-        KeyCode::KeyU => 'u',
-        KeyCode::KeyV => 'v',
-        KeyCode::KeyW => 'w',
-        KeyCode::KeyX => 'x',
-        KeyCode::KeyY => 'y',
-        KeyCode::KeyZ => 'z',
-        KeyCode::Digit0 => '0',
-        KeyCode::Digit1 => '1',
-        KeyCode::Digit2 => '2',
-        KeyCode::Digit3 => '3',
-        KeyCode::Digit4 => '4',
-        KeyCode::Digit5 => '5',
-        KeyCode::Digit6 => '6',
-        KeyCode::Digit7 => '7',
-        KeyCode::Digit8 => '8',
-        KeyCode::Digit9 => '9',
-        _ => return None,
-    };
-    Some(match c {
-        '-' => InputKey::Minus,
-        c => InputKey::Character(c),
-    })
+/// The parts of a real window event the key rules read (`KeyEvent` itself cannot be made in a test).
+pub fn stroke_of(e: &winit::event::KeyEvent) -> Stroke {
+    Stroke { bare: e.key_without_modifiers(), physical: e.physical_key, text: e.text.as_ref().map(ToString::to_string) }
 }
 
 /// One line for the `SQ_LOG=debug` log: everything the window knows about a key event.
@@ -177,54 +29,6 @@ pub fn describe_key_event(e: &winit::event::KeyEvent, mods: ModifiersState) -> S
         mods,
         e.repeat
     )
-}
-
-/// The key a press maps to (`key_without_modifiers` of the event); `None` for keys the UI ignores.
-pub fn key(key: &Key) -> Option<InputKey> {
-    Some(match key {
-        Key::Named(n) => match n {
-            NamedKey::Space => InputKey::Space,
-            NamedKey::ArrowLeft => InputKey::Left,
-            NamedKey::ArrowRight => InputKey::Right,
-            NamedKey::ArrowUp => InputKey::Up,
-            NamedKey::ArrowDown => InputKey::Down,
-            NamedKey::Home => InputKey::Home,
-            NamedKey::End => InputKey::End,
-            NamedKey::Delete => InputKey::Delete,
-            NamedKey::Backspace => InputKey::Backspace,
-            NamedKey::Escape => InputKey::Escape,
-            NamedKey::Enter => InputKey::Enter,
-            NamedKey::PageUp => InputKey::PageUp,
-            NamedKey::PageDown => InputKey::PageDown,
-            NamedKey::Tab => InputKey::Character('\t'),
-            NamedKey::F1 => InputKey::Function(1),
-            NamedKey::F2 => InputKey::Function(2),
-            NamedKey::F3 => InputKey::Function(3),
-            NamedKey::F4 => InputKey::Function(4),
-            NamedKey::F5 => InputKey::Function(5),
-            NamedKey::F6 => InputKey::Function(6),
-            NamedKey::F7 => InputKey::Function(7),
-            NamedKey::F8 => InputKey::Function(8),
-            NamedKey::F9 => InputKey::Function(9),
-            NamedKey::F10 => InputKey::Function(10),
-            NamedKey::F11 => InputKey::Function(11),
-            NamedKey::F12 => InputKey::Function(12),
-            _ => return None,
-        },
-        Key::Character(s) => match s.chars().next()? {
-            '+' => InputKey::Plus,
-            '-' => InputKey::Minus,
-            c => InputKey::Character(c.to_lowercase().next().unwrap_or(c)),
-        },
-        _ => return None,
-    })
-}
-
-/// The text a key press types: printable characters without the command modifier.
-pub fn typed_text(text: Option<&str>, mods: InputModifiers) -> Option<String> {
-    let text = text?;
-    let printable = !text.is_empty() && !text.chars().any(char::is_control);
-    (printable && !mods.contains(InputModifiers::COMMAND)).then(|| text.to_string())
 }
 
 /// Which Alt key a key event is. Windows reports AltGr as a synthetic left Ctrl plus the right Alt, so a Ctrl+Alt modifier
@@ -297,37 +101,11 @@ impl AltKeys {
     }
 }
 
-/// The text of a press that AltGr made. Windows reports AltGr as Ctrl+Alt, so `\ @ { } [ ] | ~ \u{20ac}` on a German map arrive as
-/// a Ctrl+Alt chord next to the key's own position (AltGr+ss looked like Ctrl+Alt+-, the interface zoom). A character the
-/// press produced while AltGr (and no plain Alt) is down is text, not a chord. `None`: a real Ctrl+Alt shortcut (a plain Alt is
-/// down: Quick Export Ctrl+Alt+M, Actual Size, the track targets and fades, whatever character the layout would give it)
-/// or another system. Decision: AltGr counts as Ctrl+Alt.
-pub fn altgr_text(platform: Platform, text: Option<&str>, mods: InputModifiers, altgr_down: bool) -> Option<String> {
-    let both = InputModifiers::COMMAND | InputModifiers::OPTION;
-    if platform.command_is_cmd_key() || !altgr_down || !mods.contains(both) {
-        return None;
-    }
-    let text = text?;
-    let printable = !text.is_empty() && !text.chars().any(char::is_control);
-    printable.then(|| text.to_string())
-}
-
-/// The key, typed text and modifiers a key press hands the UI: an AltGr character is text for the focused field only (a key
-/// of no binding, no Ctrl+Alt); every other press keeps its key and modifiers.
-pub fn press_shape(
-    platform: Platform,
-    key: InputKey,
-    text: Option<&str>,
-    mods: InputModifiers,
-    altgr_down: bool,
-) -> (InputKey, Option<String>, InputModifiers) {
-    match altgr_text(platform, text, mods, altgr_down) {
-        Some(t) => {
-            let shift = if mods.contains(InputModifiers::SHIFT) { InputModifiers::SHIFT } else { InputModifiers::NONE };
-            (InputKey::Character('\0'), Some(t), shift)
-        }
-        None => (key, typed_text(text, mods), mods),
-    }
+/// A dead key (´ ` ^ ~ ¨) while a text is being typed: it makes nothing until the next letter, which then brings both (é).
+/// Its US key position, that stands in for it as a shortcut elsewhere, would type a wrong sign (`=` for the German ´).
+pub fn waits_for_letter(logical: &Key, text: Option<&str>, mods: InputModifiers, typing: bool) -> bool {
+    let chord = mods.contains(InputModifiers::COMMAND) || mods.contains(InputModifiers::CONTROL);
+    typing && !chord && matches!(logical, Key::Dead(_)) && text.is_none_or(str::is_empty)
 }
 
 /// Alt+F4 on Windows: the window's close (the Save Changes question when the project is edited). The system turns the chord
@@ -449,6 +227,11 @@ pub fn cursor_icon(c: DrawCursor) -> CursorIcon {
 mod tests {
     use super::*;
     use sq_draw::pointer::modifiers_for;
+    use sq_draw::window_keys::{
+        altgr_text, key, physical_key, press_shape, resolve_key, resolve_pc_key, typed_text, with_shift,
+    };
+    use sq_uikit::layout_keys;
+    use winit::keyboard::{KeyCode, PhysicalKey};
 
     #[test]
     fn keys_map_by_name_and_character() {
@@ -518,6 +301,20 @@ mod tests {
             resolve_key(&Key::Dead(Some('^')), PhysicalKey::Code(KeyCode::Backquote)),
             Some(InputKey::Character('`'))
         );
+    }
+
+    #[test]
+    fn a_dead_key_types_nothing_into_a_text_and_stays_a_shortcut_elsewhere() {
+        let (dead, none) = (Key::Dead(Some('´')), InputModifiers::NONE);
+        // What the window would hand on for the German ´ without the rule.
+        assert_eq!(resolve_key(&dead, PhysicalKey::Code(KeyCode::Equal)), Some(InputKey::Character('=')));
+        assert!(waits_for_letter(&dead, None, none, true));
+        assert!(waits_for_letter(&dead, None, InputModifiers::SHIFT, true), "`");
+        assert!(!waits_for_letter(&dead, None, none, false), "no text open: the shortcut of that key");
+        assert!(!waits_for_letter(&dead, None, InputModifiers::COMMAND, true), "a chord");
+        // The letter after it, and the dead key twice, bring their text.
+        assert!(!waits_for_letter(&Key::Character("é".into()), Some("é"), none, true));
+        assert!(!waits_for_letter(&dead, Some("´"), none, true));
     }
 
     /// A real press on `layout` through the window's rule and the key map: the command it runs in `focus`.

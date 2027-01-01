@@ -289,9 +289,11 @@ mod tests {
     /// A long-GOP mp4 with B-frames (many packets): the open reads the index, not the file, and agrees with ffprobe.
     #[test]
     fn a_long_mp4_opens_fast_and_matches_ffprobe_packets() {
-        let (Some(ffmpeg), Some(ffprobe)) = (tool("ffmpeg"), tool("ffprobe")) else { return };
+        let (Some(ffmpeg), Some(ffprobe)) = (tool("ffmpeg"), tool("ffprobe")) else {
+            sq_os::skip_test!("not checked: let (Some(ffmpeg), Some(ffprobe)) = (tool(ffmpeg), tool(ffprobe))");
+        };
         if !crate::shim::AVAILABLE {
-            return;
+            sq_os::skip_test!("not checked: the FFmpeg shim is not linked");
         }
         let dir = std::env::temp_dir().join(format!("sq-demux-long-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
@@ -302,9 +304,8 @@ mod tests {
             .arg(&file)
             .status();
         if !made.is_ok_and(|s| s.success()) {
-            eprintln!("skipped: this ffmpeg has no libx264 (LGPL build)");
             let _ = std::fs::remove_dir_all(&dir);
-            return;
+            sq_os::skip_test!("skipped: this ffmpeg has no libx264 (LGPL build)");
         }
         let began = Instant::now();
         let d = FFmpegDemuxer::open(&file).expect("open");
@@ -340,9 +341,11 @@ mod tests {
     /// stream needs a decoded picture for its field order, so it keeps the complete probe.
     #[test]
     fn the_sps_open_tells_what_the_complete_probe_tells() {
-        let (Some(ffmpeg), Some(ffprobe)) = (tool("ffmpeg"), tool("ffprobe")) else { return };
+        let (Some(ffmpeg), Some(ffprobe)) = (tool("ffmpeg"), tool("ffprobe")) else {
+            sq_os::skip_test!("not checked: let (Some(ffmpeg), Some(ffprobe)) = (tool(ffmpeg), tool(ffprobe))");
+        };
         if !crate::shim::AVAILABLE {
-            return;
+            sq_os::skip_test!("not checked: the FFmpeg shim is not linked");
         }
         let dir = std::env::temp_dir().join(format!("sq-demux-sps-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
@@ -385,7 +388,7 @@ mod tests {
                 .arg(&file)
                 .status();
             if !made.is_ok_and(|s| s.success()) {
-                eprintln!("skipped {name}: this ffmpeg cannot encode it");
+                sq_os::errln!("skipped {name}: this ffmpeg cannot encode it");
                 continue;
             }
             made_any = true;
@@ -431,9 +434,11 @@ mod tests {
     /// Two opens of one file share one demuxer; a file that changed is opened again; a missing file stays an error.
     #[test]
     fn open_shared_reuses_one_open_until_the_file_changes() {
-        let Some(ffmpeg) = tool("ffmpeg") else { return };
+        let Some(ffmpeg) = tool("ffmpeg") else {
+            sq_os::skip_test!("not checked: let Some(ffmpeg) = tool(ffmpeg)");
+        };
         if !crate::shim::AVAILABLE {
-            return;
+            sq_os::skip_test!("not checked: the FFmpeg shim is not linked");
         }
         let dir = std::env::temp_dir().join(format!("sq-demux-shared-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
@@ -455,9 +460,8 @@ mod tests {
                 .is_ok_and(|s| s.success())
         };
         if !make("1") {
-            eprintln!("skipped: this ffmpeg has no libx264 (LGPL build)");
             let _ = std::fs::remove_dir_all(&dir);
-            return;
+            sq_os::skip_test!("skipped: this ffmpeg has no libx264 (LGPL build)");
         }
         let a = FFmpegDemuxer::open_shared(&file).expect("first");
         let b = FFmpegDemuxer::open_shared(&file).expect("second");

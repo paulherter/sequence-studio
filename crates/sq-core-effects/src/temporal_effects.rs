@@ -395,11 +395,11 @@ impl MotionBlurShutter {
 }
 
 impl MotionBlurSamples {
-    /// Samples kept while playing (`thinned`).
+    /// Samples drawn while playing, as long as they lie close enough (`playback_blur` has the rule).
     pub const PLAYBACK_MAX_SAMPLES: usize = 8;
 
-    /// At most `max_count` samples, spread evenly over the same window (first and last kept). Playback uses this while
-    /// playing; paused frames and export keep every sample.
+    /// At most `max_count` samples, spread evenly over the same window (first and last kept), as the Swift app thinned them
+    /// while playing. Playback now uses `playback_blur`, whose samples keep the width of the blur.
     pub fn thinned(&self, max_count: usize) -> MotionBlurSamples {
         let n = self.transforms.len();
         if max_count < 2 || n <= max_count {

@@ -172,8 +172,7 @@ mod tests {
             .arg(&src)
             .output();
         if !sq_media_ffmpeg::shim::AVAILABLE || !made.is_ok_and(|o| o.status.success()) {
-            eprintln!("skipped: no ffmpeg shim or command");
-            return;
+            sq_os::skip_test!("skipped: no ffmpeg shim or command");
         }
         let mut item = probe_like_import(&src).unwrap();
         let id = Id::from_u128(77);

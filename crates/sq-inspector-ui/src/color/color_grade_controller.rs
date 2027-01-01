@@ -24,7 +24,7 @@ use super::color_page_models::{
     ColorCompareMode, ColorPageFormat, ColorTargetBarContent, ColorUses, ColorViewerHeaderContent,
 };
 use super::color_sharpen::ClipSharpenExt;
-use sq_core_color::{ActiveGrade, ClipEffectColorExt, ClipGradeExt, ClipGradeLinksExt, ColorBypass, ColorBypassMode};
+use sq_core_color::{ActiveGrade, ClipEffectColorExt, ClipGradeExt, ColorBypass, ColorBypassMode};
 use sq_core_edit::color_grade_targets::{ClipGradeTargetsExt, ProjectGradeTargetsExt, TimelineGradeTargetsExt};
 use sq_core_effects::evaluation::{LayerHooks, TimelineEvaluation};
 use sq_core_model::{Clip, ClipColor, ColorGraph, ColorSpaceID, Project, StepWindow, Timeline};
@@ -438,7 +438,7 @@ impl ColorGradeController {
                 if n == 1 { "step" } else { "steps" }
             ));
         }
-        if self.target_clip(session).is_none_or(|c| c.color_grade_effects().is_empty()) {
+        if self.target_clip(session).is_none_or(|c| !c.has_color_grade()) {
             "No Simple grade".to_string()
         } else {
             "Simple grade active".to_string()
@@ -1690,32 +1690,8 @@ impl ColorGradeController {
         match r {
             ColorTargetResolution::Clip(id) => {
                 let p = session.project();
-                let mut n = session.grade_link_members(*id).len() as i64;
                 // Uses of a source share its grade before the first edit writes the link.
-                if p.is_grade_linked_to_source(*id) {
-                    let media = p
-                        .timelines
-                        .iter()
-                        .flat_map(|t| t.tracks.iter())
-                        .flat_map(|tr| tr.clips())
-                        .find(|c| c.id == *id)
-                        .map(|c| c.media);
-                    if let Some(media) = media {
-                        let mut uses = 0;
-                        for t in p.timelines.iter() {
-                            for tr in t.tracks.iter() {
-                                uses += tr
-                                    .clips()
-                                    .iter()
-                                    .filter(|c| {
-                                        c.media == media && c.is_source_gradeable() && p.is_grade_linked_to_source(c.id)
-                                    })
-                                    .count() as i64;
-                            }
-                        }
-                        n = n.max(uses);
-                    }
-                }
+                let n = session.grade_link_members(*id).len().max(p.clips_linked_to_source_of(*id).len()) as i64;
                 Some(ColorUses::text(n.max(1)))
             }
             ColorTargetResolution::Sequence { .. } => Some("Whole sequence".to_string()),

@@ -359,7 +359,7 @@ fn drag_below_last_track_adds_audio_track() {
     assert!(c.timeline.tracks[3].clips().is_empty());
 }
 
-/// A video clip dragged onto the "V+" ghost strip (under the last track) creates a new top video track.
+/// A video clip dragged onto the "V+" ghost strip (above the top track) creates a new top video track.
 #[test]
 fn drag_onto_video_ghost_strip_adds_video_track() {
     let f = Fixture::new();
@@ -370,6 +370,17 @@ fn drag_onto_video_ghost_strip_adds_video_track() {
     assert_eq!(c.timeline.tracks.len(), 5);
     assert_eq!(c.timeline.tracks[4].kind, TrackKind::Video);
     assert_eq!(c.timeline.tracks[4].clips().iter().map(|c| c.id).collect::<Vec<_>>(), vec![f.c3.id]);
+}
+
+/// Below the last track there is no video track to add: the clip stays on the nearest one.
+#[test]
+fn a_video_clip_dragged_below_the_last_track_makes_no_track() {
+    let f = Fixture::new();
+    let mut i = f.interaction();
+    let bottom = i.geometry.rows(&f.timeline()).last().unwrap().bottom();
+    let c = drag(&mut i, pt(x(65.0), Y_V1), pt(x(70.0), bottom + 10.0), none()).unwrap();
+    assert_eq!(c.timeline.tracks.len(), 4);
+    assert!(c.timeline.tracks[0].clips().iter().any(|k| k.id == f.c3.id));
 }
 
 #[test]

@@ -8,6 +8,7 @@ use crate::timeline_clipboard::TimelineClipboardExt as _;
 use crate::timeline_duplicate::TimelineDuplicateExt as _;
 use crate::timeline_edits::{CopySpec, TimelineEditsExt as _};
 use crate::timeline_freeze_frame::TimelineFreezeFrameExt as _;
+use crate::timeline_landing::{ClipMove, TimelineLandingExt as _};
 use crate::timeline_magnetic::{MagneticExt, MagneticOrphans, MagneticScope, MagneticStay};
 use crate::timeline_magnetic_ops::{MagneticOpsExt, Placement, nearest_edge};
 use crate::timeline_magnetic_verbs::MagneticVerbsExt as _;
@@ -231,7 +232,12 @@ impl MagneticGesturesExt for Timeline {
             let mut made = Vec::new();
             for it in items {
                 let group = work.linked_group(it.clip)?;
-                work.move_clip(it.clip, group[0].clip.start + delta, it.track, &it.partners, Some(&it.spec), ids)?;
+                let to = group[0].clip.start + delta;
+                let copy = Some(&it.spec);
+                work.move_groups(
+                    &[ClipMove { clip: it.clip, to, track: it.track, partners: &it.partners, copy }],
+                    ids,
+                )?;
                 made.extend(group.iter().map(|m| it.spec.ids.get(&m.clip.id).copied().unwrap_or(m.clip.id)));
             }
             *self = work;

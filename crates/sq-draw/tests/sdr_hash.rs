@@ -17,8 +17,7 @@ const GOLDEN_DX12: Option<u64> = Some(0x7ec1_6e01_663d_0a44);
 #[test]
 fn the_sdr_scene_hashes_as_before() {
     let Ok(gpu) = Gpu::new() else {
-        eprintln!("skipped: no GPU adapter");
-        return;
+        sq_os::skip_test!("skipped: no GPU adapter");
     };
     let mut renderer = WgpuRenderer::new(std::sync::Arc::clone(&gpu), PixelFormat::Rgba8Unorm).expect("renderer");
     let mut pixels = vec![0u8; 32 * 32 * 4];

@@ -5,6 +5,7 @@ use crate::timeline_geometry::{TimelineGeometry, TimelineHit};
 use sq_core_edit::snapping::{SnappingTimelineExt, snap_move};
 use sq_core_edit::timeline_beat_snap::{BeatSnapLevel, TimelineBeatSnapExt};
 use sq_core_edit::timeline_drop_targets::TimelineDropTargetsExt;
+use sq_core_edit::timeline_landing::TimelineLandingExt as _;
 use sq_core_edit::timeline_magnetic_ops::MagneticOpsExt;
 use sq_core_edit::timeline_source_edit::SourceStreams;
 use sq_core_model::{Timeline, TrackKind};
@@ -50,7 +51,7 @@ pub struct DropGhost {
     pub kind: TrackKind,
     /// Shown name.
     pub name: String,
-    /// The ghost sits on a ghost track row (under the last track); the drop creates that track.
+    /// The ghost sits on a ghost track row (past the outer edge of the tracks); the drop creates that track.
     pub on_ghost_row: bool,
 }
 
@@ -195,7 +196,8 @@ impl DropPreview {
         *self = DropPreview::new();
     }
 
-    /// Pointer at `point` (view coordinates). Outside the track area (ruler, tool column) the ghost disappears.
+    /// Pointer at `point` (view coordinates). Outside the track area (ruler, tool column) the ghost disappears, and so it
+    /// does where a drop would aim at no track: it never falls back to a track the pointer is not on.
     /// `ids` makes the stand-in ids of the ghosts of tracks that do not exist yet.
     pub fn update(&mut self, point: Point, insert: bool, ctx: &DropContext<'_>, ids: &mut dyn IdSource) {
         let DropContext { timeline, geometry, snapping, playhead, beat_level } = *ctx;
@@ -203,7 +205,11 @@ impl DropPreview {
             return;
         }
         self.insert = insert;
-        if !(point.y >= TimelineGeometry::RULER_HEIGHT && point.x >= TimelineGeometry::TOOL_COLUMN_WIDTH) {
+        self.ghost_kind = if self.can_create_tracks { geometry.ghost_kind(point, timeline) } else { None };
+        self.pointer_track = Self::track_at(point, timeline, geometry);
+        let over_tracks =
+            point.y >= TimelineGeometry::RULER_HEIGHT && (self.pointer_track.is_some() || timeline.tracks.is_empty());
+        if point.x < TimelineGeometry::TOOL_COLUMN_WIDTH || !(over_tracks || self.ghost_kind.is_some()) {
             self.ghosts = Vec::new();
             self.snap_time = None;
             return;
@@ -228,11 +234,9 @@ impl DropPreview {
             self.snap_time = r.1.map(|h| h.time);
         }
         self.start = t.max(Time::ZERO);
-        self.ghost_kind = if self.can_create_tracks { geometry.ghost_kind(point, timeline) } else { None };
-        self.pointer_track = Self::track_at(point, timeline, geometry);
         self.video_track = self.pointer_track.filter(|t| timeline.track(*t).map(|t| t.kind) == Some(TrackKind::Video));
         self.ghosts = match self.ghost_kind {
-            Some(k) => self.ghost_layout(k, ids),
+            Some(k) => self.ghost_layout(k, timeline, ids),
             None => self.layout(timeline, ids),
         };
         // Fast Cut: a drop onto the main track inserts at its nearest edit (V1 never gets a hole or a cut clip); Command
@@ -253,7 +257,7 @@ impl DropPreview {
         }
     }
 
-    /// The track (any kind) under the pointer; `None` over the ruler or empty space.
+    /// The track (any kind) under the pointer, its item lanes included; `None` over the ruler or empty space.
     pub(crate) fn track_at(p: Point, timeline: &Timeline, geometry: &TimelineGeometry) -> Option<Id> {
         match geometry.hit_test(p, timeline) {
             TimelineHit::Clip(cid, _) => {
@@ -261,6 +265,9 @@ impl DropPreview {
             }
             TimelineHit::Gap(t, _) => Some(t),
             TimelineHit::Header(t) => Some(t),
+            TimelineHit::None => {
+                geometry.rows(timeline).iter().find(|r| p.y >= r.y && p.y < r.bottom()).map(|r| r.track)
+            }
             _ => None,
         }
     }
@@ -273,11 +280,12 @@ impl DropPreview {
         for item in &self.items {
             let r = TimeRange::new(at, item.duration);
             // Only the streams the V/A toggles place (same filter as `placeMedia`).
-            let d = t.drop_targets(
-                self.pointer_track,
-                item.has_video && self.streams.includes_video(),
-                item.has_audio && self.streams.includes_audio(),
-            );
+            let (v, a) = (self.item_offers(item, TrackKind::Video), self.item_offers(item, TrackKind::Audio));
+            let d = if self.insert {
+                t.drop_targets(self.pointer_track, v, a)
+            } else {
+                t.drop_targets_in(self.pointer_track, v, a, r)
+            };
             if let Some(v) = d.video {
                 out.push(DropGhost {
                     track: v,
@@ -312,17 +320,27 @@ impl DropPreview {
         out
     }
 
-    /// Items over a ghost track row: video items on a new video ghost, audio items on a new audio ghost.
-    fn ghost_layout(&self, kind: TrackKind, ids: &mut dyn IdSource) -> Vec<DropGhost> {
+    /// The dragged items have something for a new track of `kind`.
+    pub fn offers(&self, kind: TrackKind) -> bool {
+        self.items.iter().any(|i| self.item_offers(i, kind))
+    }
+
+    fn item_offers(&self, item: &DropItem, kind: TrackKind) -> bool {
+        if kind == TrackKind::Video {
+            item.has_video && self.streams.includes_video()
+        } else {
+            item.has_audio && self.streams.includes_audio()
+        }
+    }
+
+    /// Items over a ghost track row: video items on a new video ghost with their sound on the audio track of the same
+    /// number (as `place_media` puts it), audio items on a new audio ghost.
+    fn ghost_layout(&self, kind: TrackKind, t: &Timeline, ids: &mut dyn IdSource) -> Vec<DropGhost> {
+        let ordinal = t.tracks.iter().filter(|t| t.kind == TrackKind::Video).count();
         let mut at = self.start;
         let mut out = Vec::new();
         for item in &self.items {
-            let fits = if kind == TrackKind::Video {
-                item.has_video && self.streams.includes_video()
-            } else {
-                item.has_audio && self.streams.includes_audio()
-            };
-            if fits {
+            if self.item_offers(item, kind) {
                 out.push(DropGhost {
                     track: ids.next_id(),
                     new_track_ordinal: None,
@@ -330,6 +348,20 @@ impl DropPreview {
                     kind,
                     name: item.name.clone(),
                     on_ghost_row: true,
+                });
+            }
+            if kind == TrackKind::Video && self.item_offers(item, TrackKind::Audio) {
+                let range = TimeRange::new(at, item.duration);
+                let own = t.audio_track_at(ordinal);
+                let there = own.and_then(|a| if self.insert { Some(a) } else { t.track_beside(None, a, range) });
+                let audio = t.tracks.iter().filter(|t| t.kind == TrackKind::Audio).count();
+                out.push(DropGhost {
+                    track: there.unwrap_or_else(|| ids.next_id()),
+                    new_track_ordinal: there.is_none().then_some(ordinal.max(audio)),
+                    range,
+                    kind: TrackKind::Audio,
+                    name: item.name.clone(),
+                    on_ghost_row: false,
                 });
             }
             at += item.duration;
@@ -524,5 +556,26 @@ mod tests {
         begin(&mut p, vec![DropItem::with_streams("m", FD * 24, true, true)]);
         update(&mut p, point_on(f.v1, 10, &f.t, &f.g), false, &f.t, &f.g, false);
         assert!(p.ghosts().is_empty() && p.commit_target().is_none());
+    }
+
+    /// The item lanes of an opened Graphic belong to the row above them.
+    #[test]
+    fn item_lanes_under_a_track_aim_at_that_track() {
+        let (v1, v2, a1, a2) = (
+            track(TrackKind::Video, vec![]),
+            track(TrackKind::Video, vec![]),
+            track(TrackKind::Audio, vec![]),
+            track(TrackKind::Audio, vec![]),
+        );
+        let v2id = v2.id;
+        let t = timeline(vec![v1, v2, a1, a2]);
+        let mut g = TimelineGeometry::with_points_per_frame(FD, 10.0);
+        g.lane_space.insert(v2id, 40.0);
+        let row = g.rows(&t).into_iter().find(|r| r.track == v2id).unwrap();
+        let mut p = DropPreview::new();
+        begin(&mut p, vec![DropItem::new("m", FD * 24)]);
+        update(&mut p, pt(g.x(FD * 10), row.max_y() + 20.0), false, &t, &g, false);
+        assert_eq!(p.ghosts().iter().map(|g| g.track).collect::<Vec<_>>(), vec![v2id]);
+        assert_eq!(p.commit_target().and_then(|c| c.track), Some(v2id));
     }
 }

@@ -62,6 +62,14 @@ When something stops the start, Sequence Studio shows a window instead of closin
 4. Watch for the amber dot in the Program monitor. It tells you frames were dropped.
 5. Close other apps that use the GPU or disk.
 
+### The app closed while you were working
+
+Start Sequence Studio again. If it did not close cleanly, it asks whether to **Recover** your project and says up to what time your work was kept. At most the last action is missing. Recover opens that state; your saved project file stays as it is until you save. Press Esc to decide at the next start.
+
+### A project file is damaged
+
+If nothing in the file can be read, Sequence Studio opens its newest automatic backup as an unsaved project and tells you the date of the backup. The damaged file is not written over.
+
 ### Media is offline
 
 Choose File > Project > Reconnect Media… and pick the folder that holds your files.
@@ -107,6 +115,7 @@ Related: [Getting Started](getting-started.md), [Settings and Updates](settings-
 | Native faults | `sq-platform-win` and `sq-platform-mac` (`install_native`) write a shorter report of the same layout from inside an exception filter or signal handler, using the allocation-free helpers of `crates/sq-fault-text/src/lib.rs`. |
 | Start errors | `crates/sequence-studio/src/start_failure.rs` (`StartCode`, shown as `SQS-<number>`) and `error_window.rs` (the window; `native_message` is the fallback). |
 | Log folder | `crates/sequence-studio/src/paths.rs` (`log_dir_from`): `~/Library/Logs/Sequence Studio` on the Mac, `Logs` in the support folder elsewhere. |
+| Recovery | `crates/sq-core-project/src/recovery.rs` (versions, markers and their locks), `crates/sq-draw-shell/src/shell_recovery.rs` (the question). |
 | Import diagnosis | `crates/sq-media/src/media_diagnosis.rs`. |
 
 ### Data flow

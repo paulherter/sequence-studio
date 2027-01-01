@@ -87,7 +87,7 @@ impl FileManager for SystemPlatform {
     fn reveal(&self, path: &Path) -> Result<(), String> {
         if !external_open_allowed() {
             BLOCKED_OPENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            eprintln!("sq: external reveal skipped (tests or offscreen run): {}", path.display());
+            sq_os::errln!("sq: external reveal skipped (tests or offscreen run): {}", path.display());
             return Ok(());
         }
         // Explorer exits with 1 even when it worked, so only a failed start is an error.
@@ -106,7 +106,7 @@ impl FileManager for SystemPlatform {
     fn open(&self, path: &Path) -> Result<(), String> {
         if !external_open_allowed() {
             BLOCKED_OPENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            eprintln!("sq: external open skipped (tests or offscreen run): {}", path.display());
+            sq_os::errln!("sq: external open skipped (tests or offscreen run): {}", path.display());
             return Ok(());
         }
         #[cfg(windows)]
@@ -174,16 +174,65 @@ fn shared_demuxer(path: &Path) -> Option<Arc<FFmpegDemuxer>> {
     FFmpegDemuxer::open_shared(path).ok()
 }
 
-/// One picture of `path` at `at`, `height` tall, decoded with FFmpeg (blocking).
-pub fn decode_thumbnail(path: &Path, at: Time, height: i64, aspect: Option<PixelAspect>) -> Option<Thumbnail> {
+/// Threads of a poster decoder: one picture does not need the cores playback needs.
+const POSTER_THREADS: i32 = 1;
+/// Decoders kept for the next posters of the same files (a clip's tiles ask many frames of one file; a 4K software
+/// decoder costs 30-60 ms to open).
+const KEPT_DECODERS: usize = 3;
+
+type Kept = (PathBuf, Arc<FFmpegDemuxer>, Arc<FFmpegVideoDecoder>);
+static KEPT: std::sync::Mutex<Vec<Kept>> = std::sync::Mutex::new(Vec::new());
+
+/// The demuxer and the one-thread decoder of `path`, the most recently used kept (`KEPT_DECODERS`).
+fn poster_decoder(path: &Path) -> Option<(Arc<FFmpegDemuxer>, Arc<FFmpegVideoDecoder>)> {
     let demuxer = shared_demuxer(path)?;
-    let index = demuxer.index().frame_at(at).unwrap_or(0);
-    let decoder = FFmpegVideoDecoder::new(Arc::clone(&demuxer), Id::from_u128(0), false, 0).ok()?;
-    let frames = decoder.decode_blocking(index..=index, None, None).ok()?;
-    let decoded = frames.first()?;
-    let rgba = decoded.frame.storage_as::<FFmpegFrame>()?.download_rgba().ok()?;
-    let (w, h) = (decoded.frame.width, decoded.frame.height);
-    Some(upright_thumbnail(&rgba, w, h, demuxer.rotation(), height, aspect))
+    {
+        let mut kept = KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(i) = kept.iter().position(|(p, d, _)| p == path && Arc::ptr_eq(d, &demuxer)) {
+            let hit = kept.remove(i);
+            let out = (Arc::clone(&hit.1), Arc::clone(&hit.2));
+            kept.push(hit);
+            return Some(out);
+        }
+    }
+    let decoder =
+        Arc::new(FFmpegVideoDecoder::new_background(Arc::clone(&demuxer), Id::from_u128(0), POSTER_THREADS).ok()?);
+    let mut kept = KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    kept.retain(|(p, _, _)| p != path);
+    if kept.len() >= KEPT_DECODERS {
+        kept.remove(0);
+    }
+    kept.push((path.to_path_buf(), Arc::clone(&demuxer), Arc::clone(&decoder)));
+    Some((demuxer, decoder))
+}
+
+/// A pool for poster decodes: its threads take the Background class once, at their start (a thread keeps its class, so the
+/// pool must run nothing else). It only reads, so whoever drops it (Quit) never waits for a file on a hanging disk.
+pub fn poster_pool(threads: usize) -> sq_runtime::WorkerPool {
+    sq_runtime::WorkerPool::threads_with_init(
+        threads,
+        Some(Arc::new(|| {
+            sq_os::thread::set_current_thread_role(sq_os::thread::Role::Background);
+        })),
+    )
+    .letting_go_after(sq_runtime::pool::QUIT_PATIENCE)
+}
+
+/// One picture of `path` at `at`, `height` tall, decoded with FFmpeg (blocking). Background work (run it on a `poster_pool`):
+/// one decoder thread, and it waits while the timeline plays or is scrubbed (`thumbnail_gate`).
+pub fn decode_thumbnail(path: &Path, at: Time, height: i64, aspect: Option<PixelAspect>) -> Option<Thumbnail> {
+    let (decoded, _waited) = crate::thumbnail_gate::run_when_clear(|stop| {
+        let _span = sq_os::trace::span_args("thumb", "decode", || format!("path={}", path.display()));
+        let (demuxer, decoder) = poster_decoder(path)?;
+        let index = demuxer.index().frame_at(at).unwrap_or(0);
+        // `stop` ends the decode between pictures when Play or a scrub starts: the thumbnail then waits and starts over.
+        let frames = decoder.decode_blocking_until(index..=index, None, None, Some(stop)).ok()?;
+        let decoded = frames.into_iter().next()?;
+        let rgba = decoded.frame.storage_as::<FFmpegFrame>()?.download_rgba().ok()?;
+        Some((rgba, decoded.frame.width, decoded.frame.height, demuxer.rotation()))
+    });
+    let (rgba, w, h, rotation) = decoded?;
+    Some(upright_thumbnail(&rgba, w, h, rotation, height, aspect))
 }
 
 /// A picture stored `width` x `source_height` and tagged with `rotation` (clockwise degrees, the display matrix) as the
@@ -331,8 +380,7 @@ mod tests {
                 .args(["-c", "copy"])
                 .arg(&rot));
         if !turned {
-            eprintln!("skipped: ffmpeg cannot write the rotated clip");
-            return;
+            sq_os::skip_test!("skipped: ffmpeg cannot write the rotated clip");
         }
         let t = decode_thumbnail(&rot, Time::ZERO, 120, None).expect("a poster");
         assert!(t.height > t.width, "portrait, not lying on its side: {}x{}", t.width, t.height);
@@ -342,5 +390,52 @@ mod tests {
     #[test]
     fn a_missing_file_gives_no_picture() {
         assert!(decode_thumbnail(Path::new("/no/such/file.mp4"), Time::ZERO, 64, None).is_none());
+    }
+
+    #[test]
+    fn posters_of_one_file_reuse_one_decoder_and_keep_at_most_three() {
+        let dir = std::env::temp_dir().join(format!("sq-poster-kept-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut files = Vec::new();
+        for n in 0..4 {
+            let f = dir.join(format!("c{n}.mp4"));
+            let ok = Command::new("ffmpeg")
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=25:duration=1"])
+                .args(["-c:v", "mpeg4"])
+                .arg(&f)
+                .output()
+                .is_ok_and(|o| o.status.success());
+            if !ok {
+                sq_os::skip_test!("skipped: ffmpeg cannot write a clip");
+            }
+            files.push(f);
+        }
+        let (_, first) = poster_decoder(&files[0]).expect("decoder");
+        let (_, again) = poster_decoder(&files[0]).expect("decoder");
+        assert!(Arc::ptr_eq(&first, &again), "the second poster of a file reuses its decoder");
+        assert!(decode_thumbnail(&files[0], Time::new(1, 25), 60, None).is_some());
+        for f in &files[1..] {
+            assert!(decode_thumbnail(f, Time::ZERO, 60, None).is_some());
+        }
+        let mine = KEPT.lock().unwrap().iter().filter(|(p, _, _)| p.starts_with(&dir)).count();
+        assert!(mine <= KEPT_DECODERS, "{mine} decoders kept");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Quit drops the panels and their pools: a file check or poster stuck on a sleeping disk must not keep the app alive.
+    #[test]
+    fn a_poster_pool_whose_file_hangs_does_not_hold_the_quit() {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (started_tx, started) = std::sync::mpsc::channel::<()>();
+        let pool = super::poster_pool(1);
+        pool.execute(move || {
+            let _ = started_tx.send(());
+            let _ = held.recv_timeout(std::time::Duration::from_secs(20));
+        });
+        started.recv().expect("the job hangs on its worker");
+        let from = std::time::Instant::now();
+        drop(pool);
+        assert!(from.elapsed() < std::time::Duration::from_secs(5), "waited {:?}", from.elapsed());
+        drop(release);
     }
 }

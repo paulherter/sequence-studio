@@ -105,15 +105,16 @@ fn the_wav_header_of_an_empty_take_is_valid() {
 #[test]
 fn the_default_microphone_records_a_file() {
     if !CpalMic::available() {
-        return;
+        sq_os::skip_test!("not checked: if !CpalMic::available()");
     }
     let path = tmp("hardware");
-    let Ok(take) = MicTake::start(Box::new(CpalMic::new()), &path) else { return };
+    let Ok(take) = MicTake::start(Box::new(CpalMic::new()), &path) else {
+        sq_os::skip_test!("not checked: let Ok(take) = MicTake::start(Box::new(CpalMic::new()), &path)");
+    };
     std::thread::sleep(std::time::Duration::from_millis(400));
     let frames = take.finish().unwrap();
     if frames == 0 {
-        eprintln!("skipped: the default input delivered no samples in 0.4 s");
-        return;
+        sq_os::skip_test!("skipped: the default input delivered no samples in 0.4 s");
     }
     assert!(frames > 48_000 / 10, "{frames}");
     let (rate, samples) = read_wav(&path);

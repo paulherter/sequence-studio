@@ -32,3 +32,7 @@ website/
 target/
 dlgshots/
 .sq-commit
+
+# scripts/loop.sh: project copies, app bundle, runs (private media paths, never commit)
+loop.noindex/
+__pycache__/

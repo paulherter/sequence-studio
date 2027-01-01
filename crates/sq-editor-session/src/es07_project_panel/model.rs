@@ -323,6 +323,12 @@ pub struct ProjectPanelModel {
     pub(super) import_failure_reasons: Vec<FileReason>,
     pub(super) audio_dropped_imports: Vec<FileCodec>,
     pub(super) offline: BTreeSet<Id>,
+    /// When the files were last checked.
+    pub(super) offline_checked: Option<std::time::Instant>,
+    /// A check running on a worker: the items whose file is missing. A check on this thread drops it.
+    offline_look: Option<std::sync::mpsc::Receiver<BTreeSet<Id>>>,
+    /// Called on the worker when that check is done.
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(super) health: ProjectHealth,
     pub(super) project_error: Option<(String, String)>,
     pub(super) imported_project_names: Vec<String>,
@@ -338,6 +344,10 @@ pub struct ProjectPanelModel {
     pub(super) timecode_started: RefCell<BTreeSet<Id>>,
     pub(super) spoken_cache: RefCell<Option<(u64, String, BTreeSet<Id>)>>,
 }
+
+/// How old the last check of the media files may be when an edit comes: every step of a drag is an edit, one check of all
+/// files per step made it stutter.
+const OFFLINE_CHECK_EVERY: Duration = Duration::from_secs(2);
 
 impl ProjectPanelModel {
     // Swift: ProjectPanelModel.swift:209
@@ -372,6 +382,9 @@ impl ProjectPanelModel {
             import_failure_reasons: Vec::new(),
             audio_dropped_imports: Vec::new(),
             offline: BTreeSet::new(),
+            offline_checked: None,
+            offline_look: None,
+            wake: None,
             health: ProjectHealth::default(),
             project_error: None,
             imported_project_names: Vec::new(),
@@ -698,6 +711,8 @@ impl ProjectPanelModel {
     pub fn set_project(&mut self, p: Project) {
         let mut p = p;
         p.normalize_bins();
+        // One stat call per file: only a changed media list needs it (every step of a slider drag comes through here).
+        let same_media = p.media == self.project.media;
         self.project = p;
         if self.project.bin(self.current_bin).is_none() {
             self.current_bin = self.project.root_bin.id;
@@ -705,17 +720,68 @@ impl ProjectPanelModel {
         if self.project.bin(self.browse_bin).is_none() {
             self.browse_bin = self.project.root_bin.id;
         }
-        self.schedule_offline_refresh();
+        self.take_offline_look();
+        if !same_media {
+            self.schedule_offline_refresh();
+        } else if self.offline_checked.is_none_or(|t| t.elapsed() >= OFFLINE_CHECK_EVERY) {
+            // Still now and then while the media stay the same: a file can vanish while the app keeps the focus.
+            self.start_offline_look();
+        }
         self.version += 1;
     }
 
     /// Re-checks the files of all media items. Offline means nothing is at the stored path.
     // Swift: ProjectPanelModel.swift:238
     pub fn refresh_offline(&mut self) {
+        self.offline_checked = Some(std::time::Instant::now());
+        self.offline_look = None;
         let status = &self.deps.status;
         self.offline = self.project.media.iter().filter(|m| status(m) == MediaStatus::Missing).map(|m| m.id).collect();
         self.health = self.health_now();
         self.version += 1;
+    }
+
+    /// Runs `wake` when a check of the files on a worker is done, so its result shows without waiting for input.
+    pub fn set_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.wake = Some(wake);
+    }
+
+    /// Checks the files on a worker: a disk that sleeps or a slow network drive can hold one stat call for seconds, and
+    /// the hand may be in the middle of a drag. One check at a time; [`Self::take_offline_look`] takes the result.
+    fn start_offline_look(&mut self) {
+        if self.offline_look.is_some() {
+            return;
+        }
+        self.offline_checked = Some(std::time::Instant::now());
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.offline_look = Some(rx);
+        let (media, status, wake) = (self.project.media.clone(), Arc::clone(&self.deps.status), self.wake.clone());
+        self.deps.pool.execute(move || {
+            let missing = media.iter().filter(|m| status(m) == MediaStatus::Missing).map(|m| m.id).collect();
+            // Nobody waits any more when a newer check was made meanwhile.
+            if tx.send(missing).is_ok()
+                && let Some(wake) = wake
+            {
+                wake();
+            }
+        });
+    }
+
+    /// Takes in what a check on a worker found, if it is done.
+    pub fn take_offline_look(&mut self) {
+        let Some(look) = &self.offline_look else { return };
+        match look.try_recv() {
+            Ok(missing) => {
+                self.offline_look = None;
+                if missing != self.offline {
+                    self.offline = missing;
+                    self.health = self.health_now();
+                    self.version += 1;
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.offline_look = None,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
     }
 
     fn health_now(&self) -> ProjectHealth {
@@ -772,8 +838,13 @@ impl ProjectPanelModel {
         if !body(&mut p, &mut *session.ids) || p == before {
             return false;
         }
+        let same_media = p.media == self.project.media;
         self.project = p.clone();
         self.version += 1;
+        // The next `set_project` brings these media again and sees no change, so the files are checked here.
+        if !same_media {
+            self.schedule_offline_refresh();
+        }
         session.perform(name, coalescing, move |sp| *sp = p);
         true
     }

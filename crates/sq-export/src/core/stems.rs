@@ -2,6 +2,7 @@
 
 use super::error::{CancelToken, ExportError};
 use super::settings::{AudioFileFormat, AudioSettings, ExportSettings};
+use super::staging::StagedOutput;
 use super::traits::{AudioSource, ExportEncoding};
 use serde::{Deserialize, Serialize};
 use sq_core_model::{AudioTag, Timeline, TrackKind};
@@ -244,15 +245,14 @@ impl StemExporter {
         let n = stems.len() as f64;
         for (i, stem) in stems.iter().enumerate() {
             cancel.check()?;
-            let url = directory.join(&names[i]);
             let done = i as f64;
-            if url.exists() {
-                std::fs::remove_file(&url).map_err(|e| ExportError::from_io(&e))?;
-            }
             let mut src = audio_for(stem)?;
-            encoder.export_audio_file(src.as_mut(), format, duration, settings, &url, cancel, &mut |p| {
+            // The stem of an earlier export stays until this one is complete.
+            let staged = StagedOutput::new(&directory.join(&names[i]))?;
+            encoder.export_audio_file(src.as_mut(), format, duration, settings, staged.path(), cancel, &mut |p| {
                 progress((done + p) / n)
             })?;
+            let url = staged.commit()?;
             out.push(StemWritten { stem: stem.clone(), url });
         }
         progress(1.0);

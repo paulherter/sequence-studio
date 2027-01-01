@@ -169,10 +169,10 @@ fn leave_mode_keeps_the_files_where_they_are() {
 
 #[test]
 fn ask_mode_asks_after_the_clip_landed_and_copy_copies() {
-    let t = Setup::new("ask-copy", None);
+    let t = Setup::new("ask-copy", Some(OutsideMediaMode::Ask));
     let a = Setup::file(&t.elsewhere, "a.mov", "aaa");
     t.start(vec![a.clone()], false);
-    assert!(t.rig.has_dialog(), "the default is Ask each time");
+    assert!(t.rig.has_dialog(), "the project says Ask each time");
     assert_eq!(t.paths(), [s(&a)], "the clip is in the project and uses the original while the question is up");
     assert!(!t.files_imported().exists(), "nothing is copied before the answer");
     answer_swept(&t.rig, SQDialogResponse::FIRST);
@@ -182,18 +182,20 @@ fn ask_mode_asks_after_the_clip_landed_and_copy_copies() {
 
 #[test]
 fn ask_mode_leave_keeps_the_original_and_esc_counts_as_leave() {
-    let t = Setup::new("ask-leave", None);
+    let t = Setup::new("ask-leave", Some(OutsideMediaMode::Ask));
     let a = Setup::file(&t.elsewhere, "a.mov", "aaa");
     t.start(vec![a.clone()], false);
+    type_into(&t.rig, "always", FormValue::Bool(false));
     answer_swept(&t.rig, SQDialogResponse::THIRD);
     assert_eq!(t.paths(), [s(&a)]);
     assert!(!t.files_imported().exists());
-    assert!(t.rig.with(|r| r.session.project().media_policy.is_none()), "no \"always\": nothing is remembered");
+    let outside = t.rig.with(|r| r.session.project().media_policy.as_ref().and_then(|p| p.outside));
+    assert_eq!(outside, Some(OutsideMediaMode::Ask), "no \"always\": nothing is remembered");
 }
 
 #[test]
 fn esc_is_not_remembered_the_next_import_asks_again() {
-    let t = Setup::new("esc-asks-again", None);
+    let t = Setup::new("esc-asks-again", Some(OutsideMediaMode::Ask));
     let a = Setup::file(&t.elsewhere, "a.mov", "aaa");
     t.start(vec![a], false);
     // The real key, not a canned answer: the dialog's own Esc path.
@@ -207,9 +209,10 @@ fn esc_is_not_remembered_the_next_import_asks_again() {
 
 #[test]
 fn a_folder_import_with_an_unreadable_file_still_asks_about_the_readable_ones() {
-    let t = Setup::new("ask-after-corrupt", None);
+    let t = Setup::new("ask-after-corrupt", Some(OutsideMediaMode::Ask));
     let a = Setup::file(&t.elsewhere, "a.mov", "aaa");
     t.start(vec![a], false);
+    type_into(&t.rig, "always", FormValue::Bool(false));
     answer_swept(&t.rig, SQDialogResponse::THIRD);
     let bad = Setup::file(&t.elsewhere, "corrupt.mp4", "xxx");
     let b = Setup::file(&t.elsewhere, "b.mov", "bbb");
@@ -219,7 +222,7 @@ fn a_folder_import_with_an_unreadable_file_still_asks_about_the_readable_ones() 
 
 #[test]
 fn always_remembers_the_answer_in_the_project() {
-    let t = Setup::new("ask-always", None);
+    let t = Setup::new("ask-always", Some(OutsideMediaMode::Ask));
     let a = Setup::file(&t.elsewhere, "a.mov", "aaa");
     t.start(vec![a], false);
     type_into(&t.rig, "always", FormValue::Bool(true));
@@ -271,11 +274,13 @@ fn library_items_are_copied_into_files_library_and_never_asked_about() {
 
 #[test]
 fn a_file_the_app_made_is_copied_without_asking() {
-    let t = Setup::new("generated", None);
-    let take = Setup::file(&t.elsewhere, "Voiceover.wav", "voice");
-    t.start(vec![take], true);
-    assert!(!t.rig.has_dialog());
-    assert_eq!(t.paths(), [s(&t.files_imported().join("Voiceover.wav"))]);
+    for mode in [None, Some(OutsideMediaMode::Ask), Some(OutsideMediaMode::Leave)] {
+        let t = Setup::new(&format!("generated-{mode:?}"), mode);
+        let take = Setup::file(&t.elsewhere, "Voiceover.wav", "voice");
+        t.start(vec![take], true);
+        assert!(!t.rig.has_dialog());
+        assert_eq!(t.paths(), [s(&t.files_imported().join("Voiceover.wav"))], "{mode:?}");
+    }
 }
 
 #[test]
@@ -305,19 +310,32 @@ fn the_menu_rows_show_the_session_default_until_the_project_chooses() {
     assert!(!state.copy_library_items);
 }
 
+/// F2 of the TikTok acceptance: a shoot is used where it lies. No question, no gigabytes copied by Enter.
 #[test]
-fn enter_on_the_question_copies_in_a_project_opened_from_its_folder() {
-    // FINAL-LIN-4 row 4: Enter (Copy is the default) copied nothing in a project opened from a path.
-    for mode in [None, Some(OutsideMediaMode::Ask)] {
-        let t = Setup::opened(&format!("opened-enter-{mode:?}"), "Film/Film.sqproj", mode);
-        let a = Setup::file(&t.elsewhere, "a.mov", "aaa");
-        t.start(vec![a.clone()], false);
-        assert!(t.rig.has_dialog(), "{mode:?}: an outside file asks");
-        t.rig.key(sq_draw::InputKey::Enter, sq_draw::InputModifiers::NONE);
-        t.rig.rt.run_until_stalled();
-        assert_eq!(t.paths(), [s(&t.files_imported().join("a.mov"))], "{mode:?}: Enter is Copy");
-        assert!(t.files_imported().join("a.mov").exists(), "{mode:?}: the copy is on disk");
+fn without_a_choice_files_are_used_where_they_lie_and_nothing_asks() {
+    for t in [Setup::new("default-stays", None), Setup::opened("default-opened", "Film/Film.sqproj", None)] {
+        let files = vec![Setup::file(&t.elsewhere, "a.mov", "aaa"), Setup::file(&t.elsewhere, "b.mov", "bbb")];
+        t.start(files.clone(), false);
+        assert!(!t.rig.has_dialog(), "no question");
+        assert_eq!(t.paths(), files.iter().map(|p| s(p)).collect::<Vec<_>>());
+        assert!(!t.files_imported().exists(), "nothing is copied");
     }
+}
+
+/// A project made while every import asked carries "ask": Enter leaves the files in place, and it asks only once.
+#[test]
+fn enter_on_the_question_leaves_the_files_and_the_project_asks_no_more() {
+    let t = Setup::opened("opened-enter", "Film/Film.sqproj", Some(OutsideMediaMode::Ask));
+    let a = Setup::file(&t.elsewhere, "a.mov", "aaa");
+    t.start(vec![a.clone()], false);
+    assert!(t.rig.has_dialog(), "the project says ask");
+    t.rig.key(sq_draw::InputKey::Enter, sq_draw::InputModifiers::NONE);
+    t.rig.rt.run_until_stalled();
+    let b = Setup::file(&t.elsewhere, "b.mov", "bbb");
+    t.start(vec![b.clone()], false);
+    assert!(!t.rig.has_dialog(), "asked once");
+    assert_eq!(t.paths(), [s(&a), s(&b)]);
+    assert!(!t.files_imported().exists(), "Enter copies nothing");
 }
 
 #[test]

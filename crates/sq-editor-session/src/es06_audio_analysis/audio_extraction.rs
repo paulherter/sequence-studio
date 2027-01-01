@@ -8,6 +8,7 @@ use sq_core_model::{Clip, MediaRef, SequenceFormat, Timeline, Track, TrackKind};
 use sq_core_time::{IdSource, Time, TimeRange};
 use sq_export::core::error::{CancelToken, ExportError};
 use sq_export::core::settings::{AudioFileFormat, AudioSettings};
+use sq_export::core::staging::StagedOutput;
 use sq_export::core::traits::{AudioSource, ExportEncoding};
 
 /// Why a sound could not be extracted.
@@ -112,12 +113,20 @@ impl AudioExtraction {
         let settings = AudioSettings { sample_rate: t.format.audio_sample_rate, ..AudioSettings::default() };
         let run = (|| {
             let mut source = audio_for(&t)?;
-            encoder.export_audio_file(source.as_mut(), AudioFileFormat::M4a, duration, &settings, url, cancel, progress)
+            let staged = StagedOutput::new(url)?;
+            let to = staged.path();
+            encoder.export_audio_file(
+                source.as_mut(),
+                AudioFileFormat::M4a,
+                duration,
+                &settings,
+                to,
+                cancel,
+                progress,
+            )?;
+            staged.commit()
         })();
-        run.map(|_| ()).map_err(|e| {
-            let _ = std::fs::remove_file(url);
-            AudioExtractionFailure::Export(e)
-        })
+        run.map(|_| ()).map_err(AudioExtractionFailure::Export)
     }
 
     /// Extract Audio to a library item: writes "Name (audio).m4a" into `folder` (default: the project folder, else next

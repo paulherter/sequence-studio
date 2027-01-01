@@ -6,16 +6,19 @@ use std::path::Path;
 use sq_core_audio::tone_generator::{ToneClipExt, ToneSpec};
 use sq_core_edit::generators::GeneratorsExt;
 use sq_core_graphics::format_variants_view::{ProjectVariantsExt, TimelineVariantsExt, VariantError};
+use sq_core_graphics::graphics_create::GraphicCreateTargetExt;
 use sq_core_graphics::graphics_editing::ProjectGraphicsExt;
-use sq_core_graphics::graphics_make_graphic::ProjectMakeGraphicExt;
-use sq_core_graphics::graphics_move_out::{GraphicsLayerDestination, ProjectMoveOutExt};
+use sq_core_graphics::graphics_make_graphic::{ProjectMakeGraphicExt, TimelineMakeGraphicExt};
+use sq_core_graphics::graphics_move_out::{
+    ExtractedLayer, GraphicsLayerDestination, GraphicsMoveOutExt, ProjectMoveOutExt,
+};
 use sq_core_graphics::lottie_generator::{LottieImportError, LottieInfo, LottieLimits, ProjectLottieExt};
 use sq_core_graphics::shape_generator::ProjectShapeExt;
 use sq_core_model::anchored_animation::AnimationSet;
 use sq_core_model::project_media_ops::GeneratorPlacement;
 use sq_core_model::{
-    AnimatedProperty, Clip, ClipEffect, EditError, GraphicsLayer, SequenceFormat, ShapeKind, Track, TrackKind,
-    TransitionKind,
+    AnimatedProperty, Clip, ClipEffect, EditError, GraphicsContent, GraphicsLayer, SequenceFormat, ShapeKind, Timeline,
+    Track, TrackKind,
 };
 use sq_core_time::keyframes_model::Vec2;
 use sq_core_time::{Id, Time, TimeRange};
@@ -328,6 +331,98 @@ impl EditorSession {
         new_id
     }
 
+    /// The Graphic new texts at `time` go into: the picked one, else one on a targeted track, else the topmost one that shows
+    /// there. Locked tracks take nothing. `None`: a new Graphic is made.
+    fn text_target(&self, time: Time) -> Option<Id> {
+        let t = self.active_timeline()?;
+        t.graphic_create_target(&self.selection, time).or_else(|| {
+            let open = |t: &&Track| t.kind == TrackKind::Video && t.is_visible && !t.is_locked;
+            let mut tracks = t.tracks.iter().rev().filter(open);
+            tracks.find_map(|t| t.clips().iter().find(|c| c.is_graphics() && c.timeline().contains(time)).map(|c| c.id))
+        })
+    }
+
+    /// Adds texts (`layers`, keys counted from their start) at `at` (default: playhead) for `duration`: on top of the
+    /// Graphic there (`text_target`), else as a new Graphic. One undo step; the first new text is picked. Returns the Graphic;
+    /// a refusal is reported through `last_error`.
+    pub fn add_texts(&mut self, layers: Vec<GraphicsLayer>, at: Option<Time>, duration: Time) -> Option<Id> {
+        let fd = self.active_timeline().map(Timeline::frame_duration);
+        let start = at.unwrap_or(self.playhead);
+        let start = fd.map_or(start, |fd| start.snapped(fd));
+        match self.text_target(start) {
+            Some(clip) => self.add_texts_to(clip, layers, start, duration).then_some(clip),
+            None => {
+                let first = layers.first().map(|l| l.id);
+                let clip = self.add_graphics_clip(Some(start), None, duration, layers, true)?;
+                self.pick_graphic_layer(clip, first);
+                Some(clip)
+            }
+        }
+    }
+
+    /// Adds texts on top of Graphic `clip`, showing from `start` for `duration` as far as the Graphic goes.
+    fn add_texts_to(&mut self, clip: Id, layers: Vec<GraphicsLayer>, start: Time, duration: Time) -> bool {
+        let Some(t) = self.active_timeline() else { return false };
+        let Some(room) = t.tracks.iter().find_map(|t| t.clip(clip)).map(|c| c.timeline()) else { return false };
+        let fd = t.frame_duration();
+        let first = layers.first().map(|l| l.id);
+        let span = TimeRange::new(start, duration.snapped(fd).max(fd));
+        let mut layers = layers;
+        for l in &mut layers {
+            l.animation = l.animation.remapped(|t| t + start);
+            l.effects = l.effects.iter().map(|e| e.remapped(|t| t + start)).collect();
+        }
+        let items: Vec<ExtractedLayer> = layers.into_iter().map(|layer| ExtractedLayer { layer, span }).collect();
+        let r = self.perform_ids("Add Text", None, |p, ids| {
+            p.edit_graphics(clip, |d| {
+                d.insert_layers(&items, room.start, room.duration, None, false, ids);
+                Ok(())
+            })
+        });
+        if let Err(e) = r {
+            self.set_error(EditorSession::message_for(&e));
+            return false;
+        }
+        self.select(BTreeSet::from([clip]), BTreeSet::new());
+        self.pick_graphic_layer(clip, first);
+        true
+    }
+
+    fn pick_graphic_layer(&mut self, clip: Id, layer: Option<Id>) {
+        if let Some(l) = layer {
+            self.set_graphic_layer_selection(Some(GraphicLayerSelection { clip, layers: BTreeSet::from([l]) }));
+        }
+    }
+
+    /// `template` as a text of a Graphic.
+    fn text_layer(&mut self, template: &TextTemplate) -> Option<GraphicsLayer> {
+        match TextGenerator::make_ref(template, None) {
+            Ok(g) => Some(GraphicsLayer::text(self.ids.next_id(), g, &template.name)),
+            Err(e) => {
+                self.set_error(e.to_string());
+                None
+            }
+        }
+    }
+
+    /// A text template picked in the Library: a text at the playhead (see `add_texts`). Returns the Graphic it is in.
+    pub fn add_text(&mut self, template: &TextTemplate, duration: Time) -> Option<Id> {
+        let layer = self.text_layer(template)?;
+        self.add_texts(vec![layer], None, duration)
+    }
+
+    /// A text template dropped at `at` on `track`: it joins a Graphic it lands on, elsewhere it makes a text clip there.
+    /// Returns that clip.
+    pub fn drop_text(&mut self, template: &TextTemplate, at: Time, track: Option<Id>, duration: Time) -> Option<Id> {
+        let on = |t: &&Track| Some(t.id) == track && !t.is_locked;
+        let hit = |c: &&Clip| c.is_graphics() && c.timeline().contains(at);
+        let under =
+            self.active_timeline().and_then(|t| t.tracks.iter().find(on)?.clips().iter().find(hit).map(|c| c.id));
+        let Some(clip) = under else { return self.add_text_clip(template, Some(at), track, duration, None, false) };
+        let layer = self.text_layer(template)?;
+        self.add_texts_to(clip, vec![layer], at, duration).then_some(clip)
+    }
+
     /// Edits the layers of graphics clip `id` as one undo step (`key`: consecutive edits with the same key merge).
     /// Returns whether it was applied; a refusal (locked track) goes to `last_error`.
     // Swift: EditorSession+Graphics.swift:35
@@ -355,11 +450,76 @@ impl EditorSession {
         *self.history.current() != before
     }
 
-    /// Make Graphic: turns the selected text or shape clip into a graphics clip (one undo step).
+    /// Words, style or animations of text `layer` inside Graphic `clip`; its keys and time range stay. Edits of one gesture
+    /// (`continues_gesture`) merge into one step. False when nothing changed: a locked text or track, or no such text.
+    pub fn update_graphic_text(
+        &mut self,
+        clip: Id,
+        layer: Id,
+        template: &TextTemplate,
+        animations: Option<&AnimationSet>,
+        continues_gesture: bool,
+    ) -> bool {
+        if !continues_gesture {
+            self.gesture_counter += 1;
+        }
+        let generator = match TextGenerator::make_ref(template, animations) {
+            Ok(g) => g,
+            Err(e) => {
+                self.set_error(e.to_string());
+                return false;
+            }
+        };
+        let key = format!("text:{clip}:{layer}:{}", self.gesture_counter);
+        self.edit_graphics(clip, "Edit Text", Some(&key), |d| {
+            let Some(l) = d.layers.iter_mut().find(|l| l.id == layer && !l.is_locked) else { return };
+            let GraphicsContent::Text { generator: old } = &l.content else { return };
+            // A text named after its words keeps following them.
+            let short = |words: &str| words.chars().take(40).collect::<String>();
+            let follows = l.name == "Text" || TextGenerator::decode(old).is_ok_and(|(t, _)| short(&t.text) == l.name);
+            if follows && !template.text.is_empty() {
+                l.name = short(&template.text);
+            }
+            l.content = GraphicsContent::Text { generator };
+        })
+    }
+
+    /// Removes items of a Graphic, one undo step; with its last item the clip goes too. False when nothing changed.
+    pub fn delete_graphics_layers(&mut self, clip: Id, items: &BTreeSet<Id>) -> bool {
+        use sq_core_graphics::graphics_editing::GraphicsDocumentEditingExt as _;
+        let Some(doc) = self
+            .active_timeline()
+            .and_then(|t| t.tracks.iter().flat_map(|k| k.clips()).find(|c| c.id == clip))
+            .and_then(|c| c.graphics())
+        else {
+            return false;
+        };
+        if !doc.layers.iter().any(|l| items.contains(&l.id)) {
+            return false;
+        }
+        let done = if doc.layers.iter().all(|l| items.contains(&l.id)) {
+            self.select(BTreeSet::from([clip]), BTreeSet::new());
+            self.delete_selection(false, None);
+            !self.active_timeline().is_some_and(|t| t.tracks.iter().flat_map(|k| k.clips()).any(|c| c.id == clip))
+        } else {
+            self.edit_graphics(clip, "Delete Layers", None, |d| d.remove(items))
+        };
+        if done {
+            self.set_graphic_layer_selection(None);
+        }
+        done
+    }
+
+    /// Make Graphic: turns the selected text or shape clip into a graphics clip, or several of them into one with a layer
+    /// each (one undo step). `false`: nothing changed, `last_error` says why.
     // Swift: EditorSession+Graphics.swift:45
     pub fn make_graphic(&mut self) -> bool {
-        let (1, Some(id)) = (self.selection.len(), self.selection.iter().next().copied()) else { return false };
-        if !self.project().can_convert_to_graphics(id) {
+        if self.selection.len() > 1 {
+            return self.make_one_graphic();
+        }
+        let Some(id) = self.selection.iter().next().copied() else { return false };
+        if let Some(why) = self.project().make_graphic_blocker(id) {
+            self.set_error(why);
             return false;
         }
         match self.perform_ids("Make Graphic", None, |p, ids| p.convert_to_graphics(id, ids).map(|_| ())) {
@@ -369,6 +529,26 @@ impl EditorSession {
                 false
             }
         }
+    }
+
+    fn make_one_graphic(&mut self) -> bool {
+        let (picked, Some(t)) = (self.selection.clone(), self.active_timeline()) else { return false };
+        let tl = t.id;
+        if let Err(why) = t.one_graphic_track(&picked) {
+            self.set_error(why);
+            return false;
+        }
+        let mut made = None;
+        let r = self.perform_ids("Make Graphic", None, |p, ids| {
+            made = Some(p.make_one_graphic(tl, &picked, ids)?);
+            Ok(())
+        });
+        if let Err(e) = r {
+            self.set_error(EditorSession::message_for(&e));
+            return false;
+        }
+        self.select(made.into_iter().collect(), BTreeSet::new());
+        true
     }
 
     /// Places a built-in sticker or lower third as a Graphics clip, one undo step.
@@ -580,8 +760,8 @@ impl EditorSession {
         self.look(&r, store).map(|_| r)
     }
 
-    /// Sequence > Add Title: ONE Graphic clip at the playhead with the title's text layers, styled and animated by the
-    /// last-used Look. One undo step. Returns the clip's ID in a vector; empty when refused.
+    /// Sequence > Add Title: the title's text layers at the playhead, styled and animated by the last-used Look, in the
+    /// Graphic there or in ONE new Graphic clip (see `add_texts`). One undo step. Returns the clip's ID in a vector; empty when refused.
     // Swift: EditorSession+Title.swift:62
     pub fn add_title(
         &mut self,
@@ -595,36 +775,47 @@ impl EditorSession {
             return Vec::new();
         };
         let look = self.last_used_text_look(look_defaults, store).and_then(|r| self.look(&r, store).map(|l| (r, l)));
-        let mut layers = Vec::new();
-        for part in TitleBuilder::parts(&t.format) {
-            let mut template = part.template.clone();
-            let mut anims = None;
-            if let Some((r, l)) = &look {
-                let (given, a) = Self::giving_look(l, &r.token(), &template, None);
-                anims = a;
-                template = given;
+        let part = TitleBuilder::part(&t.format);
+        let start = at.unwrap_or(self.playhead).snapped(t.frame_duration());
+        let position = self.free_line(&t.format, start, part.position, part.template.style.size);
+        let mut template = part.template;
+        let mut anims = None;
+        if let Some((r, l)) = &look {
+            (template, anims) = Self::giving_look(l, &r.token(), &template, None);
+        }
+        let generator = match TextGenerator::make_ref(&template, anims.as_ref()) {
+            Ok(g) => g,
+            Err(e) => {
+                self.set_error(e.to_string());
+                return Vec::new();
             }
-            let generator = match TextGenerator::make_ref(&template, anims.as_ref()) {
-                Ok(g) => g,
-                Err(e) => {
-                    self.set_error(e.to_string());
-                    return Vec::new();
-                }
-            };
-            let mut layer = GraphicsLayer::text(self.ids.next_id(), generator, &template.text);
-            layer.animation.position = AnimatedProperty::new(part.position);
-            layers.push(layer);
-        }
-        let first = layers.first().map(|l| l.id);
-        let Some(id) = self.add_graphics_clip(at, None, duration, layers, true) else { return Vec::new() };
-        if let Some(first) = first {
-            self.set_graphic_layer_selection(Some(GraphicLayerSelection { clip: id, layers: BTreeSet::from([first]) }));
-        }
-        vec![id]
+        };
+        let mut layer = GraphicsLayer::text(self.ids.next_id(), generator, &template.text);
+        layer.animation.position = AnimatedProperty::new(position);
+        self.add_texts(vec![layer], at, duration).into_iter().collect()
+    }
+
+    /// `position`, moved down line by line while a text of the Graphic a new one joins at `start` stands there already.
+    fn free_line(&self, format: &SequenceFormat, start: Time, position: Vec2, size: f64) -> Vec2 {
+        let clips = self.active_timeline().into_iter().flat_map(|t| t.tracks.iter());
+        let target = self.text_target(start).and_then(|id| {
+            let mut clips = clips;
+            clips.find_map(|t| t.clip(id))
+        });
+        let Some((clip, doc)) = target.and_then(|c| Some((c, c.graphics()?))) else { return position };
+        let local = start - clip.start;
+        let texts = doc.layers.iter().filter(|l| l.is_text() && l.is_visible && l.is_shown(local));
+        let taken: Vec<Vec2> = texts.map(|l| l.animation.position.value_at_local(local)).collect();
+        let line = (size * TitleBuilder::LINE).round();
+        let lines = (0..).map(|n| Vec2::new(position.x, position.y + line * f64::from(n)));
+        let mut inside = lines.take_while(|p| p.y + line / 2.0 < format.height as f64 / 2.0);
+        inside
+            .find(|p| taken.iter().all(|t| (t.x - p.x).abs() >= 1.0 || (t.y - p.y).abs() >= line / 2.0))
+            .unwrap_or(position)
     }
 }
 
-/// One text clip of the video title.
+/// The text of a new title.
 // Swift: EditorSession+Title.swift:12
 #[derive(Clone, Debug, PartialEq)]
 pub struct TitlePart {
@@ -632,48 +823,30 @@ pub struct TitlePart {
     pub template: TextTemplate,
     // Swift: EditorSession+Title.swift:14
     pub position: Vec2,
-    // Swift: EditorSession+Title.swift:15
-    pub transition: TransitionKind,
-    /// Move direction in degrees (270 = in from the left, 90 = from the right); `None` for Pop.
-    // Swift: EditorSession+Title.swift:17
-    pub direction: Option<f64>,
 }
 
-/// The video title: two lines, each its own text clip animated on its own.
+/// The video title: one text (Return makes the next line).
 // shortcut: the default title has no emoji layer (the Swift one had a fire emoji) because the portable text path cannot draw
 // Noto Color Emoji (CBDT bitmaps) on Linux; upgrade when CBDT/COLRv1 color glyphs render, then add the third part back.
 pub enum TitleBuilder {}
 
 impl TitleBuilder {
     // Swift: EditorSession+Title.swift:9
-    pub const PLACEHOLDER_TEXTS: [&'static str; 2] = ["Line One", "Line Two"];
+    /// What a new title says until something is typed.
+    pub const PLACEHOLDER: &'static str = "Title";
+    /// Distance of two lines, in text sizes.
+    const LINE: f64 = 1.25;
     // Swift: EditorSession+Title.swift:10
     pub const DEFAULT_DURATION: Time = Time::new(3, 1);
 
-    /// Lines in the upper third, line 2 under line 1. Sizes follow the frame's short side.
+    /// A line in the upper third; its size follows the frame's short side.
     // Swift: EditorSession+Title.swift:21
-    pub fn parts(format: &SequenceFormat) -> Vec<TitlePart> {
+    pub fn part(format: &SequenceFormat) -> TitlePart {
         let short = format.display_width().min(format.height) as f64;
-        let h = format.height as f64;
         let mut style = CaptionPresetLibrary::built_in().style(Some("title"));
         style.size = (short * 0.08).round();
         style.weight = FontWeight::Heavy;
-        let y1 = (-h * 0.22).round();
-        let t = Self::PLACEHOLDER_TEXTS;
-        let second_y = y1 + (style.size * 1.25).round();
-        vec![
-            TitlePart {
-                template: TextTemplate::new("Title Line 1", t[0], style.clone()),
-                position: Vec2::new(0.0, y1),
-                transition: TransitionKind::Move,
-                direction: Some(270.0),
-            },
-            TitlePart {
-                template: TextTemplate::new("Title Line 2", t[1], style),
-                position: Vec2::new(0.0, second_y),
-                transition: TransitionKind::Move,
-                direction: Some(90.0),
-            },
-        ]
+        let position = Vec2::new(0.0, (-format.height as f64 * 0.22).round());
+        TitlePart { template: TextTemplate::new("Title", Self::PLACEHOLDER, style), position }
     }
 }

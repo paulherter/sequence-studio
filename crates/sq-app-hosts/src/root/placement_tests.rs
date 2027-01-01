@@ -270,3 +270,64 @@ fn an_option_drop_replaces_the_clip_and_shift_lines_up_the_source_frame() {
     let (matched, _) = drop_on_clip(true, true);
     assert_ne!(replaced, matched, "Shift lines the Source frame up with the playhead");
 }
+
+/// Drags the second demo clip onto the middle of the video track number `up` and releases it there: the track it
+/// landed on, and whether the clips that were there are untouched. `source`: dragged out of the Source monitor.
+fn drop_on_video_track(up: usize, source: bool) -> (Id, Vec<Id>, bool) {
+    use sq_core_model::TrackKind;
+    let (mut root, mut rig, dir) = rig_and_root(Scenario::Plain);
+    assert!(root.source.as_mut().expect("source").open(&mut rig.cx(), Id::from_u128(902)));
+    let t = rig.session.active_timeline().expect("t").clone();
+    let (x, first_hit, shown) = point_on_a_clip(&mut root, &mut rig);
+    let scale = rig.cx().scale;
+    let own = t.tracks.iter().find(|k| k.clips().iter().any(|c| c.id == shown)).expect("track").id;
+    let panel = &mut root.timeline.inner().panel;
+    // The top of the clip's own row in window pixels ties the panel's rows to the window.
+    let mut top = first_hit;
+    while panel.clip_id(x, top - 1.0) == Some(shown) {
+        top -= 1.0;
+    }
+    let own_y = panel.geometry.rows(&t).iter().find(|r| r.track == own).expect("row").y;
+    // Row heights set by hand leave free space around the tracks, as in the reported project.
+    for k in t.tracks.iter() {
+        panel.geometry.height_overrides.insert(k.id, 28.0);
+    }
+    let rows = panel.geometry.rows(&t);
+    let target = t.tracks.iter().filter(|k| k.kind == TrackKind::Video).nth(up).expect("video track").id;
+    let row = rows.iter().find(|r| r.track == target).expect("row");
+    let y = top + ((row.y + row.height / 2.0 - own_y) * f64::from(scale)) as f32;
+    let before: Vec<_> = t.tracks.iter().flat_map(|k| k.clips()).map(|c| (c.id, c.timeline())).collect();
+    let ids = vec![Id::from_u128(902)];
+    if source {
+        use sq_draw_monitor::monitor_panel_source_drag::MonitorDragPhase as M;
+        for (phase, px, py) in [(M::Moved, x + 60.0, y + 40.0), (M::Moved, x, y), (M::Ended, x, y)] {
+            root.source_dragged(&mut rig.cx(), SourceStreams::Both, phase, px, py);
+        }
+    } else {
+        root.project_dragged(&mut rig.cx(), ids.clone(), DragPhase::Moved, (x + 60.0, y + 40.0));
+        root.project_dragged(&mut rig.cx(), ids.clone(), DragPhase::Moved, (x, y));
+        root.project_dragged(&mut rig.cx(), ids, DragPhase::Ended, (x, y));
+    }
+    let now = rig.session.active_timeline().expect("t");
+    let landed = now
+        .tracks
+        .iter()
+        .filter(|k| k.clips().iter().any(|c| !before.iter().any(|b| b.0 == c.id)))
+        .map(|k| k.id)
+        .collect();
+    let whole = before.iter().all(|b| now.tracks.iter().flat_map(|k| k.clips()).any(|c| (c.id, c.timeline()) == *b));
+    let _ = std::fs::remove_dir_all(&dir);
+    (target, landed, whole)
+}
+
+/// B-roll dropped over V2 or V3 must never overwrite the main take on V1/A1.
+#[test]
+fn a_clip_dropped_over_an_upper_track_lands_there_and_leaves_the_main_take_alone() {
+    for source in [false, true] {
+        for up in 1..4 {
+            let (target, landed, whole) = drop_on_video_track(up, source);
+            assert_eq!(landed.first(), Some(&target), "V{} source {source}", up + 1);
+            assert!(whole, "the main take was cut: V{} source {source}", up + 1);
+        }
+    }
+}

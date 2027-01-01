@@ -7,6 +7,7 @@
 
 mod color;
 mod color_match;
+mod effect_search_terms;
 mod effect_support;
 mod effects;
 mod helpers;
@@ -27,6 +28,7 @@ mod tests;
 pub(crate) use color::showing_matte;
 pub use color::*;
 pub use color_match::*;
+pub use effect_search_terms::*;
 pub use effect_support::*;
 pub use look_commands::*;
 pub use look_store::*;

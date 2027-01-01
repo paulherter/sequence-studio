@@ -12,7 +12,7 @@ pub mod timing;
 pub use commands::{ComputeEncoder, GpuCommands, RenderEncoder};
 pub use in_flight::{Admit, FRAMES_IN_FLIGHT, InFlight, WAIT_SLICE, Waited, wait_in_slices};
 
-use crate::frames::{GpuTexture, TexturePool, default_pool_bytes};
+use crate::frames::{GpuTexture, TexturePool};
 use crate::layout::{self, LayoutKind, PixelFormat};
 use crate::pipelines::{ComputePipeline, Layout, RenderPipeline};
 use crate::readback::StagingPool;
@@ -89,6 +89,10 @@ pub struct Gpu {
     pub(crate) chunks: ChunkPool,
     pub(crate) staging: StagingPool,
     features: wgpu::Features,
+    /// Vulkan driver cache and its file (`pipelines/warm.rs`).
+    /// Pipelines being compiled right now (one build per pipeline).
+    pub(crate) building: (Mutex<std::collections::HashSet<String>>, std::sync::Condvar),
+    pub(crate) pipeline_cache: Option<(wgpu::PipelineCache, std::path::PathBuf)>,
 }
 
 /// The wgpu backend of this platform: D3D12, Metal or Vulkan.
@@ -121,7 +125,9 @@ impl Gpu {
             | wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER
             | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
         let adapter = Self::pick_adapter(instance, surface, required).await?;
-        let mut optional = wgpu::Features::TEXTURE_FORMAT_16BIT_NORM | wgpu::Features::FLOAT32_FILTERABLE;
+        let mut optional = wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
+            | wgpu::Features::FLOAT32_FILTERABLE
+            | wgpu::Features::PIPELINE_CACHE;
         if timing::requested() {
             optional |= wgpu::Features::TIMESTAMP_QUERY;
         }
@@ -131,6 +137,7 @@ impl Gpu {
                 label: Some("sq-gpu"),
                 required_features: features,
                 required_limits: adapter.limits(),
+                memory_hints: memory_hints(),
                 ..Default::default()
             })
             .await
@@ -173,19 +180,25 @@ impl Gpu {
         let wanted = std::env::var("SQ_GPU_ADAPTER").ok();
         if let Some(i) = adapter::choose(&candidates, wanted.as_deref()) {
             let info = adapters[i].get_info();
-            eprintln!("gpu: using {} ({:?}, {:?}); adapters: {}", info.name, info.device_type, info.backend, listing());
+            sq_os::errln!(
+                "gpu: using {} ({:?}, {:?}); adapters: {}",
+                info.name,
+                info.device_type,
+                info.backend,
+                listing()
+            );
             return adapters.into_iter().nth(i).ok_or_else(|| GpuError::NoAdapter("adapter list changed".into()));
         }
         if !adapters.is_empty() {
             let missing =
                 adapters.iter().map(|a| format!("{:?}", required - a.features())).collect::<Vec<_>>().join(" | ");
-            eprintln!("gpu: no usable adapter; adapters: {}", listing());
+            sq_os::errln!("gpu: no usable adapter; adapters: {}", listing());
             return Err(GpuError::MissingFeature(format!(
                 "no adapter has them all ({missing}); adapters: {}",
                 listing()
             )));
         }
-        eprintln!("gpu: the system lists no adapter, asking for the high-performance one");
+        sq_os::errln!("gpu: the system lists no adapter, asking for the high-performance one");
         instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
@@ -198,7 +211,8 @@ impl Gpu {
 
     fn build(device: wgpu::Device, queue: wgpu::Queue, adapter: wgpu::Adapter, features: wgpu::Features) -> Gpu {
         let info = adapter.get_info();
-        let pool = TexturePool::new(default_pool_bytes(info.device_type));
+        let pipeline_cache = crate::pipelines::warm::open_cache(&device, &info, features);
+        let pool = TexturePool::new(info.device_type);
         let sampler = |label, address, filter, border| {
             device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some(label),
@@ -269,6 +283,8 @@ impl Gpu {
             pool,
             staging: StagingPool::default(),
             features,
+            building: Default::default(),
+            pipeline_cache,
         }
     }
 
@@ -442,11 +458,13 @@ impl Gpu {
     }
 
     /// A GPU-only texture for passes: sampled, storage (when the format allows), render target and copy source/target.
+    #[track_caller]
     pub fn texture(&self, width: u32, height: u32, format: PixelFormat) -> GpuTexture {
         GpuTexture::create(&self.device, width, height, format)
     }
 
     /// A pooled texture; goes back to the pool when dropped.
+    #[track_caller]
     pub fn acquire(self: &Arc<Self>, width: u32, height: u32, format: PixelFormat) -> crate::frames::PooledTexture {
         self.pool.acquire(self, width, height, format)
     }
@@ -459,6 +477,9 @@ impl Gpu {
     /// Rows of `bytes_per_row` into `texture` (2D, or the slices of a 3D table one after another).
     pub fn upload_texture(&self, texture: &GpuTexture, bytes: &[u8], bytes_per_row: u32) {
         let size = texture.texture().size();
+        let _span = sq_os::trace::span_args("xfer", "texture upload", || {
+            format!("{}x{} bytes={}", size.width, size.height, bytes.len())
+        });
         self.queue.write_texture(
             texture.texture().as_image_copy(),
             bytes,
@@ -510,6 +531,16 @@ impl Gpu {
     }
 }
 
+/// wgpu allocator policy: `SQ_GPU_MEMORY_HINTS=usage` asks for small blocks (an iGPU shares system RAM with the decoder),
+/// anything else keeps wgpu's performance default.
+// shortcut: env knob for the Windows iGPU measurement; make `usage` the default on shared-memory adapters once measured.
+fn memory_hints() -> wgpu::MemoryHints {
+    match std::env::var("SQ_GPU_MEMORY_HINTS").as_deref() {
+        Ok("usage") => wgpu::MemoryHints::MemoryUsage,
+        _ => wgpu::MemoryHints::Performance,
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -520,7 +551,7 @@ pub(crate) mod tests {
         GPU.get_or_init(|| match Gpu::new() {
             Ok(gpu) => Some(gpu),
             Err(e) => {
-                eprintln!("skipping GPU tests: {e}");
+                sq_os::errln!("skipping GPU tests: {e}");
                 None
             }
         })
@@ -529,9 +560,11 @@ pub(crate) mod tests {
 
     #[test]
     fn device_opens_with_three_samplers_first() {
-        let Some(gpu) = test_gpu() else { return };
+        let Some(gpu) = test_gpu() else {
+            sq_os::skip_test!("not checked: let Some(gpu) = test_gpu()");
+        };
         assert_eq!(gpu.sampler_views().len(), 3);
         assert!(gpu.supports(PixelFormat::Rgba16Float));
-        eprintln!("adapter: {} ({:?})", gpu.info().name, gpu.info().backend);
+        sq_os::errln!("adapter: {} ({:?})", gpu.info().name, gpu.info().backend);
     }
 }

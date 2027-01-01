@@ -92,7 +92,7 @@ impl EffectsEntry {
             || self.category.to_lowercase().contains(q)
             || EffectFolderOutline::display_name(&self.category).to_lowercase().contains(q)
             || EffectFolderOutline::kit_group(&self.category).to_lowercase().contains(q)
-            || crate::effects::effect_search_terms::EffectSearchTerms::terms(&self.id).iter().any(|t| t.contains(q))
+            || sq_editor_session::EffectSearchTerms::terms(&self.id).iter().any(|t| t.contains(q))
     }
 }
 
@@ -159,6 +159,7 @@ impl EffectsCatalog {
             e(ClipEffect::UNSHARP_MASK_KIND, "Unsharp Mask", "Blur & Sharpen", SQIcon::Triangle),
             e(ClipEffect::RADIAL_BLUR_KIND, "Radial Blur", "Blur & Sharpen", SQIcon::SunRays),
             e(ClipEffect::MOTION_BLUR_KIND, "Motion Blur", "Blur & Sharpen", SQIcon::CircleDashed),
+            e(EffectDragPayload::ADJUSTMENT_LAYER_ID, "Adjustment Layer", "Color & Basics", SQIcon::SlidersHorizontal),
             e(ClipEffect::INVERT_KIND, "Invert", "Color & Basics", SQIcon::Contrast),
             e(ClipEffect::COLOR_KIND, "Color", "Color & Basics", SQIcon::Palette),
             e(ClipEffect::BRIGHTNESS_CONTRAST_KIND, "Brightness & Contrast", "Color & Basics", SQIcon::SunDim),
@@ -406,6 +407,29 @@ mod tests {
             .find(|x| x.title.to_lowercase().contains("dissolve"))
             .map(|x| x.id)
             .unwrap_or_default()
+    }
+
+    /// Every effect and transition the panel lists is in Quick Apply's results for its title, its German name and each of
+    /// its other names.
+    #[test]
+    fn quick_apply_finds_every_effect_by_every_name() {
+        use sq_editor_session::{EffectSearchTerms, QuickApplyAction, QuickApplyRanking};
+        let rows = QuickApplyCatalog::items_for(&[], &[]);
+        assert!(!rows.is_empty());
+        for row in &rows {
+            let terms = match &row.action {
+                QuickApplyAction::Effect(kind) => EffectSearchTerms::terms(kind),
+                QuickApplyAction::Transition(k) => {
+                    EffectSearchTerms::terms(&sq_editor_session::EffectDragPayload::transition_id(*k))
+                }
+                _ => continue,
+            };
+            let german = sq_uikit::localization::SQL10n::string_in(&row.title, "de");
+            for name in [row.title.as_str(), &german].into_iter().chain(terms) {
+                let found = QuickApplyRanking::rank(&rows, name, &[], rows.len());
+                assert!(found.iter().any(|r| r.id == row.id), "{name} does not find {}", row.title);
+            }
+        }
     }
 
     #[test]

@@ -71,7 +71,7 @@ fn map_key(key: &Key, shift: bool, command: bool) -> Option<ErrorKey> {
 
 /// Puts `text` on the clipboard; whether it worked.
 fn copy_to_clipboard(text: String, what: &str) -> bool {
-    match arboard::Clipboard::new().and_then(|mut c| c.set_text(text)) {
+    match sq_platform::clipboard::write_text(text) {
         Ok(()) => {
             applog::info(&format!("start error: {what} copied"));
             true
@@ -355,7 +355,9 @@ mod tests {
     /// holds it and the click lands on the button under the first position (it used to land at (0, 0) and vanish).
     #[test]
     fn the_first_click_before_any_pointer_position_is_not_swallowed() {
-        let Some(atlas) = GlyphAtlas::inter(&fonts()) else { return };
+        let Some(atlas) = GlyphAtlas::inter(&fonts()) else {
+            sq_os::skip_test!("not checked: let Some(atlas) = GlyphAtlas::inter(&fonts())");
+        };
         let mut view = drawn_view(&atlas);
         let at = view.frame_of(sq_draw_shell::ErrorPart::OpenLog).expect("Open log is drawn");
         let (scale, none) = (2.0, sq_draw::InputModifiers::NONE);
@@ -373,7 +375,9 @@ mod tests {
 
     #[test]
     fn a_right_click_on_a_button_does_nothing() {
-        let Some(atlas) = GlyphAtlas::inter(&fonts()) else { return };
+        let Some(atlas) = GlyphAtlas::inter(&fonts()) else {
+            sq_os::skip_test!("not checked: let Some(atlas) = GlyphAtlas::inter(&fonts())");
+        };
         let mut view = drawn_view(&atlas);
         let at = view.frame_of(sq_draw_shell::ErrorPart::OpenLog).expect("Open log is drawn");
         let mut pointer = Pointer::default();
@@ -384,7 +388,9 @@ mod tests {
 
     #[test]
     fn the_screen_renders_on_the_cpu_in_both_themes_and_the_gpu_is_never_asked() {
-        let Some(atlas) = GlyphAtlas::inter(&fonts()) else { return };
+        let Some(atlas) = GlyphAtlas::inter(&fonts()) else {
+            sq_os::skip_test!("not checked: let Some(atlas) = GlyphAtlas::inter(&fonts())");
+        };
         let failure = StartFailure::new(StartCode::GpuNoAdapter, "starting the graphics", "no GPU adapter: none");
         let mut dark_view = ErrorView::new(failure.screen(Some("/tmp/sq.log".into())));
         let mut light_view = ErrorView::new(failure.screen(Some("/tmp/sq.log".into())));

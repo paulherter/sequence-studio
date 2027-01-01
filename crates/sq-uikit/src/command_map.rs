@@ -68,7 +68,7 @@ impl CommandMap {
     }
 
     /// The key a menu row, tooltip or list shows for `command` on `platform`: the first binding of the command (Global scope
-    /// first) that a key press there really runs as this command. The Mac presses every binding as written. Windows and
+    /// first) that a key press there really runs as this command. The Mac presses every binding as written, a German one the key that stands for it (`german_mac`). Windows and
     /// Linux have one Ctrl for the Mac's Command and Control, so a Control binding whose Ctrl twin is bound runs the twin
     /// (or, in another panel, a second command): that chord stays reachable from the menus and Quick Apply only ("Menu
     /// only" in the manual) and shows no key. They also type on the layout in use: a binding no key of it reaches shows
@@ -102,7 +102,10 @@ impl CommandMap {
         platform: sq_os::Platform,
         layout: Option<&sq_os::keyboard::ActiveKeyboard>,
     ) -> bool {
-        platform.key_text_style() == sq_os::KeyTextStyle::Symbols || (self.pc_press_runs(e) && self.types_on(e, layout))
+        if platform.key_text_style() == sq_os::KeyTextStyle::Symbols {
+            return crate::german_mac::shown(&e.binding, layout, self).is_some();
+        }
+        self.pc_press_runs(e) && self.types_on(e, layout)
     }
 
     /// [`CommandMap::shown_binding_for`] on the system the app runs on.
@@ -117,6 +120,11 @@ impl CommandMap {
         let (ctrl, alt) = (m.contains(M::COMMAND) || m.contains(M::CONTROL), m.contains(M::OPTION));
         let binds = |c: char, shift: bool| self.binds_press(Key::Char(layout_keys::map_char(c)), ctrl, alt, shift);
         layout_keys::typing(layout, c, m.contains(M::SHIFT), &binds).is_some()
+    }
+
+    /// Whether any scope binds exactly `b` (the Mac route: a chord is looked up as pressed).
+    pub fn binds(&self, b: &KeyBinding) -> bool {
+        self.table.values().any(|t| t.contains_key(b))
     }
 
     /// Whether any scope binds `key` for a press with these modifiers (the Windows and Linux route: `ctrl` reaches Command
@@ -182,28 +190,22 @@ impl CommandMap {
         let cell = if platform.command_is_cmd_key() { &MAC } else { &OTHER };
         cell.get_or_init(|| {
             let t = |k: M| KeyBinding::new(Key::Char('t'), k);
-            let timeline = CommandScope::Timeline;
-            let program = CommandScope::Program;
-            let trim_mode = EditorCommand::ToggleTrimMode;
+            let g = CommandScope::Global;
             Keymap::apply(
                 &[
                     // Q / E ripple-trim the previous / next edit to the playhead (Premiere: Q / W). Extend Edit moves from E to W.
                     KeymapOverride::new(
-                        timeline,
+                        g,
                         &KeyBinding::new(Key::Char('e'), M::EMPTY),
                         Some(&EditorCommand::RippleTrimNext),
                     ),
                     KeymapOverride::new(
-                        timeline,
+                        g,
                         &KeyBinding::new(Key::Char('w'), M::EMPTY),
                         Some(&EditorCommand::ExtendEdit),
                     ),
-                    // Shift+T stays Keyword at Playhead (our key since N5); Trim mode moves to Ctrl+Shift+T.
-                    KeymapOverride::new(timeline, &t(M::SHIFT), None),
-                    KeymapOverride::new(program, &t(M::SHIFT), None),
-                    KeymapOverride::new(CommandScope::Global, &t(M::SHIFT), Some(&EditorCommand::KeywordAtPlayhead)),
-                    KeymapOverride::new(timeline, &t(M::CONTROL | M::SHIFT), Some(&trim_mode)),
-                    KeymapOverride::new(program, &t(M::CONTROL | M::SHIFT), Some(&trim_mode)),
+                    // Shift+T is Keyword at Playhead (our key since N5).
+                    KeymapOverride::new(g, &t(M::SHIFT), Some(&EditorCommand::KeywordAtPlayhead)),
                 ],
                 &Self::premiere_default_for(platform),
             )
@@ -283,6 +285,7 @@ fn build_premiere_default(platform: sq_os::Platform) -> CommandMap {
     // Premiere's selection Group under our name (Cmd+G stays the layer Group); Make Subclip and Edit Original keep Premiere's keys.
     add(g, Key::Char('g'), M::COMMAND | M::OPTION, EditorCommand::Bundle);
     add(g, Key::Char('g'), M::COMMAND | M::OPTION | M::SHIFT, EditorCommand::Unbundle);
+    add(g, Key::Char('g'), M::OPTION, EditorCommand::Combine); // Final Cut's compound clip key; Alt+G on Windows and Linux
     add(g, Key::Char('u'), M::COMMAND, EditorCommand::MakeSubclip);
     add(g, Key::Char('e'), M::COMMAND, EditorCommand::EditOriginal);
     add(g, Key::Char('t'), M::COMMAND | M::OPTION, EditorCommand::SaveAsTemplate); // Save the selected title layers as a template
@@ -295,7 +298,7 @@ fn build_premiere_default(platform: sq_os::Platform) -> CommandMap {
     add(g, Key::Char('m'), M::CONTROL | M::OPTION, EditorCommand::ClearAllMarkers); // Premiere: Clear Selected / All Markers (Cmd+Opt+M stays Quick Export)
     add(g, Key::Char('p'), M::SHIFT, EditorCommand::TogglePunchIn); // W8.2: static punch-in on/off for the selected clips
     // N5 Keyword at Playhead (transcript word under the playhead -> big text clip) has no key here: Premiere's Shift+T is
-    // Trim mode. The SQ set keeps Shift+T for the keyword (see `sqDefault`).
+    // Trim mode, which has no key until something shows the mode. The SQ set keeps Shift+T for the keyword (see `sqDefault`).
     add(g, Key::Char('t'), M::COMMAND, EditorCommand::AddTitle); // Premiere's legacy New Title key: two lines + emoji, animated in
     add(g, Key::Char('c'), M::COMMAND | M::OPTION, EditorCommand::AutoCaptions); // transcribe the sequence + create captions in one go
     // Keyframe easing for the selected keyframes in Effect Controls (After Effects keys; Premiere has none). Needs fn on most Macs.
@@ -377,7 +380,7 @@ fn build_premiere_default(platform: sq_os::Platform) -> CommandMap {
         add(g, digit(i as i64 + 1), M::SHIFT, EditorCommand::FocusPanel(p));
     }
     add(g, Key::Char('0'), M::SHIFT, EditorCommand::FocusPanel(PanelID::ColorInspector)); // SH-18: Color follows the number row
-    // Shift+, nudges 10 frames left: selected keyframes when Effect Controls has focus, clips otherwise (Shift+. is Place on Top).
+    // Shift+, nudges 5 frames left: selected keyframes when Effect Controls has focus, clips otherwise (Shift+. is Place on Top).
     add(g, Key::Char(','), M::SHIFT, EditorCommand::NudgeLeft10);
     add(g, Key::Char('`'), M::EMPTY, EditorCommand::MaximizePanel);
     add(g, Key::Char('`'), M::SHIFT, EditorCommand::MaximizeActivePanel);
@@ -389,8 +392,10 @@ fn build_premiere_default(platform: sq_os::Platform) -> CommandMap {
     // Timeline
     add(t, Key::Up, M::EMPTY, EditorCommand::PreviousEditPoint);
     add(t, Key::Down, M::EMPTY, EditorCommand::NextEditPoint);
-    add(t, Key::Char('k'), M::COMMAND, EditorCommand::AddEdit);
-    add(t, Key::Char('k'), M::COMMAND | M::SHIFT, EditorCommand::AddEditAllTracks);
+    // The cutting keys work whatever panel has the keyboard, as in Premiere (Everywhere in the shortcut window): a click in
+    // the monitor or in Controls must not turn Q off. A field that types comes first, see `MenuKeys::blocked_while_typing`.
+    add(g, Key::Char('k'), M::COMMAND, EditorCommand::AddEdit);
+    add(g, Key::Char('k'), M::COMMAND | M::SHIFT, EditorCommand::AddEditAllTracks);
     add(t, Key::Char('k'), M::CONTROL, EditorCommand::JumpCutAlternate); // W8.1, next to Add Edit (Ctrl+Option+K is Add Keyframe)
     add(t, Key::Char('a'), M::CONTROL | M::SHIFT, EditorCommand::SplitEditAudio);
     add(t, Key::Char('v'), M::CONTROL | M::SHIFT, EditorCommand::SplitEditVideo); // J / L cut
@@ -400,13 +405,13 @@ fn build_premiere_default(platform: sq_os::Platform) -> CommandMap {
     add(t, Key::Char('j'), M::OPTION, EditorCommand::JCut);
     add(t, Key::Char('l'), M::OPTION, EditorCommand::LCut);
     add(t, Key::Delete, M::CONTROL, EditorCommand::CloseGapAtPlayhead);
-    add(t, Key::Char('q'), M::EMPTY, EditorCommand::RippleTrimPrevious);
-    add(t, Key::Char('w'), M::EMPTY, EditorCommand::RippleTrimNext);
-    add(t, Key::Char('e'), M::EMPTY, EditorCommand::ExtendEdit);
-    add(t, Key::Char('q'), M::SHIFT, EditorCommand::RollTrimPrevious);
-    add(t, Key::Char('w'), M::SHIFT, EditorCommand::RollTrimNext);
-    add(t, Key::Char('q'), M::OPTION, EditorCommand::TrimPrevious);
-    add(t, Key::Char('w'), M::OPTION, EditorCommand::TrimNext);
+    add(g, Key::Char('q'), M::EMPTY, EditorCommand::RippleTrimPrevious);
+    add(g, Key::Char('w'), M::EMPTY, EditorCommand::RippleTrimNext);
+    add(g, Key::Char('e'), M::EMPTY, EditorCommand::ExtendEdit);
+    add(g, Key::Char('q'), M::SHIFT, EditorCommand::RollTrimPrevious);
+    add(g, Key::Char('w'), M::SHIFT, EditorCommand::RollTrimNext);
+    add(g, Key::Char('q'), M::OPTION, EditorCommand::TrimPrevious);
+    add(g, Key::Char('w'), M::OPTION, EditorCommand::TrimNext);
     // Nudge the audio / video half of the nearest cut one frame (J / L cut fine tuning). Opt+Left/Right is Trim 1 frame,
     // so these take Ctrl+Opt (audio) and Ctrl+Opt+Shift (video); Ctrl+Opt+Left/Right was free in both sets.
     add(t, Key::Left, M::CONTROL | M::OPTION, EditorCommand::NudgeAudioEditLeft);
@@ -414,9 +419,7 @@ fn build_premiere_default(platform: sq_os::Platform) -> CommandMap {
     add(t, Key::Left, M::CONTROL | M::OPTION | M::SHIFT, EditorCommand::NudgeVideoEditLeft);
     add(t, Key::Right, M::CONTROL | M::OPTION | M::SHIFT, EditorCommand::NudgeVideoEditRight);
     add(t, Key::Char('t'), M::CONTROL, EditorCommand::ToggleTrimType);
-    add(CommandScope::Program, Key::Char('t'), M::CONTROL, EditorCommand::ToggleTrimType); // Trim mode keeps the keys on the Program monitor too
-    add(CommandScope::Program, Key::Char('t'), M::SHIFT, EditorCommand::ToggleTrimMode); // Premiere: Trim Edit
-    add(t, Key::Char('t'), M::SHIFT, EditorCommand::ToggleTrimMode); // Premiere: Trim Edit (the SQ set moves it to Ctrl+Shift+T)
+    add(CommandScope::Program, Key::Char('t'), M::CONTROL, EditorCommand::ToggleTrimType); // the selected edge keeps its key on the Program monitor too
     add(t, Key::Up, M::OPTION, EditorCommand::MoveSelectionUp);
     add(t, Key::Down, M::OPTION, EditorCommand::MoveSelectionDown);
     // Premiere parity (2026-10): select the next / previous clip on the track, jump to the selected clip's ends, slide by key.
@@ -433,8 +436,9 @@ fn build_premiere_default(platform: sq_os::Platform) -> CommandMap {
     add(t, Key::Left, M::COMMAND | M::OPTION | M::SHIFT, EditorCommand::SlipLeft5);
     add(t, Key::Right, M::COMMAND | M::OPTION | M::SHIFT, EditorCommand::SlipRight5);
     add(t, Key::Delete, M::EMPTY, EditorCommand::Delete);
-    add(t, Key::Delete, M::SHIFT, EditorCommand::RippleDelete);
-    add(t, Key::Char('s'), M::EMPTY, EditorCommand::ToggleSnapping);
+    add(g, Key::Delete, M::SHIFT, EditorCommand::RippleDelete);
+    add(g, Key::Delete, M::OPTION, EditorCommand::RippleDelete); // Premiere's key on the Mac
+    add(g, Key::Char('s'), M::EMPTY, EditorCommand::ToggleSnapping);
     add(t, Key::Char('g'), M::SHIFT, EditorCommand::ToggleMagnetic); // Fast Cut on/off (was Glue): Shift+G was free in both sets
     add(t, Key::Char('e'), M::CONTROL, EditorCommand::AppendToMainTrack);
     add(t, Key::Char('w'), M::CONTROL, EditorCommand::InsertSpacer); // Fast Cut verbs
@@ -451,7 +455,7 @@ fn build_premiere_default(platform: sq_os::Platform) -> CommandMap {
     add(g, Key::Char('v'), M::SHIFT, EditorCommand::Tool(EditorTool::Position));
     add(t, Key::Char('a'), M::COMMAND, EditorCommand::SelectAll);
     add(t, Key::Char('a'), M::COMMAND | M::SHIFT, EditorCommand::DeselectAll);
-    add(t, Key::Char('d'), M::EMPTY, EditorCommand::SelectClipAtPlayhead);
+    add(g, Key::Char('d'), M::EMPTY, EditorCommand::SelectClipAtPlayhead);
     add(t, Key::Up, M::SHIFT, EditorCommand::PreviousEditPointAnyTrack);
     add(t, Key::Down, M::SHIFT, EditorCommand::NextEditPointAnyTrack);
     // Nudge the selected clips (Cmd+arrows) or trim the selected edit (Opt+Shift+arrows; Opt+arrows is one frame, see AppController).
@@ -467,18 +471,18 @@ fn build_premiere_default(platform: sq_os::Platform) -> CommandMap {
     add(t, Key::Char('d'), M::CONTROL | M::SHIFT, EditorCommand::DetachAudio);
     add(t, Key::Char('l'), M::CONTROL | M::OPTION, EditorCommand::MatchLoudness);
     add(t, Key::Char('d'), M::CONTROL | M::OPTION, EditorCommand::AutoDuck); // were unbound
-    add(t, Key::Char('g'), M::EMPTY, EditorCommand::AudioGain);
-    add(t, Key::Char('['), M::EMPTY, EditorCommand::AudioGainDown);
-    add(t, Key::Char(']'), M::EMPTY, EditorCommand::AudioGainUp);
-    add(t, Key::Char('['), M::SHIFT, EditorCommand::AudioGainDown6);
-    add(t, Key::Char(']'), M::SHIFT, EditorCommand::AudioGainUp6);
+    add(g, Key::Char('g'), M::EMPTY, EditorCommand::AudioGain);
+    add(g, Key::Char('['), M::EMPTY, EditorCommand::AudioGainDown);
+    add(g, Key::Char(']'), M::EMPTY, EditorCommand::AudioGainUp);
+    add(g, Key::Char('['), M::SHIFT, EditorCommand::AudioGainDown6);
+    add(g, Key::Char(']'), M::SHIFT, EditorCommand::AudioGainUp6);
     add(t, Key::Char('r'), M::COMMAND, EditorCommand::SpeedDuration);
     add(t, Key::Char('r'), M::CONTROL | M::OPTION, EditorCommand::ReverseClip); // FCP and Resolve ship no key for it; free in both sets
     add(t, Key::Char('f'), M::EMPTY, EditorCommand::MatchFrame);
     add(t, Key::Char('r'), M::SHIFT, EditorCommand::ReverseMatchFrame);
-    add(t, Key::Char('='), M::EMPTY, EditorCommand::ZoomIn);
-    add(t, Key::Char('-'), M::EMPTY, EditorCommand::ZoomOut);
-    add(t, Key::Char('\\'), M::EMPTY, EditorCommand::ZoomFit);
+    add(g, Key::Char('='), M::EMPTY, EditorCommand::ZoomIn);
+    add(g, Key::Char('-'), M::EMPTY, EditorCommand::ZoomOut);
+    add(g, Key::Char('\\'), M::EMPTY, EditorCommand::ZoomFit);
     // Track heights: modifier combinations only, so plain +/-/\ stay timeline zoom.
     add(t, Key::Char('='), M::COMMAND, EditorCommand::VideoTracksTaller);
     add(t, Key::Char('-'), M::COMMAND, EditorCommand::VideoTracksShorter);
@@ -489,17 +493,17 @@ fn build_premiere_default(platform: sq_os::Platform) -> CommandMap {
     add(t, Key::Char('\\'), M::CONTROL, EditorCommand::ToggleFitTracks);
     add(t, Key::Char('='), M::SHIFT, EditorCommand::ExpandAllTracks);
     add(t, Key::Char('-'), M::SHIFT, EditorCommand::MinimizeAllTracks);
-    // Trim Backward/Forward 1 frame (Premiere: Opt+Left/Right), Ripple Delete is Shift+Delete only.
+    // Trim Backward/Forward 1 frame (Premiere: Opt+Left/Right), Ripple Delete is Shift+Delete and Option+Delete.
     add(t, Key::Left, M::OPTION, EditorCommand::TrimBackward);
     add(t, Key::Right, M::OPTION, EditorCommand::TrimForward);
     // Play In to Out (Option+K on the Mac; bound per panel bound per panel).
     for scope in [CommandScope::Program, CommandScope::Source, CommandScope::Project, CommandScope::Timeline] {
         add(scope, Key::Char('k'), M::OPTION, EditorCommand::PlayInToOut);
     }
-    // Go to Timecode (FCP: Ctrl+P) and Toggle Video / Audio Targets (Cmd+9 / Cmd+0): free in both sets.
+    // Go to Timecode (FCP: Ctrl+P) and Toggle Audio / Video Targets (Cmd+9 / Cmd+0, as in Premiere): free in both sets.
     add(g, Key::Char('p'), M::CONTROL, EditorCommand::GoToTimecode);
-    add(t, Key::Char('9'), M::COMMAND, EditorCommand::ToggleVideoTargets);
-    add(t, Key::Char('0'), M::COMMAND, EditorCommand::ToggleAudioTargets);
+    add(t, Key::Char('9'), M::COMMAND, EditorCommand::ToggleAudioTargets);
+    add(t, Key::Char('0'), M::COMMAND, EditorCommand::ToggleVideoTargets);
     // Add Keyframe (Ctrl+Option+K): the property last used in Controls. Option+K stays Play In to Out (a menu key shows on one item only).
     for scope in [CommandScope::Timeline, CommandScope::EffectControls] {
         add(scope, Key::Char('k'), M::CONTROL | M::OPTION, EditorCommand::AddKeyframe);
@@ -565,6 +569,14 @@ mod tests {
         vec![("premiere", CommandMap::premiere_default()), ("sq", CommandMap::sq_default())]
     }
 
+    #[test]
+    fn option_g_runs_combine_in_both_key_sets() {
+        for (name, m) in maps() {
+            assert_eq!(m.command_for(&ch('g', M::OPTION), None), Some(EditorCommand::Combine), "{name}");
+            assert_eq!(m.binding_for(&EditorCommand::Combine), Some(ch('g', M::OPTION)), "{name}");
+        }
+    }
+
     fn ch(c: char, m: M) -> KeyBinding {
         KeyBinding::new(Key::Char(c), m)
     }
@@ -594,28 +606,27 @@ mod tests {
     }
 
     #[test]
-    fn premiere_set_uses_shift_t_for_trim_mode() {
+    fn no_set_has_a_key_for_trim_mode_which_nothing_shows() {
         let shift_t = ch('t', M::SHIFT);
         let m = CommandMap::premiere_default();
         assert!(m.duplicates().is_empty());
-        assert_eq!(m.command_for(&shift_t, Some(PanelID::Timeline)), Some(EditorCommand::ToggleTrimMode));
-        assert_eq!(m.command_for(&shift_t, Some(PanelID::ProgramMonitor)), Some(EditorCommand::ToggleTrimMode));
+        for (name, m) in maps() {
+            assert!(m.binding_for(&EditorCommand::ToggleTrimMode).is_none(), "{name}");
+        }
+        assert_eq!(m.command_for(&shift_t, Some(PanelID::Timeline)), None);
         assert!(!m.entries.iter().any(|e| e.command == EditorCommand::KeywordAtPlayhead && e.binding == shift_t));
     }
 
     #[test]
-    fn sq_set_keeps_keyword_on_shift_t_and_trim_mode_on_ctrl_shift_t() {
+    fn sq_set_keeps_keyword_on_shift_t() {
         let shift_t = ch('t', M::SHIFT);
-        let ctrl_shift_t = ch('t', M::CONTROL | M::SHIFT);
         let m = CommandMap::sq_default();
         assert!(m.duplicates().is_empty());
         assert_eq!(m.command_for(&shift_t, Some(PanelID::Timeline)), Some(EditorCommand::KeywordAtPlayhead));
-        assert_eq!(m.command_for(&ctrl_shift_t, Some(PanelID::Timeline)), Some(EditorCommand::ToggleTrimMode));
-        assert_eq!(m.command_for(&ctrl_shift_t, Some(PanelID::ProgramMonitor)), Some(EditorCommand::ToggleTrimMode));
     }
 
     /// The set the app starts with (`KeymapConfig::default`, Sequence Studio) matches the design kit's shortcuts.json rows:
-    /// Ripple Trim Next Edit E, Extend Selected Edit W (Timeline), Trim Mode Ctrl+Shift+T, Keyword at Playhead Shift+T.
+    /// Ripple Trim Next Edit E, Extend Selected Edit W (Timeline), Keyword at Playhead Shift+T.
     #[test]
     fn starting_keymap_matches_the_kit_rows() {
         use crate::keymap_store::{KeymapConfig, KeymapPreset};
@@ -626,7 +637,6 @@ mod tests {
         assert_eq!(m.command_for(&ch('e', M::EMPTY), timeline), Some(EditorCommand::RippleTrimNext));
         assert_eq!(m.command_for(&ch('w', M::EMPTY), timeline), Some(EditorCommand::ExtendEdit));
         assert_eq!(m.command_for(&ch('t', M::SHIFT), timeline), Some(EditorCommand::KeywordAtPlayhead));
-        assert_eq!(m.command_for(&ch('t', M::CONTROL | M::SHIFT), timeline), Some(EditorCommand::ToggleTrimMode));
     }
 
     /// A key a system cannot press as the command is never shown for it (every shown key must work).
@@ -734,7 +744,7 @@ mod tests {
         assert_eq!(focus('8'), Some(EditorCommand::FocusPanel(PanelID::Text)));
         assert_eq!(focus('9'), Some(EditorCommand::FocusPanel(PanelID::Graphics)));
         assert_eq!(focus('0'), Some(EditorCommand::FocusPanel(PanelID::ColorInspector)));
-        assert_eq!(focus(','), Some(EditorCommand::NudgeLeft10), "Shift+, nudges 10 frames left");
+        assert_eq!(focus(','), Some(EditorCommand::NudgeLeft10), "Shift+, nudges 5 frames left");
         assert_eq!(map.command_for(&ch('`', M::EMPTY), None), Some(EditorCommand::MaximizePanel));
     }
 

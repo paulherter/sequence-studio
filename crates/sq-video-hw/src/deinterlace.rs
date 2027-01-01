@@ -305,8 +305,7 @@ mod tests {
     #[test]
     fn gpu_deinterlace_matches_the_cpu_pass_within_one_code_value() {
         let Ok(gpu) = Gpu::new() else {
-            eprintln!("skipped: no GPU");
-            return;
+            sq_os::skip_test!("skipped: no GPU");
         };
         let bytes = picture();
         for order in [FieldOrder::TopFirst, FieldOrder::BottomFirst] {
@@ -322,8 +321,7 @@ mod tests {
                 keep: None,
             };
             let Some(pass) = GpuDeinterlacer::new(Arc::clone(&gpu), order, PlaneLayout::Nv12) else {
-                eprintln!("skipped: the device cannot write 8-bit planes as storage");
-                return;
+                sq_os::skip_test!("skipped: the device cannot write 8-bit planes as storage");
             };
             let out = pass.run(&frame).expect("the pass runs");
             let expected = deinterlace_biplanar_420(&bytes, W, H, W, false, order).expect("cpu pass");

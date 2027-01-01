@@ -19,7 +19,7 @@ use sq_core_edit::timeline_replace::TimelineReplaceExt;
 use sq_core_effects::effects_editing::{ClipEffectsEditingExt, stabilizer_effect, stabilizer_insertion_index};
 use sq_core_masks::stabilize_effect::{ClipEffectStabilizeExt, ClipStabilizeExt, StabilizerMethod};
 use sq_core_masks::stabilizer::{StabilizationAnalysis, StabilizationPlan, Stabilizer, StabilizerOptions};
-use sq_core_model::{AnimatedProperty, Clip, ClipEffect, EditError, MediaRef};
+use sq_core_model::{AnimatedProperty, Clip, ClipEffect, EditError, MediaRef, Project};
 use sq_core_time::{Id, IdSource, Time, TimeRange};
 use sq_runtime::{JoinHandle, UiRef, sleep, spawn_local};
 
@@ -196,24 +196,54 @@ impl EditorSession {
         lookup: &StabilizationLookup,
         ids: &mut dyn IdSource,
     ) -> Option<(Clip, ReplanResult)> {
-        let fd = timeline.frame_duration();
         let clip = timeline.tracks.iter().find_map(|t| t.clip(id))?.clone();
+        let result = Self::replan_clip(self.project(), timeline, &clip, lookup, ids)?;
+        Some((clip, result))
+    }
+
+    /// The Stabilizer of `clip` planned from the analysis `lookup` has, written over the one it carries. `None` when the
+    /// analysis is missing or does not carry what the options need. An export plans its own copy of the clip with this.
+    pub fn stabilizer_from_analysis(
+        project: &Project,
+        timeline: &sq_core_model::Timeline,
+        clip: &Clip,
+        lookup: &StabilizationLookup,
+        ids: &mut dyn IdSource,
+    ) -> Option<Clip> {
+        match Self::replan_clip(project, timeline, clip, lookup, ids)? {
+            ReplanResult::Planned(effect) => {
+                let mut planned = clip.clone();
+                write_stabilizer(&mut planned, &effect);
+                Some(planned)
+            }
+            ReplanResult::NeedsAnalysis => None,
+        }
+    }
+
+    fn replan_clip(
+        project: &Project,
+        timeline: &sq_core_model::Timeline,
+        clip: &Clip,
+        lookup: &StabilizationLookup,
+        ids: &mut dyn IdSource,
+    ) -> Option<ReplanResult> {
+        let fd = timeline.frame_duration();
         let old = clip.effect_of_kind(ClipEffect::STABILIZE_KIND)?;
         if old.stabilize_method() != StabilizerMethod::Standard {
             return None;
         }
-        let media = self.project().media(clip.media)?;
-        let (w, h) = self.project().picture_size(&clip)?;
-        let range = Self::stabilize_source_range(&clip, fd)?;
+        let media = project.media(clip.media)?;
+        let (w, h) = project.picture_size(clip)?;
+        let range = Self::stabilize_source_range(clip, fd)?;
         let options = StabilizerOptions::from_effect(old);
         let analysis = lookup(media, range, w, h)?;
         // Rolling Shutter switched on over an analysis from before the option: it has no row motion, analyze again
         // (job center, cancelable); the result then carries it and plans the correction.
         if options.rolling_shutter && analysis.rolling.is_empty() && analysis.frame_times.len() > 1 {
-            return Some((clip, ReplanResult::NeedsAnalysis));
+            return Some(ReplanResult::NeedsAnalysis);
         }
-        let built = Self::build_stabilizer(&analysis, &options, &clip, fd, old.id, ids)?;
-        Some((clip, ReplanResult::Planned(Box::new(built.0))))
+        let built = Self::build_stabilizer(&analysis, &options, clip, fd, old.id, ids)?;
+        Some(ReplanResult::Planned(Box::new(built.0)))
     }
 
     /// Re-plans a clip's Stabilizer from the cached analysis with the settings now stored on it (Result, Smoothness,
@@ -687,20 +717,7 @@ impl EditorSession {
                         }
                     }
                     let mut n = c.clone();
-                    if let Some(i) = n.effects.iter().position(|x| x.kind == ClipEffect::STABILIZE_KIND) {
-                        let mut e = e.clone();
-                        e.enabled = n.effects[i].enabled; // a re-run never switches a disabled Stabilizer back on
-                        // A keyframed Rolling Shutter Strength keeps its keys (the plan only knows its value).
-                        if let Some(strength) = n.effects[i].parameters.get(ClipEffect::ROLLING_SHUTTER_STRENGTH_KEY)
-                            && strength.is_animated()
-                        {
-                            e.parameters.insert(ClipEffect::ROLLING_SHUTTER_STRENGTH_KEY.to_string(), strength.clone());
-                        }
-                        n.effects[i] = e;
-                    } else {
-                        let at = stabilizer_insertion_index(&n.effects);
-                        n.effects.insert(at, e.clone());
-                    }
+                    write_stabilizer(&mut n, e);
                     if n != c {
                         t.replace_clip(n)?;
                     }
@@ -714,6 +731,24 @@ impl EditorSession {
             return BTreeSet::new();
         }
         written
+    }
+}
+
+/// Writes a planned Stabilizer over the clip's own, or puts it on.
+fn write_stabilizer(n: &mut Clip, e: &ClipEffect) {
+    if let Some(i) = n.effects.iter().position(|x| x.kind == ClipEffect::STABILIZE_KIND) {
+        let mut e = e.clone();
+        e.enabled = n.effects[i].enabled; // a re-run never switches a disabled Stabilizer back on
+        // A keyframed Rolling Shutter Strength keeps its keys (the plan only knows its value).
+        if let Some(strength) = n.effects[i].parameters.get(ClipEffect::ROLLING_SHUTTER_STRENGTH_KEY)
+            && strength.is_animated()
+        {
+            e.parameters.insert(ClipEffect::ROLLING_SHUTTER_STRENGTH_KEY.to_string(), strength.clone());
+        }
+        n.effects[i] = e;
+    } else {
+        let at = stabilizer_insertion_index(&n.effects);
+        n.effects.insert(at, e.clone());
     }
 }
 

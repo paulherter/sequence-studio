@@ -36,12 +36,25 @@ pub enum MemoryPressure {
     Critical,
 }
 
+impl MemoryPressure {
+    /// The frame cache keeps 1/n of its budget at this level: all, half, a quarter.
+    pub fn cache_divisor(self) -> u32 {
+        match self {
+            MemoryPressure::Normal => 1,
+            MemoryPressure::Warning => 2,
+            MemoryPressure::Critical => 4,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PowerPolicy {
     pub pauses_background_jobs: bool,
     /// Largest viewer decode size (`Full` = no cap).
     pub decode_scale_cap: DecodeScale,
     pub halves_prefetch: bool,
+    /// The frame cache holds 1/n of its budget (1 = all).
+    pub cache_divisor: u32,
 }
 
 fn rank(s: DecodeScale) -> u8 {
@@ -53,8 +66,12 @@ fn rank(s: DecodeScale) -> u8 {
 }
 
 impl PowerPolicy {
-    pub const NORMAL: PowerPolicy =
-        PowerPolicy { pauses_background_jobs: false, decode_scale_cap: DecodeScale::Full, halves_prefetch: false };
+    pub const NORMAL: PowerPolicy = PowerPolicy {
+        pauses_background_jobs: false,
+        decode_scale_cap: DecodeScale::Full,
+        halves_prefetch: false,
+        cache_divisor: 1,
+    };
 
     /// fair or Low Power: background jobs start nothing new; serious / critical: also viewer at most half size and half
     /// the prefetch look-ahead.
@@ -64,6 +81,7 @@ impl PowerPolicy {
             pauses_background_jobs: hot || thermal == ThermalLevel::Fair || low_power,
             decode_scale_cap: if hot { DecodeScale::Half } else { DecodeScale::Full },
             halves_prefetch: hot,
+            cache_divisor: 1,
         }
     }
 
@@ -80,7 +98,13 @@ impl PowerPolicy {
             MemoryPressure::Warning => DecodeScale::Half,
             MemoryPressure::Critical => DecodeScale::Quarter,
         };
-        PowerPolicy { pauses_background_jobs: true, decode_scale_cap: self.viewer_scale(cap), halves_prefetch: true }
+        let cache_divisor = level.cache_divisor();
+        PowerPolicy {
+            pauses_background_jobs: true,
+            decode_scale_cap: self.viewer_scale(cap),
+            halves_prefetch: true,
+            cache_divisor,
+        }
     }
 
     /// What the monitors run with. With Auto preview quality pressure lowers the picture size; with a fixed quality it only
@@ -95,7 +119,11 @@ impl PowerPolicy {
         if auto_quality {
             return p.under_memory_pressure(memory);
         }
-        if memory == MemoryPressure::Normal { p } else { p.with_background_work(false) }
+        if memory == MemoryPressure::Normal {
+            p
+        } else {
+            PowerPolicy { cache_divisor: memory.cache_divisor(), ..p.with_background_work(false) }
+        }
     }
 
     /// Settings > Playback "Background Work" off: background jobs start nothing new.
@@ -110,6 +138,13 @@ pub(crate) fn prefetch_seconds(halved: bool) -> [f64; 5] {
     let base = [0.5, 1.0, 1.5, 2.5, 3.5];
     if halved { base.map(|s| s / 2.0) } else { base }
 }
+
+/// Where the paused warm-up looks for titles (seconds after the playhead): the first second of a play, in the pre-roll's reach.
+/// How far ahead of a resting playhead the paused warm-up opens the lanes of clips that cut in (the prefetch looks 3.5 s ahead
+/// once playing; the first seconds of a play are warmed before Play).
+pub(crate) const START_CUT_SECONDS: [f64; 4] = [0.5, 1.0, 2.0, 3.0];
+
+pub(crate) const START_WARM_SECONDS: [f64; 5] = [0.25, 0.5, 0.75, 1.0, 1.5];
 
 #[cfg(test)]
 mod tests {
@@ -165,8 +200,12 @@ mod tests {
         assert_eq!(w.viewer_scale(DecodeScale::Quarter), DecodeScale::Quarter);
         let c = PowerPolicy::NORMAL.under_memory_pressure(MemoryPressure::Critical);
         assert_eq!(c.viewer_scale(DecodeScale::Half), DecodeScale::Quarter);
-        let hot =
-            PowerPolicy { pauses_background_jobs: true, decode_scale_cap: DecodeScale::Quarter, halves_prefetch: true };
+        let hot = PowerPolicy {
+            pauses_background_jobs: true,
+            decode_scale_cap: DecodeScale::Quarter,
+            halves_prefetch: true,
+            cache_divisor: 1,
+        };
         assert_eq!(hot.under_memory_pressure(MemoryPressure::Warning).decode_scale_cap, DecodeScale::Quarter);
     }
 
@@ -187,5 +226,28 @@ mod tests {
         let p = PowerPolicy::NORMAL.with_background_work(false);
         assert!(p.pauses_background_jobs && p.decode_scale_cap == DecodeScale::Full && !p.halves_prefetch);
         assert_eq!(PowerPolicy::NORMAL.with_background_work(true), PowerPolicy::NORMAL);
+    }
+
+    #[test]
+    fn pressure_shrinks_the_frame_cache_with_every_quality_choice() {
+        for auto in [true, false] {
+            let at = |m| PowerPolicy::combined(PowerPolicy::NORMAL, m, auto, true).cache_divisor;
+            assert_eq!(
+                (at(MemoryPressure::Normal), at(MemoryPressure::Warning), at(MemoryPressure::Critical)),
+                (1, 2, 4),
+                "auto {auto}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_manual_quality_is_never_lowered_by_pressure_but_auto_drops_a_step_per_level() {
+        let manual = PowerPolicy::combined(PowerPolicy::NORMAL, MemoryPressure::Critical, false, true);
+        assert_eq!(manual.viewer_scale(DecodeScale::Full), DecodeScale::Full);
+        let at = |m| PowerPolicy::combined(PowerPolicy::NORMAL, m, true, true).viewer_scale(DecodeScale::Full);
+        assert_eq!(
+            (at(MemoryPressure::Normal), at(MemoryPressure::Warning), at(MemoryPressure::Critical)),
+            (DecodeScale::Full, DecodeScale::Half, DecodeScale::Quarter)
+        );
     }
 }

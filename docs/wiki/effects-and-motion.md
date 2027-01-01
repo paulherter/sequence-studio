@@ -18,7 +18,7 @@ Each clip also has a **Transform** group in Controls: Position, Scale, Rotation,
 #### How to add an effect
 
 1. Select a clip in the timeline.
-2. Open the **Effects** panel (Window > Effects). Effects live in bins such as Video, Transitions and Audio. Video effects are grouped further (for example Blur & Sharpen, Cutout, Film & Retro, Adjust, Motion, Stylize, Stabilize). Every folder shows how many effects it holds. The search also finds Premiere names, such as "Gaussian Blur".
+2. Open the **Effects** panel (Window > Effects). Effects live in bins such as Video, Transitions and Audio. Video effects are grouped further (for example Blur & Sharpen, Cutout, Film & Retro, Adjust, Motion, Stylize, Stabilize). Every folder shows how many effects it holds. The search also finds Premiere names, such as "Gaussian Blur", and other words for what an effect does, such as "steady".
 3. Drag an effect (or a preset) onto the clip or onto the Effect Controls panel, or press **Option+Space** (Ctrl+Space on Windows and Linux) to open Quick Apply and type the name (see below).
 4. Open the **Controls** panel. The effect is now listed under the clip with its parameters.
 
@@ -42,7 +42,7 @@ To copy only some parts of a clip to another clip, use Edit > Paste Special > **
 3. **Anchor** is the point the clip turns and scales around.
 4. Scale has a **Uniform Scale** option. Turn it off to set width and height separately (**Link Width and Height** / **Unlink Width and Height**).
 
-There is also a **Transform** effect (Effects panel) that adds a second move/scale/rotate stage on top of the clip. It has Position, Scale, Rotation, Anchor, Opacity and a **Shutter Angle** for motion blur on fast moves.
+There is also a **Transform** effect (Effects panel) that adds a second move/scale/rotate stage on top of the clip. It has Position, Scale, Rotation, Anchor, Opacity and a **Shutter Angle** for motion blur on fast moves. Nested sequences and graphics get the motion blur too. While playing, the monitor draws only as many blur samples as it can show; the paused picture and the export always use all of them.
 
 #### What is a keyframe?
 
@@ -169,7 +169,14 @@ The **Motion** bin holds ready-made animation effects. An effect acts over the w
 
 #### Motion presets
 
-**Library > Presets** (the **Motion** chip) holds keyframe building blocks (punch in, shake, slide in and more) and the ones you save yourself. Select a video clip, then double-click a preset (or right-click it and choose **Apply to Selected Clips**). It lands on the whole clip as one undo step.
+**Library > Presets** (the **Motion** chip) holds keyframe building blocks (punch in, shake, slide in and more) and the ones you save yourself. Select a video clip, then double-click a preset (or right-click it and choose **Apply to Selected Clips**). It lands on the whole clip as one undo step. **Tail Zoom** zooms at the end of a clip and **Head Zoom** at the start, so the two make a zoom across a cut. **Overlay Pop** is made for a picture or graphic on top, **Talk Pulse** for a person talking.
+
+#### Adjustment layers
+
+An adjustment layer has no picture of its own. Its effects and its motion apply to everything on the tracks below it, for example one zoom over footage and text together.
+
+1. Drag **Adjustment Layer** from the Effects panel (Color & Basics) onto a video track, or choose **Sequence > New > Layer > New Adjustment Layer**.
+2. Add effects to it or animate its Transform like those of any clip.
 
 ### Speed changes
 
@@ -229,7 +236,7 @@ Quick Apply is a search popup for effects, transitions, presets and commands.
 
 1. Select a clip.
 2. Press **Option+Space** (Ctrl+Space on Windows and Linux, or Window > Quick Apply).
-3. Type a few letters. Recent items show first when the search is empty.
+3. Type a few letters. Effects and transitions are found by their title, by parts of a word, by other common names and by their German name. Recent items show first when the search is empty.
 4. Use Up and Down to move, **Return** to apply, **Esc** to close.
 5. For a transition with selected clips, Return asks where to put it: Left for start, Right for end, Down for both, then Return.
 
@@ -283,6 +290,10 @@ Data flow: the clip's effect list and keyframes are evaluated by `sq-core-effect
 keys, masks, film look). The pure plan of the chain is in `gpu_effects/effect_chain_plan.rs`, the uniform packing in
 `gpu_effects/uniform_plan.rs`. Temporal effects (Deflicker, Video Denoise, Trails) are in `gpu_effects/temporal_passes.rs`,
 optical flow in `gpu_effects/optical_flow_passes.rs`.
+
+While playing, a layer is worked on at the size it has in the monitor (`compositor/work_size.rs`), the graded picture of an
+unchanged frame is kept (`compositor/kept_grades.rs`), and a layer that a full picture covers is not drawn
+(`sq-core-effects/src/evaluation/layer_occlusion.rs`). The paused picture and the export are made at full size.
 
 Transitions are stored anchored to clip ids and only record the user's intent. `TrackTransitions::resolve`
 (`sq-core-effects/src/transition/resolve.rs`) clamps the duration to the clip handles and requires the cut to exist;

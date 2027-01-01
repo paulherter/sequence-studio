@@ -1,10 +1,16 @@
 //! `GyroFile`: port of `Vendor/sqgyro/src/lib.rs` without the C ABI.
 
+use crate::store::Identity;
+use gyroflow_core::camera_identifier::CameraIdentifier;
 use gyroflow_core::gpu::{BufferDescription, BufferSource, Buffers};
+use gyroflow_core::gyro_source::GyroSource;
+use gyroflow_core::keyframes::KeyframeManager;
+use gyroflow_core::lens_profile::LensProfile;
 use gyroflow_core::lens_profile_database::LensProfileDatabase;
 use gyroflow_core::stabilization::{
     BGRA8, ComputeParams, Interpolation, Luma8, Luma16, PixelType, Stabilization, UV8, UV16,
 };
+use gyroflow_core::stabilization_params::StabilizationParams;
 use gyroflow_core::{StabilizationManager, filesystem};
 use parking_lot::{Mutex, RwLock};
 use sq_core_masks::stabilize_effect::GyroflowOptions;
@@ -78,6 +84,8 @@ pub struct GyroFile {
     /// Clockwise quarter turn (0/90/180/270) the file's rotation tag shows the frame with; only the horizon lock uses it.
     rotation: RwLock<f64>,
     info: GyroInfo,
+    /// The clip file (and log) as it was when it was read; `None` = unknown, then the analysis is not stored.
+    identity: Option<Identity>,
 }
 
 fn shared_db() -> Arc<RwLock<LensProfileDatabase>> {
@@ -97,7 +105,7 @@ fn init_once() {
 }
 
 /// `<name>.gcsv` / `.GCSV` next to the clip (the rule of SQAnalysis `GyroDataProbe.sidecar`).
-fn sidecar(path: &Path) -> Option<String> {
+pub(crate) fn sidecar(path: &Path) -> Option<String> {
     ["gcsv", "GCSV"]
         .iter()
         .map(|e| path.with_extension(e))
@@ -128,6 +136,72 @@ impl GyroFile {
     pub fn open(path: &Path) -> Result<GyroFile, GyroError> {
         catch_unwind(AssertUnwindSafe(|| open_impl(path)))
             .unwrap_or_else(|_| Err(err("gyroflow_core panicked while opening the file")))
+    }
+
+    pub(crate) fn identity(&self) -> Option<&Identity> {
+        self.identity.as_ref()
+    }
+
+    /// Everything of the analysis (file data, options, smoothing), for `from_state`.
+    pub(crate) fn write_state(&self, out: impl std::io::Write) -> std::io::Result<()> {
+        let (m, i) = (&self.mgr, &self.info);
+        let head = (
+            self.native_readout,
+            &self.native_offsets,
+            *self.offset_us.read(),
+            *self.rotation.read(),
+            (i.width, i.height, i.fps, i.duration_ms, i.frame_count),
+            (i.readout_ms, i.has_motion, i.has_accurate_timestamps, &i.camera, &i.lens),
+        );
+        let state = (&*m.params.read(), &*m.gyro.read(), &*m.lens.read(), &*m.keyframes.read(), &*m.camera_id.read());
+        ciborium::into_writer(&(head, state), out).map_err(std::io::Error::other)
+    }
+
+    /// The analysis `write_state` wrote: ready to warp, and to smooth again with other options.
+    pub(crate) fn from_state(bytes: impl std::io::Read, identity: Identity) -> Option<GyroFile> {
+        type Head = (f64, BTreeMap<i64, f64>, i64, f64, (u32, u32, f64, f64, u64), (f64, bool, bool, String, String));
+        type State = (StabilizationParams, GyroSource, LensProfile, KeyframeManager, Option<CameraIdentifier>);
+        init_once();
+        let (head, state): (Head, State) = ciborium::from_reader(bytes).ok()?;
+        let mgr = StabilizationManager { lens_profile_db: shared_db(), ..StabilizationManager::default() };
+        {
+            let mut s = mgr.stabilization.write();
+            s.share_wgpu_instances = false;
+            s.interpolation = Interpolation::Lanczos4;
+        }
+        mgr.input_file.write().url.clone_from(&state.1.file_url);
+        *mgr.params.write() = state.0;
+        *mgr.gyro.write() = state.1;
+        *mgr.lens.write() = state.2;
+        *mgr.keyframes.write() = state.3;
+        *mgr.camera_id.write() = state.4;
+        let ((width, height, fps, duration_ms, frame_count), i) = (head.4, head.5);
+        let (readout_ms, has_motion, has_accurate_timestamps, camera, lens) = i;
+        let compute = Arc::new(ComputeParams::from_manager(&mgr));
+        Some(GyroFile {
+            mgr,
+            native_readout: head.0,
+            native_offsets: head.1,
+            options: RwLock::new(GyroflowOptions::default()),
+            generation: AtomicU64::new(1),
+            compute: RwLock::new(Some(compute)),
+            planes: Mutex::new(HashMap::new()),
+            offset_us: RwLock::new(head.2),
+            rotation: RwLock::new(head.3),
+            info: GyroInfo {
+                width,
+                height,
+                fps,
+                duration_ms,
+                frame_count,
+                readout_ms,
+                has_motion,
+                has_accurate_timestamps,
+                camera,
+                lens,
+            },
+            identity: Some(identity),
+        })
     }
 
     pub fn info(&self) -> &GyroInfo {
@@ -167,6 +241,7 @@ impl GyroFile {
                 offset_us: RwLock::new(*self.offset_us.read()),
                 rotation: RwLock::new(*self.rotation.read()),
                 info: self.info.clone(),
+                identity: self.identity.clone(),
             }
         }))
         .map_err(|_| err("gyroflow_core panicked while copying the clip"))
@@ -346,6 +421,8 @@ impl GyroFile {
 fn open_impl(path: &Path) -> Result<GyroFile, GyroError> {
     init_once();
     let path_text = path.to_str().ok_or_else(|| err("the path is not text"))?;
+    // Before the first byte is read: a file that changes meanwhile is another one next time.
+    let identity = Identity::of(path, sidecar(path).as_deref());
     let mgr = StabilizationManager { lens_profile_db: shared_db(), ..StabilizationManager::default() };
     {
         let mut s = mgr.stabilization.write();
@@ -428,6 +505,7 @@ fn open_impl(path: &Path) -> Result<GyroFile, GyroError> {
         offset_us: RwLock::new(offset_us),
         rotation: RwLock::new(rotation),
         info,
+        identity,
     })
 }
 
@@ -475,32 +553,33 @@ pub fn decode_map(width: usize, height: usize, xy: &[u16], coverage: &[u16]) -> 
         })
         .collect();
     const DIRS: [(i64, i64); 8] = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, -1), (1, -1), (-1, 1)];
+    // Each pass reads the state before it: the new texels are written after the pass.
+    let mut open: Vec<usize> = (0..map.len()).filter(|i| map[*i][2] <= 0.5).collect();
     for _ in 0..FILL_PASSES {
-        let src = map.clone();
-        for y in 0..height as i64 {
-            for x in 0..width as i64 {
-                let here = src[y as usize * width + x as usize];
-                if here[2] > 0.5 {
+        let mut filled = Vec::new();
+        open.retain(|&i| {
+            let (x, y) = ((i % width) as i64, (i / width) as i64);
+            let (mut sum, mut count) = ([0.0f32; 2], 0.0f32);
+            for (dx, dy) in DIRS {
+                let (ax, ay, bx, by) = (x + dx, y + dy, x + 2 * dx, y + 2 * dy);
+                let inside = |a: i64, b: i64| a >= 0 && b >= 0 && a < width as i64 && b < height as i64;
+                if !inside(ax, ay) || !inside(bx, by) {
                     continue;
                 }
-                let (mut sum, mut count) = ([0.0f32; 2], 0.0f32);
-                for (dx, dy) in DIRS {
-                    let (ax, ay, bx, by) = (x + dx, y + dy, x + 2 * dx, y + 2 * dy);
-                    let inside = |a: i64, b: i64| a >= 0 && b >= 0 && a < width as i64 && b < height as i64;
-                    if !inside(ax, ay) || !inside(bx, by) {
-                        continue;
-                    }
-                    let (pa, pb) = (src[ay as usize * width + ax as usize], src[by as usize * width + bx as usize]);
-                    if pa[2] > 0.5 && pb[2] > 0.5 {
-                        sum[0] += 2.0 * pa[0] - pb[0];
-                        sum[1] += 2.0 * pa[1] - pb[1];
-                        count += 1.0;
-                    }
-                }
-                if count > 0.0 {
-                    map[y as usize * width + x as usize] = [sum[0] / count, sum[1] / count, 1.0, 0.0];
+                let (pa, pb) = (map[ay as usize * width + ax as usize], map[by as usize * width + bx as usize]);
+                if pa[2] > 0.5 && pb[2] > 0.5 {
+                    sum[0] += 2.0 * pa[0] - pb[0];
+                    sum[1] += 2.0 * pa[1] - pb[1];
+                    count += 1.0;
                 }
             }
+            if count > 0.0 {
+                filled.push((i, [sum[0] / count, sum[1] / count, 1.0, 0.0]));
+            }
+            count == 0.0
+        });
+        for (i, texel) in filled {
+            map[i] = texel;
         }
     }
     sq_render::program::WarpMap { width: width as u32, height: height as u32, texels: map }
@@ -530,6 +609,68 @@ mod tests {
     use super::*;
     use gyroflow_core::gyro_source::{FileMetadata, Quat64};
     use nalgebra::Vector3;
+
+    /// The fill as it was before it only visited the open texels (every texel, a copy of the map per pass).
+    fn fill_every_texel(width: usize, height: usize, map: &mut [[f32; 4]]) {
+        const DIRS: [(i64, i64); 8] = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, -1), (1, -1), (-1, 1)];
+        for _ in 0..FILL_PASSES {
+            let src = map.to_vec();
+            for y in 0..height as i64 {
+                for x in 0..width as i64 {
+                    let here = src[y as usize * width + x as usize];
+                    if here[2] > 0.5 {
+                        continue;
+                    }
+                    let (mut sum, mut count) = ([0.0f32; 2], 0.0f32);
+                    for (dx, dy) in DIRS {
+                        let (ax, ay, bx, by) = (x + dx, y + dy, x + 2 * dx, y + 2 * dy);
+                        let inside = |a: i64, b: i64| a >= 0 && b >= 0 && a < width as i64 && b < height as i64;
+                        if !inside(ax, ay) || !inside(bx, by) {
+                            continue;
+                        }
+                        let (pa, pb) = (src[ay as usize * width + ax as usize], src[by as usize * width + bx as usize]);
+                        if pa[2] > 0.5 && pb[2] > 0.5 {
+                            sum[0] += 2.0 * pa[0] - pb[0];
+                            sum[1] += 2.0 * pa[1] - pb[1];
+                            count += 1.0;
+                        }
+                    }
+                    if count > 0.0 {
+                        map[y as usize * width + x as usize] = [sum[0] / count, sum[1] / count, 1.0, 0.0];
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_filled_map_is_bit_equal_to_the_full_scan() {
+        let (w, h) = (96usize, 54usize);
+        let (xy, mut coverage) = probe_planes(w, h);
+        for (i, c) in coverage.iter_mut().enumerate() {
+            let (x, y) = (i % w, i / w);
+            // A turned picture border, and a hole inside.
+            if x + y / 3 < 14
+                || x > 88
+                || y < 3
+                || x.abs_diff(14).pow(2) / 9 + y * y < 40
+                || (40..47).contains(&x) && y > 40
+            {
+                *c = 0;
+            }
+        }
+        let k = [(w - 1) as f32 / w as f32 / ENCODE_SCALE, (h - 1) as f32 / h as f32 / ENCODE_SCALE];
+        let mut expected: Vec<[f32; 4]> = (0..w * h)
+            .map(|i| match coverage[i] {
+                0 => [0.0; 4],
+                _ => [f32::from(xy[2 * i]) * k[0], f32::from(xy[2 * i + 1]) * k[1], 1.0, 0.0],
+            })
+            .collect();
+        fill_every_texel(w, h, &mut expected);
+        let got = decode_map(w, h, &xy, &coverage).texels;
+        let bits = |m: &[[f32; 4]]| -> Vec<[u32; 4]> { m.iter().map(|t| t.map(f32::to_bits)).collect() };
+        assert!(expected.iter().any(|t| t[2] < 0.5) && bits(&got) == bits(&expected));
+    }
 
     #[test]
     fn horizon_roll_matches_the_plugin_formula() {

@@ -58,7 +58,7 @@ impl AnalysisLauncher for ThreadLauncher {
             work(&mut ids);
         });
         if let Err(e) = spawned {
-            eprintln!("analysis worker did not start: {e}");
+            sq_os::errln!("analysis worker did not start: {e}");
         }
     }
 }
@@ -229,7 +229,7 @@ impl ShellServices for AnalysisServices {
     // the Library model shares one store.
     fn preset_store(&mut self) -> Option<&mut PresetStore> {
         let support = self.preset_support.as_ref()?;
-        self.presets = PresetStore::open(support, false, wall_now()).ok();
+        self.presets = PresetStore::open_in_support(support, false, wall_now()).ok();
         self.presets.as_mut()
     }
 
@@ -252,7 +252,7 @@ impl ShellServices for AnalysisServices {
             Some(pool) => pool.execute(work),
             None => {
                 if let Err(e) = std::thread::Builder::new().name("sq-probe".into()).spawn(work) {
-                    eprintln!("probe worker did not start: {e}");
+                    sq_os::errln!("probe worker did not start: {e}");
                     answer.answer(None);
                     return Some(ask);
                 }

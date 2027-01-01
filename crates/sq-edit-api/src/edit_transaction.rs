@@ -1,17 +1,23 @@
 // Swift: EditTransaction.swift
 //! An agent commit: a batch of operations applied all-or-nothing to one sequence.
 
+use crate::clip_ops::ClipOp;
 use crate::edit_diff::EditDiff;
 use crate::edit_operation::EditOperation;
+use crate::param_ops::{self, OpFailure};
 use crate::time_limits::TimeLimits;
+use sq_core_edit::timeline_add_track::AddTrackExt;
+use sq_core_edit::timeline_clipboard::TimelineClipboardExt;
 use sq_core_edit::timeline_edits::{SlipKeyframes, TimelineEditsExt};
 use sq_core_edit::timeline_enable::TimelineEnableExt;
+use sq_core_edit::timeline_landing::{ClipMove, TimelineLandingExt as _};
 use sq_core_edit::timeline_markers::TimelineMarkersExt;
 use sq_core_edit::timeline_range_edits::TimelineRangeEditsExt;
 use sq_core_edit::timeline_replace::TimelineReplaceExt;
+use sq_core_edit::timeline_solo::SoloExt;
 use sq_core_edit::timeline_three_point::TimelineThreePointExt;
 use sq_core_model::{EditError, Project, Timeline};
-use sq_core_time::{Id, IdSource};
+use sq_core_time::{Id, IdSource, Time};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,8 +33,17 @@ pub enum TransactionErrorKind {
     NoPicture,
     /// An operation carries a time outside `TimeLimits`.
     InvalidTime,
+    /// A track operation names a track the sequence does not have.
+    TrackNotFound,
+    /// A value the operation carries is out of range (size, frame rate, sample rate); the text says which.
+    InvalidValue(&'static str),
+    /// A session operation (`addClip`, `createSequence`, `setActiveSequence`) reached the plain transaction: only the app
+    /// session runs those.
+    NeedsSession,
     /// A timeline gesture is in progress; try again.
     Busy,
+    /// The request does not fit the clip (unknown parameter, value out of range, ...); `detail` says what.
+    Invalid,
     /// The sequence the agent read is no longer the active one.
     SequenceChanged,
     /// The request timed out or its connection went away before the commit.
@@ -44,16 +59,28 @@ pub struct TransactionError {
     pub operation_index: Option<usize>,
     /// Wire name of that operation.
     pub operation: Option<String>,
+    /// Why, for `Invalid`.
+    pub detail: Option<String>,
 }
 
 impl TransactionError {
     /// An error not tied to an operation.
     pub fn new(kind: TransactionErrorKind) -> TransactionError {
-        TransactionError { kind, operation_index: None, operation: None }
+        TransactionError { kind, operation_index: None, operation: None, detail: None }
     }
 
-    fn at(kind: TransactionErrorKind, index: usize, operation: &str) -> TransactionError {
-        TransactionError { kind, operation_index: Some(index), operation: Some(operation.to_string()) }
+    /// A refusal with a reason, tied to no operation.
+    pub fn invalid(why: &str) -> TransactionError {
+        TransactionError {
+            kind: TransactionErrorKind::Invalid,
+            operation_index: None,
+            operation: None,
+            detail: Some(why.to_string()),
+        }
+    }
+
+    pub(crate) fn at(kind: TransactionErrorKind, index: usize, operation: &str) -> TransactionError {
+        TransactionError { kind, operation_index: Some(index), operation: Some(operation.to_string()), detail: None }
     }
 
     /// The model's error, when the model refused an edit.
@@ -81,6 +108,10 @@ impl TransactionError {
                 "the media has no probed picture, its pixel aspect cannot be set".to_string()
             }
             TransactionErrorKind::InvalidTime => TimeLimits::message(),
+            TransactionErrorKind::TrackNotFound => "track not found".to_string(),
+            TransactionErrorKind::InvalidValue(what) => (*what).to_string(),
+            TransactionErrorKind::NeedsSession => "this operation needs the app session".to_string(),
+            TransactionErrorKind::Invalid => self.detail.clone().unwrap_or_else(|| "invalid request".to_string()),
             TransactionErrorKind::Busy => "a timeline edit is in progress, try again".to_string(),
             TransactionErrorKind::SequenceChanged => "the active sequence changed since it was read".to_string(),
             TransactionErrorKind::Cancelled => "request canceled".to_string(),
@@ -136,11 +167,81 @@ impl EditTransaction {
             }
             work.set_pixel_aspect(*aspect, *media);
         }
+        // Sequence settings: a project-level edit like the Sequence Settings dialog (`Project::set_settings`).
+        for (i, op) in ops.iter().enumerate() {
+            let EditOperation::SetSequenceSettings { sequence: own, width, height, fps, sample_rate } = op else {
+                continue;
+            };
+            let target = own.unwrap_or(sequence);
+            let Some(t) = work.timeline(target) else {
+                return Err(TransactionError::at(
+                    TransactionErrorKind::Edit(EditError::TimelineNotFound),
+                    i,
+                    op.name(),
+                ));
+            };
+            let mut settings = t.settings();
+            let f = &mut settings.format;
+            f.width = width.unwrap_or(f.width);
+            f.height = height.unwrap_or(f.height);
+            if let Some(fps) = fps {
+                f.frame_duration = fps.frame_duration();
+            }
+            f.audio_sample_rate = sample_rate.unwrap_or(f.audio_sample_rate);
+            if !f.is_valid() {
+                return Err(TransactionError::at(
+                    TransactionErrorKind::InvalidValue(
+                        "invalid sequence settings: size 1...16384, a positive frame rate and sample rate",
+                    ),
+                    i,
+                    op.name(),
+                ));
+            }
+            work.set_settings(&settings, target)
+                .map_err(|e| TransactionError::at(TransactionErrorKind::Edit(e), i, op.name()))?;
+        }
+        // Templates: a project-level edit (a new inner sequence), so it runs here, before the timeline operations.
+        for (i, op) in ops.iter().enumerate() {
+            if matches!(op, EditOperation::InsertTemplate { .. }) {
+                crate::template_ops::insert(&mut work, sequence, i, op, ids)?;
+            }
+        }
+        if let Some(i) = ops.iter().position(EditOperation::is_session_operation) {
+            return Err(TransactionError::at(TransactionErrorKind::NeedsSession, i, ops[i].name()));
+        }
+        for (i, op) in ops.iter().enumerate() {
+            if let EditOperation::SetTrackState { track, .. } = op
+                && work.timeline(sequence).is_some_and(|t| t.track(*track).is_none())
+            {
+                return Err(TransactionError::at(TransactionErrorKind::TrackNotFound, i, op.name()));
+            }
+        }
+        // The item a `replaceClip` names, looked up before the timeline is taken out of the project.
+        let mut replacements = BTreeMap::new();
+        for (i, op) in ops.iter().enumerate() {
+            let EditOperation::Clip(ClipOp::ReplaceClip { media, .. }) = op else { continue };
+            let Some(m) = work.media(*media).cloned() else {
+                return Err(TransactionError::at(TransactionErrorKind::MediaNotFound, i, op.name()));
+            };
+            replacements.insert(i, m);
+        }
         let mut index: Option<usize> = None;
+        let mut detail: Option<String> = None;
         let result = work.edit(sequence, |t| {
             for (i, op) in ops.iter().enumerate() {
                 index = Some(i);
-                Self::apply_op(op, t, ids)?;
+                let done = match op {
+                    EditOperation::Clip(c) => c.apply(t, replacements.get(&i), ids),
+                    _ => Self::apply_op(op, t, ids),
+                };
+                match done {
+                    Ok(()) => {}
+                    Err(OpFailure::Edit(e)) => return Err(e),
+                    Err(OpFailure::Invalid(why)) => {
+                        detail = Some(why);
+                        return Err(EditError::InvalidFormat);
+                    }
+                }
             }
             index = None; // errors after the loop (nesting check) belong to no single operation
             // As EditorSession.performTimeline does after every edit.
@@ -148,11 +249,13 @@ impl EditTransaction {
             Ok(())
         });
         if let Err(e) = result {
-            let kind = TransactionErrorKind::Edit(e);
-            return Err(match index {
+            let kind = if detail.is_some() { TransactionErrorKind::Invalid } else { TransactionErrorKind::Edit(e) };
+            let mut err = match index {
                 Some(i) => TransactionError::at(kind, i, ops[i].name()),
                 None => TransactionError::new(kind),
-            });
+            };
+            err.detail = detail;
+            return Err(err);
         }
         *project = work;
         Ok(())
@@ -198,7 +301,21 @@ impl EditTransaction {
         Ok((p, diff))
     }
 
-    fn apply_op(op: &EditOperation, t: &mut Timeline, ids: &mut dyn IdSource) -> Result<(), EditError> {
+    /// Runs `body`; with `linked` false only `clip` changes and its linked partners stay (the UI's Alt-trim, `editing_only`).
+    fn solo(
+        t: &mut Timeline,
+        clip: Id,
+        linked: bool,
+        ids: &mut dyn IdSource,
+        body: impl FnOnce(&mut Timeline) -> Result<(), EditError>,
+    ) -> Result<(), EditError> {
+        if linked {
+            return body(t);
+        }
+        t.editing_only(&BTreeSet::from([clip]), ids, |t, _| body(t))
+    }
+
+    fn apply_op(op: &EditOperation, t: &mut Timeline, ids: &mut dyn IdSource) -> Result<(), OpFailure> {
         let unlocked =
             |t: &Timeline| -> Vec<Id> { t.tracks.iter().filter(|tr| !tr.is_locked).map(|tr| tr.id).collect() };
         match op {
@@ -217,14 +334,47 @@ impl EditTransaction {
                 let tracks = tracks.clone().unwrap_or_else(|| unlocked(t));
                 t.lift(*range, &tracks, ids)?;
             }
-            EditOperation::Trim { clip, edge, by } => {
-                t.trim(*clip, *edge, *by)?;
+            EditOperation::Trim { clip, edge, by, linked } => {
+                let mut moved = Time::ZERO;
+                Self::solo(t, *clip, *linked, ids, |t| {
+                    moved = t.trim(*clip, *edge, *by)?;
+                    Ok(())
+                })?;
+                if moved == Time::ZERO && *by != Time::ZERO {
+                    return Err(OpFailure::Invalid(
+                        "trim moved nothing: the media, the neighbor clip or the clip's own length stops the edge there".into(),
+                    ));
+                }
             }
-            EditOperation::RippleTrim { clip, edge, by } => {
-                t.ripple_trim(*clip, *edge, *by)?;
+            EditOperation::RippleTrim { clip, edge, by, linked } => {
+                let (mut moved, mut limited_by) = (Time::ZERO, None);
+                Self::solo(t, *clip, *linked, ids, |t| {
+                    let (m, l, _) = t.ripple_trim_many(&[(*clip, *by)], *edge)?;
+                    (moved, limited_by) = (m, l);
+                    Ok(())
+                })?;
+                if moved == Time::ZERO && *by != Time::ZERO {
+                    let why = match limited_by {
+                        Some(i) => format!(
+                            "a clip on track {} right behind the edit leaves no room to close the gap (move or remove it first)",
+                            i + 1
+                        ),
+                        None => {
+                            "the media, a caption inside the closed span or the clip's own length stops the edge there"
+                                .into()
+                        }
+                    };
+                    return Err(OpFailure::Invalid(format!("rippleTrim moved nothing: {why}")));
+                }
             }
+            EditOperation::Link { clips } => t.link(&clips.iter().copied().collect::<BTreeSet<Id>>(), ids)?,
+            EditOperation::Unlink { clips } => t.unlink(&clips.iter().copied().collect::<BTreeSet<Id>>())?,
             EditOperation::Move { clip, to, track } => {
-                t.move_clip(*clip, *to, *track, &BTreeMap::new(), None, ids)?;
+                let partners = BTreeMap::new();
+                t.move_groups(
+                    &[ClipMove { clip: *clip, to: *to, track: *track, partners: &partners, copy: None }],
+                    ids,
+                )?;
             }
             EditOperation::Slip { clip, by } => {
                 t.slip(*clip, *by, SlipKeyframes::FollowContent)?;
@@ -241,8 +391,102 @@ impl EditTransaction {
             EditOperation::AddMarker { at, name } => {
                 t.add_marker(*at, name, ids);
             }
-            // A media setting: applied by `apply` before the timeline edits.
-            EditOperation::SetPixelAspect { .. } => {}
+            // Media and sequence settings: applied by `apply` before the timeline edits.
+            EditOperation::SetPixelAspect { .. } | EditOperation::SetSequenceSettings { .. } => {}
+            // `apply` runs these itself (a replacement needs the project's media).
+            EditOperation::Clip(_) => return Err(EditError::NotConvertible.into()),
+            EditOperation::RemoveClip { clips, ripple } => {
+                if *ripple {
+                    t.ripple_delete(clips)?;
+                } else {
+                    t.lift_clips(clips)?;
+                }
+            }
+            EditOperation::AddTrack { kind } => {
+                t.insert_track_after_last(*kind, ids);
+            }
+            EditOperation::SetClipSpeed { clip, speed } => {
+                t.set_speed(*clip, *speed, None, None, false, false)?;
+            }
+            EditOperation::SetTrackState { track, mute, solo, lock, visible } => {
+                let tr = t.tracks.iter_mut().find(|tr| tr.id == *track).ok_or(EditError::ClipNotFound)?;
+                tr.is_muted = mute.unwrap_or(tr.is_muted);
+                tr.is_solo = solo.unwrap_or(tr.is_solo);
+                tr.is_locked = lock.unwrap_or(tr.is_locked);
+                tr.is_visible = visible.unwrap_or(tr.is_visible);
+            }
+            // The session runs these; `apply` refused them before this point.
+            EditOperation::AddClip { .. }
+            | EditOperation::CreateSequence { .. }
+            | EditOperation::SetActiveSequence { .. }
+            | EditOperation::DeleteSequence { .. }
+            | EditOperation::RenameSequence { .. }
+            | EditOperation::CreateFolder { .. }
+            | EditOperation::DuplicateSequence { .. }
+            | EditOperation::MoveSequence { .. }
+            | EditOperation::Combine { .. }
+            | EditOperation::Uncombine { .. }
+            | EditOperation::SyncAudio { .. } => return Err(EditError::NotConvertible.into()),
+            EditOperation::SetParam { clip, param, value } => param_ops::set_param(t, *clip, param, value)?,
+            EditOperation::AddEffect { clip, effect, index } => param_ops::add_effect(t, *clip, effect, *index, ids)?,
+            EditOperation::RemoveEffect { clip, effect } => param_ops::remove_effect(t, *clip, *effect)?,
+            EditOperation::AddTransition { place, kind, duration, alignment } => {
+                crate::transition_ops::add_transition(t, *place, kind, *duration, alignment, ids)?;
+            }
+            EditOperation::RemoveTransition { transition } => crate::transition_ops::remove_transition(t, *transition)?,
+            EditOperation::ApplyPreset { clip, preset, at, mode } => {
+                crate::transition_ops::apply_preset(t, *clip, preset, *at, mode.as_deref(), ids)?;
+            }
+            EditOperation::ApplyUserPreset { clip, name, preset, at, mode } => {
+                crate::transition_ops::apply_user_preset(t, *clip, name, preset, *at, mode.as_deref(), ids)?;
+            }
+            EditOperation::SetKeyframe { clip, param, at, value, interpolation, ease, in_handle, out_handle } => {
+                let shape = crate::clip_params::KeyShape::parse(
+                    interpolation.as_deref(),
+                    ease.as_deref(),
+                    in_handle.as_ref(),
+                    out_handle.as_ref(),
+                )?;
+                param_ops::set_keyframe(t, *clip, param, *at, value, &shape, ids)?;
+            }
+            EditOperation::AddZoomCut(z) => crate::zoom_cut::add_zoom_cut(t, z, ids)?,
+            // Done by `apply` on the project before the timeline operations.
+            EditOperation::InsertTemplate { .. } => {}
+            EditOperation::AddAdjustmentLayer { track, at, duration, name } => {
+                crate::zoom_layer::place_adjustment(t, *track, *at, *duration, name.as_deref(), ids)?;
+            }
+            EditOperation::RemoveKeyframe { clip, param, at } => param_ops::remove_keyframe(t, *clip, param, *at)?,
+            EditOperation::MoveKeyframe { clip, param, from, to } => {
+                param_ops::move_keyframe(t, *clip, param, *from, *to)?
+            }
+            EditOperation::ShiftKeyframes { clip, param, by, after } => {
+                param_ops::shift_keyframes(t, *clip, param.as_deref(), *by, *after)?;
+            }
+            EditOperation::AddGraphic { track, at, duration, name, layers } => {
+                param_ops::add_graphic(t, *track, *at, *duration, name.as_deref(), layers, ids)?;
+            }
+            EditOperation::SetTextLayer { clip, layer, fields } => param_ops::set_text_layer(t, *clip, *layer, fields)?,
+            EditOperation::AddTextLayer { clip, index, fields } => {
+                param_ops::add_text_layer(t, *clip, fields, *index, ids)?;
+            }
+            EditOperation::RemoveTextLayer { clip, layer } => param_ops::remove_text_layer(t, *clip, *layer)?,
+            EditOperation::AddTextAnimator { clip, layer, fields } => {
+                param_ops::text_animator(t, *clip, *layer, |l| crate::text_animators::apply(l, fields, true))?;
+            }
+            EditOperation::SetTextAnimator { clip, layer, fields } => {
+                param_ops::text_animator(t, *clip, *layer, |l| crate::text_animators::apply(l, fields, false))?;
+            }
+            EditOperation::SetTextAccent { clip, layer, fields } => {
+                param_ops::text_animator(t, *clip, *layer, |l| match fields {
+                    serde_json::Value::Object(m) => crate::text_accent::apply(l, m),
+                    _ => Err("setTextAccent: fields must be an object".into()),
+                })?;
+            }
+            EditOperation::AddMask { clip, fields } => param_ops::add_mask(t, *clip, fields, ids)?,
+            EditOperation::RemoveTextAnimator { clip, layer, side } => {
+                let side = side.as_deref().map(serde_json::Value::from);
+                param_ops::text_animator(t, *clip, *layer, |l| crate::text_animators::remove(l, side.as_ref()))?;
+            }
         }
         Ok(())
     }
@@ -262,6 +506,9 @@ pub struct HostCommit {
 }
 
 impl HostCommit {
+    /// `sequence` of a commit sent without one: allowed only while no sequence is open (the first `createSequence`).
+    pub const NO_SEQUENCE: Id = Id::from_u128(0);
+
     /// The checks every host runs on its own thread right before applying: not canceled (timed-out connection), no
     /// gesture in progress, and the sequence the agent read is still the active one.
     pub fn admit(&self, active: Option<Id>, busy: bool, cancel: &AtomicBool) -> Result<(), TransactionError> {
@@ -271,7 +518,8 @@ impl HostCommit {
         if busy {
             return Err(TransactionError::new(TransactionErrorKind::Busy));
         }
-        if active != Some(self.sequence) {
+        let first_sequence = self.sequence == Self::NO_SEQUENCE && active.is_none();
+        if active != Some(self.sequence) && !first_sequence {
             return Err(TransactionError::new(TransactionErrorKind::SequenceChanged));
         }
         Ok(())
@@ -348,13 +596,67 @@ mod tests {
     }
 
     #[test]
+    fn building_operations_change_tracks_speed_settings_and_clips() {
+        use crate::edit_operation::Fps;
+        let f = Fixture::new();
+        let mut p = f.project.clone();
+        let tracks_before = p.timelines[0].tracks.len();
+        let ops = [
+            EditOperation::AddTrack { kind: TrackKind::Audio },
+            EditOperation::SetTrackState {
+                track: f.a1,
+                mute: Some(true),
+                solo: None,
+                lock: None,
+                visible: Some(false),
+            },
+            EditOperation::SetClipSpeed { clip: f.b, speed: sq_core_model::ClipSpeed::new(2, 1) },
+            EditOperation::RemoveClip { clips: vec![f.a], ripple: false },
+            EditOperation::SetSequenceSettings {
+                sequence: None,
+                width: Some(1080),
+                height: Some(1920),
+                fps: Some(Fps { num: 30, den: 1 }),
+                sample_rate: None,
+            },
+        ];
+        EditTransaction::apply(&ops, &mut p, f.seq, &mut ids()).expect("apply");
+        let t = &p.timelines[0];
+        assert_eq!(t.tracks.len(), tracks_before + 1);
+        assert!(t.tracks.last().is_some_and(|x| x.kind == TrackKind::Audio));
+        let a1 = t.track(f.a1).expect("a1");
+        assert!(a1.is_muted && !a1.is_visible && !a1.is_solo);
+        assert_eq!((t.format.width, t.format.height, t.format.frame_duration), (1080, 1920, Time::new(1, 30)));
+        assert!(t.track(f.v1).is_some_and(|v| v.clips().iter().all(|c| c.id != f.a)), "a is lifted");
+        // A refusal changes nothing.
+        let mut q = f.project.clone();
+        let bad = [EditOperation::SetTrackState {
+            track: Id::from_u128(77),
+            mute: Some(true),
+            solo: None,
+            lock: None,
+            visible: None,
+        }];
+        assert_eq!(
+            EditTransaction::apply(&bad, &mut q, f.seq, &mut ids()).map_err(|e| e.kind),
+            Err(TransactionErrorKind::TrackNotFound)
+        );
+        let session_op = [EditOperation::SetActiveSequence { sequence: f.seq }];
+        assert_eq!(
+            EditTransaction::apply(&session_op, &mut q, f.seq, &mut ids()).map_err(|e| e.kind),
+            Err(TransactionErrorKind::NeedsSession)
+        );
+        assert_eq!(q, f.project);
+    }
+
+    #[test]
     fn out_of_range_time_in_code_is_refused_before_arithmetic() {
         let f = Fixture::new();
         let mut p = f.project.clone();
         let huge = Time::new(i64::MAX / 2, 3);
         let ops = [
             EditOperation::AddMarker { at: s(1), name: String::new() },
-            EditOperation::Trim { clip: f.a, edge: sq_core_model::ClipEdge::Tail, by: huge },
+            EditOperation::Trim { clip: f.a, edge: sq_core_model::ClipEdge::Tail, by: huge, linked: true },
         ];
         let e = EditTransaction::apply(&ops, &mut p, f.seq, &mut ids());
         assert_eq!(e, Err(TransactionError::at(TransactionErrorKind::InvalidTime, 1, "trim")));
@@ -382,13 +684,13 @@ mod tests {
         let ops = [
             EditOperation::Razor { at: far, tracks: None },
             EditOperation::Razor { at: back, tracks: None },
-            EditOperation::Trim { clip: f.a, edge: Tail, by: far },
-            EditOperation::Trim { clip: f.a, edge: Head, by: back },
+            EditOperation::Trim { clip: f.a, edge: Tail, by: far, linked: true },
+            EditOperation::Trim { clip: f.a, edge: Head, by: back, linked: true },
             EditOperation::Move { clip: f.b, to: far, track: None },
             EditOperation::Slip { clip: f.a, by: far },
             EditOperation::Slide { clip: f.b, by: back },
             EditOperation::Roll { clip: f.a, by: far },
-            EditOperation::RippleTrim { clip: f.b, edge: Tail, by: back },
+            EditOperation::RippleTrim { clip: f.b, edge: Tail, by: back, linked: true },
             EditOperation::AddMarker { at: far, name: String::new() },
             EditOperation::Extract { range: TimeRange::new(Time::ZERO, far), tracks: None },
         ];
@@ -396,6 +698,38 @@ mod tests {
             let mut p = f.project.clone();
             let _ = EditTransaction::apply(&[op], &mut p, f.seq, &mut ids());
         }
+    }
+
+    /// A ripple trim that shortens but cannot (a clip right behind the edit on another track leaves no room) says why.
+    #[test]
+    fn a_trim_that_moves_nothing_is_refused_with_the_reason() {
+        use sq_core_model::{Clip, TrackKind};
+        let f = Fixture::new();
+        let mut p = f.project.clone();
+        // An unlinked audio clip [4 s, 8 s) and one right behind it [8 s, 12 s): nothing can close under b's tail at 8 s.
+        let media = p.media[0].id;
+        let mk = |n: u128, at: i64| {
+            let mut c =
+                Clip::new(Id::from_u128(2000 + n), "x", media, TrackKind::Audio, TimeRange::new(s(0), s(4)), s(at));
+            c.media_duration = Some(s(20));
+            c
+        };
+        let t = p.timelines.iter_mut().find(|t| t.id == f.seq).expect("timeline");
+        let a1 = t.tracks.iter_mut().find(|x| x.id == f.a1).expect("a1");
+        let mut clips = a1.clips().to_vec();
+        clips.extend([mk(1, 4), mk(2, 8)]);
+        a1.set_clips(clips);
+        let half = Time::new(-1, 2);
+        let op = EditOperation::RippleTrim { clip: f.b, edge: sq_core_model::ClipEdge::Tail, by: half, linked: true };
+        let err = EditTransaction::apply(&[op], &mut p, f.seq, &mut ids()).expect_err("blocked");
+        assert_eq!(err.kind, TransactionErrorKind::Invalid);
+        assert!(err.message().contains("rippleTrim moved nothing"), "{}", err.message());
+        // A plain shortening on a free track moves as asked.
+        let mut free = f.project.clone();
+        let op = EditOperation::RippleTrim { clip: f.b, edge: sq_core_model::ClipEdge::Tail, by: half, linked: true };
+        EditTransaction::apply(&[op], &mut free, f.seq, &mut ids()).expect("shortens");
+        let len = free.timeline(f.seq).and_then(|t| t.find(f.b)).map(|m| m.clip.timeline().duration);
+        assert_eq!(len, Some(Time::new(7, 2)));
     }
 
     #[test]
@@ -498,6 +832,37 @@ mod tests {
     }
 
     #[test]
+    fn a_moved_picture_does_not_let_its_sound_cut_another_track() {
+        let clip = |n: u128, kind, start: i64, len: i64, link: Option<u128>| {
+            let range = TimeRange::new(Time::ZERO, s(len));
+            let mut c = Clip::new(Id::from_u128(n), "c", Id::from_u128(9), kind, range, s(start));
+            c.link = link.map(Id::from_u128);
+            c
+        };
+        let track = |n: u128, kind, clips: Vec<Clip>| {
+            let mut t = sq_core_model::Track::new(Id::from_u128(n), kind);
+            t.set_clips(clips);
+            t
+        };
+        let voice = clip(3, TrackKind::Audio, 5, 10, None);
+        let mut t = Timeline::new(
+            Id::from_u128(500),
+            "t",
+            sq_core_model::SequenceFormat::new(Time::new(1, 30)),
+            vec![
+                track(10, TrackKind::Video, vec![clip(1, TrackKind::Video, 0, 5, Some(77))]),
+                track(11, TrackKind::Video, vec![]),
+                track(12, TrackKind::Audio, vec![clip(2, TrackKind::Audio, 0, 5, Some(77)), voice.clone()]),
+            ],
+        );
+        let op = EditOperation::Move { clip: Id::from_u128(1), to: s(6), track: Some(Id::from_u128(11)) };
+        assert!(EditTransaction::apply_op(&op, &mut t, &mut ids()).is_ok());
+        assert_eq!(t.find(Id::from_u128(3)).map(|m| m.clip), Some(voice), "the voice was cut");
+        let sound = t.find(Id::from_u128(2)).map(|m| (m.track, m.clip.start));
+        assert_eq!(sound, Some((3, s(6))));
+    }
+
+    #[test]
     fn diff_reports_added_removed_changed_and_duration() {
         let f = Fixture::new();
         let ops = [
@@ -596,5 +961,46 @@ mod tests {
         let ops = [EditOperation::SetPixelAspect { media: id, aspect: None }];
         let e = EditTransaction::apply(&ops, &mut q, f.seq, &mut ids()).err();
         assert!(e.is_some_and(|e| e.kind == TransactionErrorKind::NoPicture && e.operation_index == Some(0)));
+    }
+
+    /// An L-cut: clip A's sound runs 8 frames under B's picture; the picture cut stays. `linked: false` is the Alt-trim.
+    #[test]
+    fn an_unlinked_trim_cuts_sound_and_picture_at_different_times() {
+        use sq_core_model::ClipEdge::Tail;
+        let f = Fixture::new();
+        let by = Time::new(8, 25);
+        let clip_end =
+            |p: &Project, id: Id| p.timeline(f.seq).and_then(|t| t.find(id)).map(|m| m.clip.timeline().end());
+        let mut p = f.project.clone();
+        let op = EditOperation::Trim { clip: f.a_audio, edge: Tail, by, linked: false };
+        assert!(EditTransaction::apply(&[op], &mut p, f.seq, &mut ids()).is_ok());
+        assert_eq!(clip_end(&p, f.a_audio), Some(s(4) + by), "the sound runs on");
+        assert_eq!(clip_end(&p, f.a), Some(s(4)), "the picture cut stays");
+        assert!(p.timeline(f.seq).and_then(|t| t.find(f.a)).is_some_and(|m| m.clip.link.is_some()), "still linked");
+        // The linked default moves both.
+        let mut q = f.project.clone();
+        let op = EditOperation::Trim { clip: f.a_audio, edge: Tail, by: Time::new(-8, 25), linked: true };
+        assert!(EditTransaction::apply(&[op], &mut q, f.seq, &mut ids()).is_ok());
+        assert_eq!(clip_end(&q, f.a), Some(s(4) - Time::new(8, 25)));
+    }
+
+    #[test]
+    fn unlink_and_link_change_who_follows_a_trim() {
+        use sq_core_model::ClipEdge::Tail;
+        let f = Fixture::new();
+        let mut p = f.project.clone();
+        let both = vec![f.a, f.a_audio];
+        assert!(
+            EditTransaction::apply(&[EditOperation::Unlink { clips: both.clone() }], &mut p, f.seq, &mut ids()).is_ok()
+        );
+        let link = |p: &Project, id: Id| p.timeline(f.seq).and_then(|t| t.find(id)).and_then(|m| m.clip.link);
+        assert_eq!((link(&p, f.a), link(&p, f.a_audio)), (None, None));
+        let by = Time::new(-8, 25);
+        let op = EditOperation::Trim { clip: f.a_audio, edge: Tail, by, linked: true };
+        assert!(EditTransaction::apply(&[op], &mut p, f.seq, &mut ids()).is_ok());
+        let end = |p: &Project, id: Id| p.timeline(f.seq).and_then(|t| t.find(id)).map(|m| m.clip.timeline().end());
+        assert_eq!(end(&p, f.a), Some(s(4)), "unlinked: the picture stays");
+        assert!(EditTransaction::apply(&[EditOperation::Link { clips: both }], &mut p, f.seq, &mut ids()).is_ok());
+        assert!(link(&p, f.a).is_some() && link(&p, f.a) == link(&p, f.a_audio));
     }
 }

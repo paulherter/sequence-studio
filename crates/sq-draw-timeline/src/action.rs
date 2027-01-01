@@ -4,7 +4,6 @@
 
 use sq_core_edit::source_edit_placement::MarkedRangeDragPart;
 use sq_core_edit::timeline_source_edit::SourceStreams;
-use sq_core_edit::timeline_trim_mode::TrimPoint;
 use sq_core_effects::keystone::{Keystone, KeystoneSpan};
 use sq_core_graphics::graphics_move_out::GraphicsLayerDestination;
 use sq_core_model::{Clip, ClipEdge, SpeedKeys, Timeline, TrackKind};
@@ -58,8 +57,6 @@ pub enum TimelineAction {
     TransitionLayerResize { clip: Id, edge: ClipEdge, to: Time, symmetric: bool, continues: bool },
     /// Open a nested sequence.
     OpenNestedSequence(Id),
-    /// Double-click an edit with the Selection tool; `pointer_before` = the outgoing side was clicked.
-    OpenTrimMode { point: TrimPoint, pointer_before: bool },
     /// Edit a text clip.
     EditTextClip(Id),
     /// Edit a tone clip.
@@ -111,6 +108,10 @@ pub enum TimelineAction {
     RestretchKeystone { clip: Id, from: KeystoneSpan, to: KeystoneSpan, name: String },
     /// Items picked in a clip's item lanes: the clip is selected, the host's item selection follows.
     SelectItems { clip: Id, items: BTreeSet<Id> },
+    /// A double-click on a text's lane: its typing field opens on the monitor.
+    EditGraphicText { clip: Id, item: Id },
+    /// Delete with items picked in an open lane: these go, the clip stays (it goes with its last item), one undo step.
+    DeleteItems { clip: Id, items: BTreeSet<Id> },
     /// The disclosure arrow of a text or shape clip: it becomes a Graphic first.
     MakeGraphic(Id),
     /// A lane name dropped within its Graphic: the items go to `to_index` (bottom first), one undo step.

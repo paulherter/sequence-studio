@@ -139,6 +139,8 @@ pub struct AppRoot {
     started: std::time::Instant,
     /// The active sequence and its own preview quality as last applied to the Program monitor.
     sequence_quality: Option<(sq_core_time::Id, Option<sq_core_model::SequencePreviewQuality>)>,
+    /// The Program picture's size in physical pixels last sent to the engine.
+    view_px: (u32, u32),
     popover_guard: crate::popover_guard::PopoverCloseGuard,
     /// The user's effect and transition defaults and their file (Swift `EffectDefaultsLibrary.shared`).
     effect_defaults: Option<Box<sq_editor_session::EffectDefaultsLibrary>>,
@@ -151,6 +153,8 @@ pub struct AppRoot {
     /// What the editor is opening (r8 loading state); `None` once loaded. See [`AppRoot::set_opening`].
     opening: Option<String>,
     edit_api: Option<crate::edit_api_host::EditApiController>,
+    /// The mouse button is down somewhere in the window: whatever it holds, no agent edit runs until it is let go.
+    pointer_held: bool,
     /// The Edit API run state the shell last heard of (`state_changed`): a new one reaches an open Preferences page.
     edit_api_seen: Option<sq_draw_shell::EditApiState>,
     /// The Preferences > Media cache size line.
@@ -224,6 +228,21 @@ pub(crate) enum PanelCommand {
 }
 
 impl AppRoot {
+    /// Checks the staged file once more (hash and signature), then puts it in place. A file that does not pass is
+    /// deleted and never applied.
+    pub fn apply_verified_update(update: &sq_editor_session::PendingUpdate, restart: bool) -> Result<(), String> {
+        if let Err(why) = update.verify() {
+            let _ = std::fs::remove_file(&update.file);
+            return Err(why.message());
+        }
+        sq_platform::app_update::apply_update(&update.file, &update.version, restart).map_err(|e| match e {
+            sq_platform::app_update::ApplyError::Unsupported => {
+                "This system cannot install updates from the app yet.".to_string()
+            }
+            sq_platform::app_update::ApplyError::Failed(why) => why,
+        })
+    }
+
     /// Runs a menu command a panel asked for (context menu rows, header buttons, monitor rows). A disabled command does
     /// nothing and says nothing; an enabled one nobody runs is a bug (`debug_assert`, and the dead-commands test).
     pub(crate) fn run_panel_command(
@@ -343,6 +362,7 @@ impl AppRoot {
             persist: None,
             started: std::time::Instant::now(),
             sequence_quality: None,
+            view_px: (0, 0),
             popover_guard: crate::popover_guard::PopoverCloseGuard::default(),
             effect_defaults: None,
             effect_defaults_unapplied: false,
@@ -350,6 +370,7 @@ impl AppRoot {
             silences_pruned_at: u64::MAX,
             opening: None,
             edit_api: None,
+            pointer_held: false,
             edit_api_seen: None,
             cache_used: media_prefs::CacheUsed::Unknown,
             wake: None,
@@ -506,6 +527,17 @@ impl AppRoot {
             self.shell.shell().flow_env.edit_api = Some(controller.shell_api(persist.defaults()));
         }
         self.edit_api = Some(controller);
+        if let (Some(api), Some(looks)) = (&mut self.edit_api, &self.looks) {
+            api.set_looks(std::sync::Arc::clone(looks));
+        }
+        self
+    }
+
+    /// Gives the Edit API its frame renderer and media probe (capture, source frames, Premiere import).
+    pub fn with_edit_api_perceive(mut self, backend: crate::PerceiveBackend) -> AppRoot {
+        if let Some(api) = &mut self.edit_api {
+            api.set_perceive(backend);
+        }
         self
     }
 
@@ -546,7 +578,7 @@ impl AppRoot {
             SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()),
         );
         let library = sq_editor_session::EffectDefaultsLibrary::new(
-            Some(sq_library::effect_defaults_file::EffectDefaultsFile::file_url_in(support)),
+            Some(sq_library::effect_defaults_file::EffectDefaultsFile::file_url_in_support(support)),
             now,
             &mut ids,
         );
@@ -554,8 +586,9 @@ impl AppRoot {
         self.shell.shell().preferences.effect_defaults = Some(library.defaults().clone());
         self.effect_defaults = Some(Box::new(library));
         self.effect_defaults_unapplied = true;
-        let url = sq_editor_session::LookStore::default_url(support);
-        let legacy = sq_editor_session::LookStore::legacy_text_styles_url(support);
+        let library = sq_editor_session::LookStore::library_directory(support);
+        let url = sq_editor_session::LookStore::default_url(&library);
+        let legacy = sq_editor_session::LookStore::legacy_text_styles_url(&library);
         if self.looks.is_none() {
             let store = std::sync::Arc::new(sq_editor_session::LookStore::new(Some(url), Some(legacy), None, None));
             self.attach_looks(store);
@@ -575,6 +608,9 @@ impl AppRoot {
         self.inspector.set_looks(std::sync::Arc::clone(&looks));
         if let Some(graphics) = self.graphics.take() {
             self.graphics = Some(graphics.with_looks(std::sync::Arc::clone(&looks)));
+        }
+        if let Some(api) = &mut self.edit_api {
+            api.set_looks(std::sync::Arc::clone(&looks));
         }
         self.looks = Some(looks);
     }
@@ -774,7 +810,7 @@ impl AppRoot {
                 LibraryDrawServices::persist_folders(&folders, &mut store);
             }
             LibraryModelEvent::InsertTitleBlock(item, time) => {
-                lines.push(TextTemplatePlacement::insert_title(&item, time, cx.session));
+                lines.push(TextTemplatePlacement::insert_title(&item, time, None, cx.session));
             }
             LibraryModelEvent::ImportWorkspaces(w) => lines.extend(self.import_workspaces(&w)),
             LibraryModelEvent::ApplyPreset(..) => {}
@@ -867,9 +903,23 @@ impl AppRoot {
         }
     }
 
+    /// After Add Title: its first line opens on the monitor, the placeholder selected, so the next key already types.
+    fn open_new_title(&mut self, cx: &mut HostCx) {
+        let Some(made) = self.shell.shell().title_to_type.take() else { return };
+        match made {
+            Some((clip, text)) => {
+                let editor = self.graphics.as_mut().map(|g| &mut g.panel().host.editor);
+                self.monitor.edit_timeline_text(cx.session, editor, clip, Some(text));
+            }
+            None => self.monitor.refuse_typing(),
+        }
+    }
+
     /// Drains the queues of all hosts: menu requests open at once, the rest gets a status line.
     fn answer(&mut self, cx: &mut HostCx) {
         let mut lines = Vec::new();
+        self.open_new_title(cx);
+        lines.extend(self.monitor.take_typing_notice().map(str::to_string));
         if std::mem::take(&mut self.effect_defaults_unapplied)
             && let Some(lib) = &self.effect_defaults
         {
@@ -1185,6 +1235,12 @@ impl AppRoot {
             match d {
                 ShellDeferred::Flow(flow) => cx.emit(AppEvent::Flow(flow)),
                 ShellDeferred::Event(ShellEvent::Quit) => {
+                    // "Later" on a downloaded update: it goes in place now, without a restart.
+                    if let Some(update) = self.shell.shell().pending_update.take()
+                        && let Err(e) = Self::apply_verified_update(&update, false)
+                    {
+                        lines.push(format!("The update could not be installed on quit: {e}"));
+                    }
                     if self.persist.is_some() {
                         cx.session.close(); // ends the crash marker: the next start offers nothing
                     }
@@ -1209,6 +1265,24 @@ impl AppRoot {
                 ShellDeferred::Event(ShellEvent::OpenUrl(url)) => {
                     if let Err(e) = crate::FileManager::open(&crate::SystemPlatform, std::path::Path::new(&url)) {
                         lines.push(e);
+                    }
+                }
+                ShellDeferred::Event(ShellEvent::ApplyUpdate { update, restart }) => {
+                    match Self::apply_verified_update(&update, restart) {
+                        Ok(()) if restart => {
+                            if self.persist.is_some() {
+                                cx.session.close();
+                            }
+                            cx.emit(AppEvent::Quit);
+                        }
+                        Ok(()) => {}
+                        Err(why) => {
+                            self.shell.shell().present_message(
+                                "The update did not finish",
+                                &why,
+                                Some(sq_draw_shell::Tone::Error),
+                            );
+                        }
                     }
                 }
                 ShellDeferred::Event(ShellEvent::AppMenu(request)) => {
@@ -1283,19 +1357,26 @@ impl AppRoot {
                         lines.push(TimelineEditorRequest::RevealInProject { media }.unavailable());
                     }
                 }
-                TimelineHostEvent::Open(TimelineEditorRequest::TrimMode { point, pointer_before }) => {
-                    self.shell.enter_trim_mode(cx, point, pointer_before);
-                }
                 TimelineHostEvent::Open(TimelineEditorRequest::SpeedCurve { clip, segment, at }) => {
                     // `at` is in panel points; the popover wants window points.
                     let origin = self.timeline.inner().panel.point(0.0, 0.0);
                     let anchor = CGRect::new(at.x - origin.x, at.y - origin.y, 1.0, 1.0);
                     self.inspector.open_speed_curve(cx, clip, segment, anchor);
                 }
-                // Controls shows the Text and Graphic sections of the selected clip.
-                TimelineHostEvent::Open(
-                    TimelineEditorRequest::TextClip(id) | TimelineEditorRequest::GraphicLayers(id),
-                ) => cx.session.select(BTreeSet::from([id]), BTreeSet::new()),
+                // The typing field on the monitor; a Graphic first opens its lanes and names its text when it has only one.
+                TimelineHostEvent::Open(TimelineEditorRequest::TextClip(id)) => {
+                    self.monitor.edit_timeline_text(cx.session, None, id, None);
+                }
+                TimelineHostEvent::Open(TimelineEditorRequest::GraphicText { clip, item }) => {
+                    let editor = self.graphics.as_mut().map(|g| &mut g.panel().host.editor);
+                    self.monitor.edit_timeline_text(cx.session, editor, clip, Some(item));
+                }
+                TimelineHostEvent::Open(TimelineEditorRequest::GraphicLayers(id)) => {
+                    if let Some(item) = self.timeline.inner().panel.show_item_lanes(id) {
+                        let editor = self.graphics.as_mut().map(|g| &mut g.panel().host.editor);
+                        self.monitor.edit_timeline_text(cx.session, editor, id, Some(item));
+                    }
+                }
                 // The inline field over one caption word; the caption's Text dialog when no word opens (`captionWord`).
                 TimelineHostEvent::Open(TimelineEditorRequest::CaptionWord(word)) => {
                     let TimelineAppHost { panel, host } = self.timeline.inner();
@@ -1342,7 +1423,7 @@ impl AppRoot {
         }
         if let (Some(api), Some(persist)) = (&mut self.edit_api, &self.persist) {
             api.sync(&persist.defaults().borrow());
-            api.set_busy(self.timeline.is_dragging());
+            api.set_busy(self.pointer_held || self.timeline.is_dragging());
         }
         self.sync_media_prefs();
         let api_state = self.shell.shell().flow_env.edit_api.as_ref().map(|a| (a.state)());
@@ -1358,7 +1439,7 @@ impl AppRoot {
         if let Some(persist) = &self.persist {
             self.shell.hold_welcome(persist.recovery_pending(), persist.recovered());
         }
-        lines.extend(crate::audio_notice::take());
+        lines.extend(crate::audio_notice::take(&cx.services.audio_notices));
         // One line per call: the last wins, as the status bar shows one.
         if let Some(line) = lines.pop() {
             cx.emit(AppEvent::Status(line));
@@ -1400,6 +1481,9 @@ impl AppRoot {
             }
         }
         let Some(graphics) = &mut self.graphics else { return };
+        if let Some(text) = graphics.panel().host.editor.take_text_to_type() {
+            self.monitor.edit_graphic_text(cx.session, Some(&mut graphics.panel().host.editor), text);
+        }
         let origin = graphics.frame();
         for r in graphics.take_requests() {
             match r {
@@ -1528,6 +1612,16 @@ impl AppRoot {
             sq_platform::physical_memory().unwrap_or(16 << 30),
         );
         model.set_auto_base(sq_editor_session::MonitorQuality::from_scale(start));
+        let machine = sq_core_project::work_limits::MachineResources::current(
+            |k| std::env::var(k).ok(),
+            sq_platform::physical_memory().unwrap_or(16 << 30),
+            std::thread::available_parallelism().map_or(8, |n| n.get() as i64),
+            cfg!(all(target_os = "macos", target_arch = "x86_64")),
+        );
+        if std::env::var_os("SQ_SCRUB_TRACE").is_some() {
+            sq_os::errln!("[scrub-trace] machine {machine:?} weak {}", machine.is_weak_for_decode());
+        }
+        sq_media_ffmpeg::shim::set_weak_machine(machine.is_weak_for_decode());
         if model.quality() != wanted || model.quality() == sq_editor_session::MonitorQuality::Auto {
             model.set_quality(wanted);
         }
@@ -1552,6 +1646,10 @@ impl AppRoot {
             }
         }
         let now = self.started.elapsed().as_secs_f64();
+        if let Some(stall) = session.take_present_stall() {
+            self.monitor.panel.model.note_present_stall(stall.as_secs_f64());
+        }
+        crate::thumbnail_gate::note_playback(session.is_playing(), session.playhead());
         let counts = session.engine().play_counts();
         self.monitor.panel.model.update_play_counts(counts, session.is_playing(), now);
     }
@@ -1872,12 +1970,15 @@ impl AppRoot {
             cx.session.engine_mut().redraw();
         }
         let commands = link.borrow_mut().take_commands();
-        // Monitors keep their own zoom; the timeline owns Delete when it (or nothing) has the focus.
+        // The timeline owns Delete when it (or nothing) has the focus. Zoom always means the timeline: no other panel has one.
         let focus = self.shell.shell().focus;
-        let scope = CommandScope {
-            zooms: !matches!(focus, Some(PanelID::ProgramMonitor | PanelID::SourceMonitor)),
-            owns_delete: matches!(focus, None | Some(PanelID::Timeline)),
-        };
+        let scope = CommandScope { owns_delete: matches!(focus, None | Some(PanelID::Timeline)) };
+        // Combine… asks for the sequence name through the same prompt as the clip menu row.
+        let (combines, commands): (Vec<_>, Vec<_>) =
+            commands.into_iter().partition(|c| *c == sq_uikit::editor_command::EditorCommand::Combine);
+        for _ in combines {
+            self.timeline.combine(cx.session);
+        }
         let TimelineAppHost { panel, host } = self.timeline.inner();
         for c in commands {
             lines.extend(timeline_commands::run(&c, panel, host, cx.session, &scope, &mut self.settings));
@@ -1893,7 +1994,14 @@ impl AppRoot {
         link.borrow_mut().set_checks(checks);
         let facts = self.panel_facts(cx.session);
         let edges = self.timeline.inner().panel.edge_selection();
+        let on_timeline = matches!(self.shell.shell().focus, None | Some(PanelID::Timeline));
+        let panel = &self.timeline.inner().panel;
+        let picked = panel.picked_lane_items().is_some();
+        let lane_items = on_timeline && picked;
+        let ripple_in_panel = picked || panel.gap_closes(cx.session);
         link.borrow_mut().set_facts(facts, edges);
+        link.borrow_mut().lane_items_picked = lane_items;
+        link.borrow_mut().ripple_in_panel = ripple_in_panel;
     }
 
     /// The facts the menu rules read from the panels (Swift `SourceHost.layout`, `SharedUIController`'s edge and delete
@@ -2303,7 +2411,7 @@ impl AppRoot {
                 }
                 DropKind::Title(id) => {
                     let item = self.library.panel_host().panel.model.presets().iter().find(|p| p.id == *id).cloned();
-                    line = item.map(|i| TextTemplatePlacement::insert_title(&i, Some(time), cx.session));
+                    line = item.map(|i| TextTemplatePlacement::insert_title(&i, Some(time), None, cx.session));
                 }
                 DropKind::Template(id) => {
                     let entries = self.library.panel_host().panel.model.template_entries();
@@ -2314,14 +2422,7 @@ impl AppRoot {
                             None => match sq_inspector_ui::text::template_tiles::TextTemplateCatalog::entry(&e.id) {
                                 Some(entry) => cx
                                     .session
-                                    .add_text_clip(
-                                        &entry.template,
-                                        Some(time),
-                                        track,
-                                        sq_core_time::Time::new(5, 1),
-                                        None,
-                                        false,
-                                    )
+                                    .drop_text(&entry.template, time, track, sq_core_time::Time::new(5, 1))
                                     .map(|_| String::new()),
                                 None => None,
                             },
@@ -2446,6 +2547,7 @@ impl AppRoot {
                                 .iter()
                                 .filter(|i| {
                                     !i.starts_with("preset.")
+                                        && !sq_editor_session::EffectDragPayload::is_adjustment_layer(i)
                                         && sq_editor_session::EffectDragPayload::transition_kind(i).is_none()
                                 })
                                 .cloned()
@@ -2674,12 +2776,22 @@ impl AppRoot {
                 PanelID::EffectControls => draw_skeleton(c, t, g.content, SkeletonKind::Inspector, 15),
                 PanelID::Library => {
                     let list = self.library.panel_host().panel.list_rect();
-                    let area = CGRect::new(g.content.min_x() + list.min_x(), g.content.min_y() + list.min_y(), list.width, list.height);
+                    let area = CGRect::new(
+                        g.content.min_x() + list.min_x(),
+                        g.content.min_y() + list.min_y(),
+                        list.width,
+                        list.height,
+                    );
                     draw_skeleton(c, t, area, SkeletonKind::Browser, 7);
                 }
                 // The 24 pt column header stays: the rows start below it.
                 PanelID::Project => {
-                    let area = CGRect::new(g.content.min_x(), g.content.min_y() + 24.0, g.content.width, (g.content.height - 24.0).max(0.0));
+                    let area = CGRect::new(
+                        g.content.min_x(),
+                        g.content.min_y() + 24.0,
+                        g.content.width,
+                        (g.content.height - 24.0).max(0.0),
+                    );
                     draw_skeleton(c, t, area, SkeletonKind::Browser, 10);
                 }
                 _ => {}
@@ -2741,6 +2853,7 @@ impl AppHost for AppRoot {
     fn wants_frames(&self) -> bool {
         self.timeline.needs_frames()
             || self.shell.start_mascot_animating()
+            || self.shell.paste_waits()
             // An idle window gets no other wake: the recovery debounce needs polls until the snapshot is written.
             || self.persist.as_ref().is_some_and(|p| p.snapshot_needs_poll())
     }
@@ -3001,6 +3114,9 @@ impl AppHost for AppRoot {
             .into_iter()
             .map(|j| sq_draw_shell::BackgroundJob { id: j.id, title: j.title, progress: j.progress })
             .collect();
+        if let Some(line) = cx.session.take_proxy_disk_notice() {
+            self.chrome.flash(line, SystemTime::now());
+        }
         if self.draw_full_screen(c, t, cx) {
             return;
         }
@@ -3102,6 +3218,14 @@ impl AppHost for AppRoot {
         self.inspector.draw(c, t, cx);
         self.color.set_focused_panel(self.dock.focused());
         self.color.set_picture_view(self.monitor.panel.canvas_rect(), self.monitor.panel.sequence_size().width);
+        // The monitor's picture in physical pixels: playback composes at this size when it is smaller than the sequence.
+        let view = self.monitor.panel.canvas_rect();
+        let view_px =
+            ((view.width * f64::from(cx.scale)).round() as u32, (view.height * f64::from(cx.scale)).round() as u32);
+        if self.view_px != view_px {
+            self.view_px = view_px;
+            cx.session.engine_mut().set_view_size(view_px.0, view_px.1);
+        }
         self.color.draw(c, t, cx);
         self.draw_opening_skeletons(c, t);
         // The blue focus frame follows this dock's current panel rect every frame; the shell's dialogs and menus draw over it.
@@ -3151,6 +3275,17 @@ impl AppHost for AppRoot {
     }
 
     fn handle(&mut self, e: &InputEvent, cx: &mut HostCx) -> bool {
+        match e {
+            InputEvent::MouseDown { .. } | InputEvent::MouseDragged { .. } => {
+                self.pointer_held = true;
+                if let Some(api) = &self.edit_api {
+                    api.set_busy(true);
+                }
+            }
+            InputEvent::MouseUp { .. } | InputEvent::MouseMoved { .. } => self.pointer_held = false,
+            _ => {}
+        }
+        self.shell.note_pointer(e);
         if self.sample_window(e, cx.scale) {
             return true;
         }
@@ -3243,6 +3378,12 @@ impl AppHost for AppRoot {
             let taken = self.shell_handle(e, cx);
             self.answer(cx);
             return taken;
+        }
+        // Keys typed for a text that did not open (or a title added a moment ago) never reach the shortcuts.
+        self.open_new_title(cx);
+        if self.monitor.keeps_key(e) {
+            self.answer(cx);
+            return true;
         }
         // The on-canvas text field is the first responder while it is open: it takes every key before shortcuts do, and a
         // press outside the monitor ends the edit (Swift `MonitorTextHost.pressOutside`).
@@ -3456,7 +3597,11 @@ impl AppHost for AppRoot {
                 if let Some(dir) = std::env::var_os("SQ_POSE_LIBRARY_DIR") {
                     self.add_library_folder(std::path::PathBuf::from(dir));
                 }
-                self.library.panel_host().panel.model.set_view_mode(sq_draw_library::library::library_panel_model::LibraryViewMode::List);
+                self.library
+                    .panel_host()
+                    .panel
+                    .model
+                    .set_view_mode(sq_draw_library::library::library_panel_model::LibraryViewMode::List);
                 self.dock.show(PanelID::Library);
                 self.dock.toggle_maximize(PanelID::Library);
                 self.dock.set_focused(None);
@@ -3477,11 +3622,10 @@ impl AppHost for AppRoot {
                 self.dock.set_focused(None);
                 let panel = &mut self.library.panel_host().panel;
                 panel.refresh();
-                let video = panel
-                    .model
-                    .items()
-                    .into_iter()
-                    .find(|i| sq_library::library_preview_math::mode(i.entry.kind) == Some(sq_library::library_preview_math::PreviewMode::Video));
+                let video = panel.model.items().into_iter().find(|i| {
+                    sq_library::library_preview_math::mode(i.entry.kind)
+                        == Some(sq_library::library_preview_math::PreviewMode::Video)
+                });
                 panel.model.select_item_for_preview(video.as_ref());
             }
             "project-deep" => {
@@ -3528,6 +3672,7 @@ impl AppHost for AppRoot {
                             ed.add_text(cx.session, "Price");
                             ed.add_shape(cx.session, sq_core_model::ShapeKind::Rectangle);
                         }
+                        ed.take_text_to_type(); // a picture of the panel, nobody types
                     }
                 }
                 self.dock.show(panel);
@@ -3683,6 +3828,14 @@ impl AppHost for AppRoot {
     }
 
     fn pump(&mut self, cx: &mut HostCx) {
+        // The measurement driver (`SQ_DRIVE`) asks for a page switch.
+        if let Some(color) = sq_core_time::frame_trace::take_page_request() {
+            self.dock.set_page(if color {
+                sq_editor_session::WorkspacePage::Color
+            } else {
+                sq_editor_session::WorkspacePage::Edit
+            });
+        }
         self.shell.shell().tick_shuttle(cx.session);
         self.pump_quality(cx.session);
         self.shell_pump(cx);
@@ -3765,6 +3918,8 @@ mod covered_panels_tests;
 #[cfg(test)]
 mod create_tool_tests;
 #[cfg(test)]
+mod cut_keys_tests;
+#[cfg(test)]
 mod dead_commands_tests;
 #[cfg(test)]
 mod defaults_tests;
@@ -3774,6 +3929,8 @@ mod disabled_commands_tests;
 mod effect_controls_delete_tests;
 #[cfg(test)]
 mod fast_cut_delete_tests;
+#[cfg(test)]
+mod german_keys_rig;
 #[cfg(test)]
 mod idle_tests;
 #[cfg(test)]
@@ -3790,6 +3947,8 @@ mod modal_keys_tests;
 mod monitor_events_tests;
 #[cfg(test)]
 mod not_available_tests;
+#[cfg(test)]
+mod pick_tests;
 #[cfg(test)]
 mod placement_tests;
 #[cfg(test)]

@@ -25,6 +25,11 @@ pub trait PlaybackClock: Send + Sync {
     fn set_rate(&self, rate: PlaybackRate);
     /// Jumps to `position`, keeping the current rate. Atomic re-anchor.
     fn seek(&self, position: Time);
+    /// How long after `start` the position begins to move: an audio output plays its first block, and that block is heard,
+    /// only after a while. Zero for a clock that runs at once.
+    fn start_delay(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
 }
 
 /// Monotonic host time in nanoseconds since the first call in this process (same base for every caller). Real-time

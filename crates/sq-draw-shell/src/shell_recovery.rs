@@ -64,14 +64,14 @@ impl ShellHost {
         let mut d = ShellDialog::new(
             &SQL10n::format("Recover “%@”?", &[project_name]),
             &SQL10n::format(
-                "Sequence Studio did not close cleanly. An autosaved version from %@ is available.",
+                "Sequence Studio did not close cleanly. Your work up to %@ was kept.\n\nRecover opens it. Your saved project file stays as it is until you save. Press Esc to decide at the next start.",
                 &[date],
             ),
         );
         d.add_button("Recover", SQDialogRole::Default, false);
         d.add_button("Discard", SQDialogRole::Normal, false);
-        // Esc leaves the autosave alone (Discard), it never recovers.
-        d.escape_response = Some(SQDialogResponse::SECOND);
+        // Esc is neither button: nothing is recovered or discarded, the next start asks again.
+        d.escape_response = Some(SQDialogResponse::THIRD);
         d
     }
 }

@@ -48,7 +48,6 @@ fn is_plain(l: &LayerRequest) -> bool {
         && !l.in_transition
         && l.stack_transitions.is_empty()
         && l.motion_blur.is_none()
-        && l.gyro.is_none()
         && l.shape.is_none()
         // C6: a matte layer is not drawn into the picture, so it covers nothing.
         && l.matte_for.is_none()
@@ -93,10 +92,11 @@ fn fills(t: &ClipTransform, width: i64, height: i64, canvas: &SequenceFormat) ->
 
 impl LayerOcclusion {
     /// `layers`: `TimelineEvaluation::video_layers`, bottom first. `picture`: the upright size of a media layer's source
-    /// when the source is opaque video, `None` when unknown or when it may be transparent.
+    /// when the source is opaque video, `None` when unknown or when it may be transparent. A stabilized layer (`gyro`)
+    /// covers its whole rectangle: what the warp leaves free is drawn opaque black.
     ///
     /// A cover is a media layer drawn plainly: Opacity 1, Normal blend, no rotation, no effect of its own (crop, corners,
-    /// masks, keys, blur, shadow, stabilizer, motion blur), outside every transition, whose rectangle reaches all four
+    /// masks, keys, blur, shadow, motion blur), outside every transition, whose rectangle reaches all four
     /// canvas edges. Inside nested sequences it must fill the nest's canvas and every enclosing nest must be drawn just as
     /// plainly and fill its parent; a nest that does not still hides what lies below the cover inside it. Hidden are the
     /// media layers below the topmost cover that are plain enough to drop: not part of a transition (a transition

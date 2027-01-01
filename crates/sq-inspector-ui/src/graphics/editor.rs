@@ -62,6 +62,19 @@ pub enum TypeToolOutcome {
     NewGraphic { at: Vec2, box_: Option<TextBox> },
 }
 
+/// The layer a click on the Program picture meets first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LayerHit {
+    /// The graphics clip.
+    pub clip: Id,
+    /// The layer.
+    pub layer: Id,
+    /// Index of the clip's track in the displayed timeline.
+    pub track_index: usize,
+    /// It is a text.
+    pub is_text: bool,
+}
+
 /// A text layer found under a point of the Program picture (Swift `GraphicsEditor.TextLayerHit`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TextLayerHit {
@@ -80,6 +93,8 @@ pub struct GraphicsEditor {
     gesture: u64,
     ids: Box<dyn IdSource>,
     version: u64,
+    /// The text `add_text` just made: the root opens it for typing on the monitor.
+    text_to_type: Option<Id>,
 }
 
 fn name_key(name: &str) -> String {
@@ -91,7 +106,7 @@ impl GraphicsEditor {
     pub const STROKE_TOLERANCE: f64 = 2.0;
 
     pub fn new(ids: Box<dyn IdSource>) -> GraphicsEditor {
-        GraphicsEditor { shown_clip: None, is_drawing: false, gesture: 0, ids, version: 0 }
+        GraphicsEditor { shown_clip: None, is_drawing: false, gesture: 0, ids, version: 0, text_to_type: None }
     }
 
     /// Bumped when the layer selection or the draw mode changed (Swift `onSelectionChange`): panel and overlay refresh.
@@ -303,7 +318,14 @@ impl GraphicsEditor {
         let template = TextTemplate::new("Text", string, CaptionPresetLibrary::built_in().style(Some("title")));
         let Ok(r) = TextGenerator::make_ref(&template, None) else { return };
         let layer = GraphicsLayer::text(self.ids.next_id(), r, string);
+        let id = layer.id;
         self.add(session, layer, "Add Text");
+        self.text_to_type = self.selected_layers(session).contains(&id).then_some(id);
+    }
+
+    /// The text added a moment ago, once.
+    pub fn take_text_to_type(&mut self) -> Option<Id> {
+        self.text_to_type.take()
     }
 
     /// A free drawing stroke (canvas points, offsets from the canvas center), smoothed and reduced to the points that carry
@@ -872,6 +894,28 @@ impl GraphicsEditor {
         let doc = self.shown_document(session)?;
         let m = self.text_measure(session);
         crate::graphics::monitor_logic::text_layer_at(&doc, p, self.local_time(session), Some(&m))
+    }
+
+    /// The topmost visible, unlocked layer under sequence point `p`, over the Graphics of all visible, unlocked video
+    /// tracks at the playhead.
+    pub fn layer_hit(session: &EditorSession, p: Vec2) -> Option<LayerHit> {
+        let tl = session.display_timeline()?;
+        let canvas = Vec2::new(tl.format.width as f64, tl.format.height as f64);
+        let now = session.playhead();
+        let usable =
+            |t: &sq_core_model::Track| t.kind == sq_core_model::TrackKind::Video && t.is_visible && !t.is_locked;
+        tl.tracks.iter().enumerate().rev().filter(|(_, t)| usable(t)).find_map(|(track_index, track)| {
+            let shown = |c: &&sq_core_model::Clip| c.is_enabled && c.timeline().contains(now);
+            track.clips().iter().rev().filter(shown).find_map(|c| {
+                let doc = c.graphics()?;
+                let map = GraphicsCanvasMapping::new(session.displayed_clip(c).render_transform(now, canvas));
+                let local = (now - c.start).max(Time::ZERO).min(c.duration());
+                let measure = Self::text_measure_for(c.duration(), Some(tl.format.clone()));
+                let layer = doc.hit_test(map.canvas_point_from_sequence(p), local, Some(&measure))?;
+                let is_text = doc.layer(layer).is_some_and(GraphicsLayer::is_text);
+                Some(LayerHit { clip: c.id, layer, track_index, is_text })
+            })
+        })
     }
 
     /// The topmost enabled Graphic under the playhead whose text layer lies under sequence point `p`, over all visible video

@@ -186,8 +186,8 @@ pub enum EditorCommand {
     StepForward,
     StepBackward5,
     StepForward5,
-    // Shift = 10 frames for every frame step. The "...5" ids (stepBackward5, nudgeLeft5, trimForward5, slideLeft5, slipLeft5 ...)
-    // are stored in key sets and the Premiere table, so the names stay; they all mean 10 frames now.
+    // Shift = 5 frames for every frame step (`sq_core_time::step_status::LARGE`). The "...5" ids (stepBackward5, nudgeLeft5, trimForward5, slideLeft5, slipLeft5 ...)
+    // are stored in key sets and the Premiere table, so the names stay; the "...10" nudges mean the same 5 frames.
     /// Jump 10 Frames (Final Cut shift+arrows), Play to Out, Next/Previous Keyframe, Solo, Unlink, Trim to In/Out: key-only
     /// commands that the Final Cut import fills; also in the menus, no default key.
     StepBackward10,
@@ -256,6 +256,10 @@ pub enum EditorCommand {
     /// the W7.6 layer Group). Clip > Make Subclip (Cmd+U) and Edit Original (Cmd+E), Premiere's keys.
     Bundle,
     Unbundle,
+    /// Clip > Combine… (Opt+G, Final Cut's compound clip key): names a new sequence and nests the selection in it.
+    Combine,
+    /// Clip > Unnest: replaces the selected nested sequences by their content (the clip menu row's command).
+    Unnest,
     MakeSubclip,
     EditOriginal,
     /// Sequence > Join Cuts (no key; Premiere calls it Join Through Edits): puts the leftovers of a blade back into one clip.
@@ -288,7 +292,7 @@ pub enum EditorCommand {
     PasteAttributes,
     Undo,
     Redo,
-    // Timeline selection, nudge, edit trims (Premiere: Cmd+Left/Right nudge, Opt+Shift+Left/Right trim 10 frames)
+    // Timeline selection, nudge, edit trims (Premiere: Cmd+Left/Right nudge, Opt+Shift+Left/Right trim 5 frames)
     SelectClipAtPlayhead,
     DeselectAll,
     NextEditPointAnyTrack,
@@ -322,7 +326,7 @@ pub enum EditorCommand {
     TrimBackward5,
     TrimForward5,
     /// Premiere parity (2026-10): Clear Selected Marker (Opt+M) / Clear All Markers (Opt+Cmd+M), Select Next / Previous Clip on
-    /// the track (Cmd+Down / Up), Go to Selected Clip Start / End, Slide Clip Selection (Opt+, / Opt+. with Shift = 10 frames).
+    /// the track (Cmd+Down / Up), Go to Selected Clip Start / End, Slide Clip Selection (Opt+, / Opt+. with Shift = 5 frames).
     ClearMarker,
     ClearAllMarkers,
     SelectNextClip,
@@ -337,7 +341,7 @@ pub enum EditorCommand {
     MarkOverhang,
     NextSplitPoint,
     PreviousSplitPoint,
-    /// Slip the selected clips' source by 1 / 10 frames (Opt+Cmd+Left/Right only; Opt+Left/Right with no edit selected says so).
+    /// Slip the selected clips' source by 1 / 5 frames (Opt+Cmd+Left/Right only; Opt+Left/Right with no edit selected says so).
     SlipLeft,
     SlipRight,
     SlipLeft5,
@@ -681,8 +685,8 @@ impl EditorCommand {
             Self::PlayPause => "Play/Pause".to_string(),
             Self::StepBackward => "Step Back 1 Frame".to_string(),
             Self::StepForward => "Step Forward 1 Frame".to_string(),
-            Self::StepBackward5 => "Step Back 10 Frames".to_string(),
-            Self::StepForward5 => "Step Forward 10 Frames".to_string(),
+            Self::StepBackward5 => "Step Back 5 Frames".to_string(),
+            Self::StepForward5 => "Step Forward 5 Frames".to_string(),
             Self::StepBackward10 => "Jump Back 10 Frames".to_string(),
             Self::StepForward10 => "Jump Forward 10 Frames".to_string(),
             Self::PlayToOut => "Play to Out".to_string(),
@@ -756,6 +760,8 @@ impl EditorCommand {
             Self::Ungroup => "Ungroup".to_string(),
             Self::Bundle => "Bundle".to_string(),
             Self::Unbundle => "Unbundle".to_string(),
+            Self::Combine => "Combine…".to_string(),
+            Self::Unnest => "Unnest".to_string(),
             Self::JoinCuts => "Join Cuts".to_string(),
             Self::MakeSubclip => "Make Subclip".to_string(),
             Self::EditOriginal => "Edit Original".to_string(),
@@ -826,12 +832,12 @@ impl EditorCommand {
             Self::PreviousSplitPoint => "Go to Previous Split Point".to_string(),
             Self::SlideLeft => "Slide Clip Selection Left 1 Frame".to_string(),
             Self::SlideRight => "Slide Clip Selection Right 1 Frame".to_string(),
-            Self::SlideLeft5 => "Slide Clip Selection Left 10 Frames".to_string(),
-            Self::SlideRight5 => "Slide Clip Selection Right 10 Frames".to_string(),
+            Self::SlideLeft5 => "Slide Clip Selection Left 5 Frames".to_string(),
+            Self::SlideRight5 => "Slide Clip Selection Right 5 Frames".to_string(),
             Self::SlipLeft => "Slip Clip Selection Left 1 Frame".to_string(),
             Self::SlipRight => "Slip Clip Selection Right 1 Frame".to_string(),
-            Self::SlipLeft5 => "Slip Clip Selection Left 10 Frames".to_string(),
-            Self::SlipRight5 => "Slip Clip Selection Right 10 Frames".to_string(),
+            Self::SlipLeft5 => "Slip Clip Selection Left 5 Frames".to_string(),
+            Self::SlipRight5 => "Slip Clip Selection Right 5 Frames".to_string(),
             Self::ProjectListView => "List View".to_string(),
             Self::ProjectIconView => "Icon View".to_string(),
             Self::ProjectThumbnailSmaller => "Smaller Thumbnails".to_string(),
@@ -843,12 +849,12 @@ impl EditorCommand {
             Self::NudgeRight => "Nudge Clip Selection Right 1 Frame".to_string(),
             Self::NudgeLeft5 => "Nudge Clip Selection Left by Many".to_string(),
             Self::NudgeRight5 => "Nudge Clip Selection Right by Many".to_string(),
-            Self::NudgeLeft10 => "Nudge Clip Selection Left 10 Frames".to_string(),
-            Self::NudgeRight10 => "Nudge Clip Selection Right 10 Frames".to_string(),
+            Self::NudgeLeft10 => "Nudge Clip Selection Left 5 Frames".to_string(),
+            Self::NudgeRight10 => "Nudge Clip Selection Right 5 Frames".to_string(),
             Self::TrimBackward => "Trim Backward".to_string(),
             Self::TrimForward => "Trim Forward".to_string(),
-            Self::TrimBackward5 => "Trim Backward 10 Frames".to_string(),
-            Self::TrimForward5 => "Trim Forward 10 Frames".to_string(),
+            Self::TrimBackward5 => "Trim Backward 5 Frames".to_string(),
+            Self::TrimForward5 => "Trim Forward 5 Frames".to_string(),
             Self::Undo => "Undo".to_string(),
             Self::Redo => "Redo".to_string(),
             Self::ZoomIn => "Zoom In".to_string(),
@@ -1049,16 +1055,14 @@ impl EditorCommand {
     }
 
     /// Frames the selected keyframes move when Effect Controls has keyboard focus with keys selected (Final Cut:
-    /// Comma / Period, Shift = 10). Without that focus the same keys keep their meaning: `,` `.` are Insert / Overwrite,
+    /// Comma / Period; Shift = 5 as every step here). Without that focus the same keys keep their meaning: `,` `.` are Insert / Overwrite,
     /// Shift+. Place on Top, the nudge commands move clips. nil = not a nudge key.
     pub fn keyframe_nudge_frames(&self) -> Option<i64> {
         match self {
             Self::Insert | Self::NudgeLeft => Some(-1),
             Self::Overwrite | Self::NudgeRight => Some(1),
-            Self::NudgeLeft10 => Some(-10),
-            Self::NudgeLeft5 => Some(-10),
-            Self::PlaceOnTop | Self::NudgeRight10 => Some(10),
-            Self::NudgeRight5 => Some(10),
+            Self::NudgeLeft10 | Self::NudgeLeft5 => Some(-sq_core_time::step_status::LARGE),
+            Self::PlaceOnTop | Self::NudgeRight10 | Self::NudgeRight5 => Some(sq_core_time::step_status::LARGE),
             _ => None,
         }
     }
@@ -1119,11 +1123,11 @@ mod tests {
     fn nudge_keys_map_to_frame_counts() {
         assert_eq!(EditorCommand::Insert.keyframe_nudge_frames(), Some(-1));
         assert_eq!(EditorCommand::Overwrite.keyframe_nudge_frames(), Some(1));
-        assert_eq!(EditorCommand::PlaceOnTop.keyframe_nudge_frames(), Some(10));
+        assert_eq!(EditorCommand::PlaceOnTop.keyframe_nudge_frames(), Some(5));
         assert_eq!(EditorCommand::NudgeLeft.keyframe_nudge_frames(), Some(-1));
-        assert_eq!(EditorCommand::NudgeRight10.keyframe_nudge_frames(), Some(10));
-        assert_eq!(EditorCommand::NudgeLeft10.keyframe_nudge_frames(), Some(-10));
-        assert_eq!(EditorCommand::NudgeLeft5.keyframe_nudge_frames(), Some(-10));
+        assert_eq!(EditorCommand::NudgeRight10.keyframe_nudge_frames(), Some(5));
+        assert_eq!(EditorCommand::NudgeLeft10.keyframe_nudge_frames(), Some(-5));
+        assert_eq!(EditorCommand::NudgeLeft5.keyframe_nudge_frames(), Some(-5));
         assert_eq!(EditorCommand::PlayPause.keyframe_nudge_frames(), None);
     }
 

@@ -135,16 +135,16 @@ pub trait TimelinePrimaryClipExt {
 
 impl TimelinePrimaryClipExt for Timeline {
     fn primary_clip(&self, ids: &BTreeSet<Id>) -> Option<&Clip> {
-        let picked: Vec<&Clip> = self.tracks.iter().flat_map(|t| t.clips()).filter(|c| ids.contains(&c.id)).collect();
+        // The panels ask several times per step of a gesture: a selection of many clips is answered at the second one.
+        let mut picked: Vec<&Clip> = Vec::new();
+        for c in self.tracks.iter().flat_map(|t| t.clips()).filter(|c| ids.contains(&c.id)) {
+            if picked.first().is_some_and(|f| f.link.is_none() || f.link != c.link) {
+                return None;
+            }
+            picked.push(c);
+        }
         let first = *picked.first()?;
         if picked.len() != ids.len() {
-            return None;
-        }
-        if picked.len() == 1 {
-            return Some(first);
-        }
-        let link = first.link?;
-        if !picked.iter().all(|c| c.link == Some(link)) {
             return None;
         }
         Some(picked.iter().copied().find(|c| c.kind != TrackKind::Audio).unwrap_or(first))

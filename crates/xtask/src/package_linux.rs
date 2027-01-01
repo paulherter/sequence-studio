@@ -31,8 +31,11 @@ fn dep_from(var: Option<std::ffi::OsString>, deps: Option<std::ffi::OsString>, n
 }
 
 /// The file name of a build: unique per build (version and minute), like the Mac DMG and the Windows installer.
-fn image_name(channel: Channel, version: &str, stamp: &str) -> String {
-    format!("{}-{version}-{stamp}-x86_64.AppImage", channel.file_prefix())
+fn image_name(channel: Channel, version: &str, stamp: Option<&str>) -> String {
+    match stamp {
+        Some(s) => format!("{}-{version}-{s}-x86_64.AppImage", channel.file_prefix()),
+        None => format!("{}-{version}-x86_64.AppImage", channel.file_prefix()),
+    }
 }
 
 /// Libraries of `lib` the executable needs, found with `ldd`, followed through their own dependencies.
@@ -126,8 +129,9 @@ fn copy_to(from: &Path, to: &Path) -> Result<(), String> {
 
 pub fn run_package(root: &Path, args: &[String], channel: Channel, date: &str) -> Result<(), String> {
     let no_smoke = args.iter().any(|a| a == "--no-smoke");
-    if let Some(bad) = args.iter().find(|a| *a != "--no-smoke") {
-        return Err(format!("unknown option {bad}; usage: cargo xtask package [--no-smoke]"));
+    let release_flag = args.iter().any(|a| a == "--release");
+    if let Some(bad) = args.iter().find(|a| *a != "--no-smoke" && *a != "--release") {
+        return Err(format!("unknown option {bad}; usage: cargo xtask package [--no-smoke] [--release]"));
     }
     let ffmpeg = dep("SQ_FFMPEG", "ffmpeg-linux")
         .ok_or("SQ_FFMPEG must name an LGPL FFmpeg shared build (scripts/linux-deps.sh fetches one into $SQ_DEPS)")?;
@@ -186,19 +190,7 @@ pub fn run_package(root: &Path, args: &[String], channel: Channel, date: &str) -
     let models = std::env::var_os("SQ_SUBJECT_MASK_MODELS")
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join("Tools/SubjectMaskSpike/work/models-onnx"));
-    let names = ["encoder", "decoder", "decoder_box", "mem_encoder", "mem_attention"];
-    if names.iter().all(|n| models.join(format!("edgetam_{n}.onnx")).exists()) {
-        let dest = bin.join("SubjectMask");
-        std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
-        for n in names {
-            copy_to(&models.join(format!("edgetam_{n}.onnx")), &dest.join(format!("edgetam_{n}.onnx")))?;
-        }
-    } else {
-        println!(
-            "== models: no EdgeTAM ONNX parts in {} (set SQ_SUBJECT_MASK_MODELS); Magic Mask will report them missing",
-            models.display()
-        );
-    }
+    crate::required::bundle_subject_mask(&models, &bin.join("SubjectMask"))?;
 
     // Licenses, notes, desktop integration.
     let licenses = bin.join("Licenses");
@@ -218,7 +210,8 @@ pub fn run_package(root: &Path, args: &[String], channel: Channel, date: &str) -
             .replace("StartupWMClass=sequence-studio", &format!("StartupWMClass={id}"));
     }
     std::fs::write(app_dir.join(format!("{id}.desktop")), &desktop).map_err(|e| e.to_string())?;
-    std::fs::write(app_dir.join(format!("usr/share/applications/{id}.desktop")), &desktop).map_err(|e| e.to_string())?;
+    std::fs::write(app_dir.join(format!("usr/share/applications/{id}.desktop")), &desktop)
+        .map_err(|e| e.to_string())?;
     copy_to(
         &pk.join("de.paulherter.sequencestudio.xml"),
         &app_dir.join("usr/share/mime/packages/de.paulherter.sequencestudio.xml"),
@@ -234,19 +227,36 @@ pub fn run_package(root: &Path, args: &[String], channel: Channel, date: &str) -
     if !no_smoke {
         let shot = out.join("smoke-ui-shot.png");
         let _ = std::fs::remove_file(&shot);
-        run(Command::new(&exe).env_remove("LD_LIBRARY_PATH").arg("--ui-shot").arg(&shot).args(["--size", "800x500"]))?;
+        // The app refuses an automated run on the real support folder: the smoke gets its own new one.
+        let support = out.join("smoke-support");
+        let _ = std::fs::remove_dir_all(&support);
+        std::fs::create_dir_all(&support).map_err(|e| e.to_string())?;
+        run(Command::new(&exe)
+            .env_remove("LD_LIBRARY_PATH")
+            .env("SQ_SUPPORT_DIR", &support)
+            .arg("--ui-shot")
+            .arg(&shot)
+            .args(["--size", "800x500"]))?;
         let len = std::fs::metadata(&shot).map(|m| m.len()).map_err(|e| format!("no shot written: {e}"))?;
         if len < 1000 {
             return Err(format!("{} is only {len} bytes", shot.display()));
         }
+        let _ = std::fs::remove_dir_all(&support);
         println!("smoke ok: {} ({len} bytes)", shot.display());
     }
 
+    crate::required::require("package", &bin.join("SubjectMask"), &crate::required::SUBJECT_MASK_MODELS)
+        .or_else(|e| if std::env::var_os("SQ_ALLOW_NO_MODELS").is_some_and(|v| v == "1") { Ok(()) } else { Err(e) })?;
     check_glibc_baseline(&app_dir)?;
     crate::stage::check(&app_dir, &["common", "linux"])?;
 
-    let stamp = run(Command::new("date").arg("+%Y%m%d-%H%M"))?.trim().to_string();
-    let image = out.join(image_name(channel, &version, &stamp));
+    // `<branch>-<sha>` (buildid.rs); a release has the clean name; with no git and no label the build minute.
+    let stamp = match crate::buildid::build_label(root, &version, release_flag) {
+        Some(l) => Some(l),
+        None if release_flag => None,
+        None => Some(run(Command::new("date").arg("+%Y%m%d-%H%M"))?.trim().to_string()),
+    };
+    let image = out.join(image_name(channel, &version, stamp.as_deref()));
     let tool = dep("SQ_APPIMAGETOOL", "appimagetool-x86_64.AppImage").unwrap_or_else(|| PathBuf::from("appimagetool"));
     // The tool is itself an AppImage: run it without FUSE.
     run(Command::new(tool).env("APPIMAGE_EXTRACT_AND_RUN", "1").env("ARCH", "x86_64").arg(&app_dir).arg(&image))?;
@@ -287,16 +297,33 @@ mod tests {
 0000000000000000 g    DF .text\t0000000000000010 (GLIBC_2.99) defined_here_is_fine";
         assert_eq!(
             versions_too_new(dump),
-            ["GLIBC_2.43 fmod", "GLIBC_2.38 strlcpy", "GLIBCXX_3.4.32 _ZNSt6thread6_StateD2Ev", "CXXABI_1.3.15 __cxa_foo"]
+            [
+                "GLIBC_2.43 fmod",
+                "GLIBC_2.38 strlcpy",
+                "GLIBCXX_3.4.32 _ZNSt6thread6_StateD2Ev",
+                "CXXABI_1.3.15 __cxa_foo"
+            ]
         );
         assert!(versions_too_new("0 DF *UND*\t0 (GLIBC_2.3.4) a\n0 DF *UND*\t0 (GLIBC_2.9) b").is_empty());
     }
 
     #[test]
-    fn the_image_name_carries_version_and_build_minute() {
-        assert_eq!(image_name(Channel::Stable, "0.1.2", "20261112-2202"), "SequenceStudio-0.1.2-20261112-2202-x86_64.AppImage");
+    fn a_release_image_has_the_clean_name() {
+        assert_eq!(image_name(Channel::Stable, "0.2.1", None), "SequenceStudio-0.2.1-x86_64.AppImage");
         assert_eq!(
-            image_name(Channel::Nightly, "0.1.2-nightly.20261112", "20261112-2202"),
+            image_name(Channel::Stable, "0.2.1", Some("wave3-a3e7d8b11")),
+            "SequenceStudio-0.2.1-wave3-a3e7d8b11-x86_64.AppImage"
+        );
+    }
+
+    #[test]
+    fn the_image_name_carries_version_and_build_minute() {
+        assert_eq!(
+            image_name(Channel::Stable, "0.1.2", Some("20261112-2202")),
+            "SequenceStudio-0.1.2-20261112-2202-x86_64.AppImage"
+        );
+        assert_eq!(
+            image_name(Channel::Nightly, "0.1.2-nightly.20261112", Some("20261112-2202")),
             "SequenceStudioNightly-0.1.2-nightly.20261112-20261112-2202-x86_64.AppImage"
         );
     }

@@ -3,13 +3,11 @@
 //! dialogs provide them. Every hook is optional; a missing one turns into a status line, so a host can grow its
 //! editors one at a time.
 
-use sq_core_edit::timeline_trim_mode::TrimPoint;
 use sq_core_model::Timeline;
 use sq_core_time::Id;
 use sq_timeline_ui::{CaptionWordRef, SlipTwoUp};
 use sq_uikit::controls_grid::CGPoint;
 use sq_uikit::editor_command::EditorCommand;
-use std::collections::BTreeSet;
 
 /// An editor or dialog the timeline asks its host to open.
 #[derive(Clone, Debug, PartialEq)]
@@ -18,14 +16,14 @@ pub enum TimelineEditorRequest {
     EditTransitionDuration(Id),
     /// Save a transition as a preset.
     SaveTransitionPreset(Id),
-    /// Trim mode at an edit.
-    TrimMode { point: TrimPoint, pointer_before: bool },
     /// The text editing of a text clip.
     TextClip(Id),
     /// The tone settings.
     ToneClip(Id),
     /// The Graphic's layers.
     GraphicLayers(Id),
+    /// The typing field of one text of a Graphic.
+    GraphicText { clip: Id, item: Id },
     /// The Source monitor.
     Source { media: Id },
     /// A marker editor.
@@ -66,8 +64,7 @@ impl TimelineEditorRequest {
         let name = match self {
             Self::EditTransitionDuration(_) => "Transition duration dialog",
             Self::SaveTransitionPreset(_) | Self::SaveClipPreset => "Saving presets",
-            Self::TrimMode { .. } => "Trim mode",
-            Self::TextClip(_) => "Text editing",
+            Self::TextClip(_) | Self::GraphicText { .. } => "Text editing",
             Self::ToneClip(_) => "Tone settings",
             Self::GraphicLayers(_) => "Graphic layers",
             Self::Source { .. } => "Source monitor",
@@ -125,8 +122,6 @@ pub type PromptHook = Box<dyn FnMut(TimelinePrompt, Box<dyn FnOnce(String)>)>;
 pub type StatusHook = Box<dyn FnMut(&str)>;
 /// Host hook: the Slip two-up for the Program monitor.
 pub type SlipTwoUpHook = Box<dyn FnMut(Option<&SlipTwoUp>, &Timeline)>;
-/// Host hook: items picked in a clip's item lanes.
-pub type ItemSelectionHook = Box<dyn FnMut(Id, &BTreeSet<Id>)>;
 
 /// What the host gives the timeline: the menu commands, the other panels' editors and a text prompt.
 #[derive(Default)]
@@ -141,8 +136,6 @@ pub struct TimelineHost {
     pub status: Option<StatusHook>,
     /// The Slip two-up for the Program monitor (`None` = hide); unset = the monitor does not show one.
     pub slip_two_up: Option<SlipTwoUpHook>,
-    /// Items picked in a clip's item lanes: the monitor and Controls select the same items.
-    pub item_selection: Option<ItemSelectionHook>,
     /// Flows that await a dialog (the format question of a drop); the app host forwards them as `AppEvent::Flow`.
     pub flows: Vec<sq_draw_shell::ShellFlow>,
 }

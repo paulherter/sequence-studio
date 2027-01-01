@@ -97,6 +97,16 @@ pub struct PresetItem {
     /// Name of the `.sqpack` this preset was imported from (shown as a Library folder); `None` for presets the user made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pack: Option<String>,
+    /// Library folder as a "/" path such as `"Lower Thirds/Social"` (a folder of the preset store, not a disk folder);
+    /// `None` = top level. Written to `.sqpreset` and `.sqpack`. Older builds ignore the key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+}
+
+/// `folder` as a clean "/" path: segments trimmed, empty ones dropped; `None` when nothing is left.
+pub fn normalized_folder(folder: Option<&str>) -> Option<String> {
+    let parts: Vec<&str> = folder?.split('/').map(str::trim).filter(|s| !s.is_empty()).collect();
+    (!parts.is_empty()).then(|| parts.join("/"))
 }
 
 impl PresetItem {
@@ -109,7 +119,7 @@ impl PresetItem {
         payload: Vec<u8>,
         payload_version: i64,
     ) -> PresetItem {
-        PresetItem { id, kind, name: name.to_string(), created_at, payload, payload_version, pack: None }
+        PresetItem { id, kind, name: name.to_string(), created_at, payload, payload_version, pack: None, folder: None }
     }
 }
 
@@ -146,13 +156,24 @@ impl PresetStore {
 
     /// Location of `presets.json` below an Application Support folder (the app passes the real one).
     pub fn file_url_in(application_support: &Path) -> PathBuf {
-        application_support.join("Sequence Studio").join("Library").join("presets.json")
+        Self::file_url_in_support(&application_support.join("Sequence Studio"))
+    }
+
+    /// Location of `presets.json` below the app's own support folder (`<Application Support>/Sequence Studio`, the folder
+    /// the app passes around): `<support>/Library/presets.json`, the file the Swift app wrote.
+    pub fn file_url_in_support(support: &Path) -> PathBuf {
+        support.join("Library").join("presets.json")
     }
 
     /// Loads the store. A newer file version fails (file untouched); a damaged file is moved aside (stamped `now`) and the
     /// store starts empty. `stand_in`: this store replaces one that could not be opened (`PresetStoreOrigin::StandIn`).
     pub fn open(application_support: &Path, stand_in: bool, now: Timestamp) -> Result<PresetStore, LibraryStoreError> {
-        let file_url = Self::file_url_in(application_support);
+        Self::open_in_support(&application_support.join("Sequence Studio"), stand_in, now)
+    }
+
+    /// [`PresetStore::open`] for the app's own support folder (see [`PresetStore::file_url_in_support`]).
+    pub fn open_in_support(support: &Path, stand_in: bool, now: Timestamp) -> Result<PresetStore, LibraryStoreError> {
+        let file_url = Self::file_url_in_support(support);
         let (items, recovered) =
             match json_file_io::load_versioned::<PresetsFile>(&file_url, Self::FORMAT_VERSION, now)? {
                 json_file_io::Loaded::Missing => (Vec::new(), false),
@@ -274,6 +295,12 @@ impl PresetStore {
         self.mutate(id, |p| p.name = trimmed.to_string())
     }
 
+    /// Files a preset in the Library folder `folder` (a "/" path; `None` or blank = top level).
+    pub fn set_folder(&mut self, id: Id, folder: Option<String>) -> Result<(), LibraryStoreError> {
+        let folder = normalized_folder(folder.as_deref());
+        self.mutate(id, |p| p.folder = folder)
+    }
+
     /// Replaces the payload of a preset.
     pub fn update_payload(&mut self, id: Id, payload: Vec<u8>, version: i64) -> Result<(), LibraryStoreError> {
         self.mutate(id, |p| {
@@ -363,11 +390,15 @@ impl PresetFile {
     /// The file bytes of `item` (pretty, sorted keys).
     pub fn encode(item: &PresetItem) -> Result<Vec<u8>, LibraryStoreError> {
         let payload: Value = serde_json::from_slice(&item.payload).map_err(|e| LibraryStoreError::Io(e.to_string()))?;
-        json_file_io::pretty_sorted(&json!({
+        let mut file = json!({
             "format": Self::FORMAT_NAME, "formatVersion": Self::FORMAT_VERSION,
             "kind": item.kind.raw_value(), "name": item.name,
             "payloadVersion": item.payload_version, "payload": payload,
-        }))
+        });
+        if let (Some(folder), Some(o)) = (&item.folder, file.as_object_mut()) {
+            o.insert("folder".to_string(), Value::String(folder.clone()));
+        }
+        json_file_io::pretty_sorted(&file)
     }
 
     /// The preset in `data` as a new item (new id from `ids`, created `now`). A newer format fails with
@@ -395,7 +426,9 @@ impl PresetFile {
             PresetKind::from_raw(kind_name).ok_or_else(|| PresetFileError::UnknownKind(kind_name.to_string()))?;
         let payload_data = serde_json::to_vec(payload).map_err(|_| PresetFileError::DamagedPayload)?;
         Self::validate(kind, &payload_data, payload_version)?;
-        Ok(PresetItem::new(ids.next_id(), kind, name, now, payload_data, payload_version))
+        let mut item = PresetItem::new(ids.next_id(), kind, name, now, payload_data, payload_version);
+        item.folder = normalized_folder(obj.get("folder").and_then(Value::as_str));
+        Ok(item)
     }
 
     /// Kinds this layer knows how to read are checked on import; others stay opaque.
@@ -700,5 +733,49 @@ mod tests {
     fn suggested_file_name_is_safe() {
         assert_eq!(PresetFile::suggested_file_name("Pop/In: fast"), "Pop-In- fast.sqpreset");
         assert_eq!(PresetFile::suggested_file_name("  "), "Preset.sqpreset");
+    }
+
+    /// A real user `presets.json` (57 Premiere imports), copied to `scratch-real/` (ignored by git); skipped when absent.
+    #[test]
+    fn real_user_file_loads_and_every_payload_decodes() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scratch-real/presets.json");
+        let Ok(bytes) = std::fs::read(&src) else {
+            assert!(std::env::var("SQ_REAL_PRESETS").is_err(), "copy missing");
+            sq_os::skip_test!("not checked: let Ok(bytes) = std::fs::read(&src) else");
+        };
+        let dir = TempDir::new();
+        let url = PresetStore::file_url_in(dir.path());
+        json_file_io_write(&url, &bytes);
+        let store = open(&dir);
+        assert_eq!(store.origin(), PresetStoreOrigin::File);
+        assert_eq!(store.all().len(), 57);
+        let mut bad = Vec::new();
+        for p in store.all() {
+            let r = match p.kind {
+                PresetKind::Effect => {
+                    EffectPreset::from_payload(&p.payload, p.payload_version, &mut SequentialIds::default())
+                        .map(drop)
+                        .map_err(|e| format!("{e:?}"))
+                }
+                _ => Ok(()),
+            };
+            if let Err(e) = r {
+                bad.push(format!("{} :: {e}", p.name));
+            }
+        }
+        assert!(bad.is_empty(), "undecodable: {bad:#?}");
+    }
+
+    #[test]
+    fn support_folder_variant_reads_the_swift_layout() {
+        // `<Application Support>/Sequence Studio/Library/presets.json`, opened through either entry point.
+        let dir = TempDir::new();
+        let support = dir.path().join("Sequence Studio");
+        assert_eq!(PresetStore::file_url_in_support(&support), PresetStore::file_url_in(dir.path()));
+        let mut a = open(&dir);
+        assert!(a.add(item("Zoom In & Out / TOP", PresetKind::Effect, "{}")).is_ok());
+        let b = PresetStore::open_in_support(&support, false, NOW).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(b.all().len(), 1);
+        assert_eq!(b.file_url(), support.join("Library").join("presets.json"));
     }
 }

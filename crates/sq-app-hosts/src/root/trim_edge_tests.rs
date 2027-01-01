@@ -216,7 +216,7 @@ fn v1_layout(rig: &crate::test_rig::Rig) -> Layout {
 
 /// The demo clips as 8 s cuts of 10 s media, touching at 8 s: a 1 s handle on both sides of the cut, so a trim can
 /// grow as well as shrink.
-fn give_handles(rig: &mut crate::test_rig::Rig) {
+pub(super) fn give_handles(rig: &mut crate::test_rig::Rig) {
     rig.session
         .perform_timeline("Handles", None, |t| {
             for track in &mut t.tracks {

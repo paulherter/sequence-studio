@@ -105,6 +105,17 @@ pub enum SQFrameColorSpace {
 /// Windows. Opaque to everything outside the platform layer; immutable once wrapped.
 pub trait SQFrameStorage: Any + Send + Sync {}
 
+/// How a picture was decoded. A `Preview` picture (software decoder without its loop filter, scrubbing only) is close to the
+/// exact one but never equal; every cache that keys pictures by frame number must keep the two apart.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DecodeQuality {
+    /// The exact decode.
+    #[default]
+    Full,
+    /// The scrub decode (no loop filter).
+    Preview,
+}
+
 /// One video frame handed across crate boundaries (decoder -> playback -> render). A value: clones share the storage,
 /// nothing is copied pixel-wise.
 #[derive(Clone)]
@@ -119,6 +130,7 @@ pub struct SQFrame {
     pub color_space: SQFrameColorSpace,
     /// When the frame is shown.
     pub presentation_time: Time,
+    quality: DecodeQuality,
     storage: Arc<dyn SQFrameStorage>,
 }
 
@@ -132,7 +144,18 @@ impl SQFrame {
         presentation_time: Time,
         storage: Arc<dyn SQFrameStorage>,
     ) -> SQFrame {
-        SQFrame { width, height, pixel_format, color_space, presentation_time, storage }
+        SQFrame { width, height, pixel_format, color_space, presentation_time, quality: DecodeQuality::Full, storage }
+    }
+
+    /// How the decoder produced the pixels (`Full` unless the decoder was in scrub preview mode).
+    pub fn quality(&self) -> DecodeQuality {
+        self.quality
+    }
+
+    /// The same pixels marked as decoded at `quality`.
+    pub fn with_quality(mut self, quality: DecodeQuality) -> SQFrame {
+        self.quality = quality;
+        self
     }
 
     /// The platform storage (`let storage`).

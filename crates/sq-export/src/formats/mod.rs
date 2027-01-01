@@ -5,6 +5,7 @@
 //! Ported from `EDLWriter`, `FCPXMLWriter`, `XMEMLWriter`, `OTIOWriter`, `SRTWriter`, `VTTWriter`, `ITTWriter`,
 //! `MarkerCSV` and `YouTubeChapters` in SQExport.
 
+mod caption_files;
 mod edl;
 mod fcpxml;
 mod marker_csv;
@@ -16,6 +17,7 @@ mod youtube_chapters;
 #[cfg(test)]
 mod tests;
 
+pub use caption_files::CaptionFiles;
 pub use edl::{EdlWriter, layer_files};
 pub use fcpxml::{FcpxmlTarget, FcpxmlVersion, FcpxmlWriter};
 pub use marker_csv::{MarkerCsv, MarkerCsvRow};

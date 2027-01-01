@@ -227,10 +227,11 @@ mod tests {
     #[test]
     fn the_accelerator_and_the_cpu_translate_the_same_text() {
         use sq_onnx::onnx_model::Provider;
-        let Some(folder) = std::env::var("SQ_TRANSLATE_MODELS").ok() else { return };
+        let Some(folder) = std::env::var("SQ_TRANSLATE_MODELS").ok() else {
+            sq_os::skip_test!("not checked: let Some(folder) = std::env::var(SQ_TRANSLATE_MODELS).ok()");
+        };
         if !runtime_available() {
-            println!("no ONNX runtime here: skipped");
-            return;
+            sq_os::skip_test!("no ONNX runtime here: skipped");
         }
         let src: Vec<String> =
             ["Hello, how are you today?", "The weather is nice.", "We will meet at the station tomorrow morning."]
@@ -247,7 +248,7 @@ mod tests {
             let start = std::time::Instant::now();
             let de = t.translate(&src, "en", "de", &CurlFetcher, &mut |_| {}, &Cancel::default());
             let per = start.elapsed().as_secs_f64() / src.len() as f64;
-            println!("opus-mt {provider:?}: {per:.3} s per sentence (first run ok: {}): {de:?}", warm.is_ok());
+            sq_os::outln!("opus-mt {provider:?}: {per:.3} s per sentence (first run ok: {}): {de:?}", warm.is_ok());
             results.push(de.unwrap_or_default());
         }
         Provider::force(None);
@@ -260,22 +261,23 @@ mod tests {
     fn real_model_translates_a_sentence_en_to_de_and_back() {
         let folder = std::env::var("SQ_TRANSLATE_MODELS").ok();
         let download = std::env::var("SQ_TRANSLATE_DOWNLOAD").is_ok();
-        let Some(folder) = folder.filter(|_| download || std::env::var("SQ_TRANSLATE_MODELS").is_ok()) else { return };
+        let Some(folder) = folder.filter(|_| download || std::env::var("SQ_TRANSLATE_MODELS").is_ok()) else {
+            sq_os::skip_test!("not checked: let Some(folder) = folder.filter(|_| download || std::env::var(SQ_TRAN");
+        };
         if !runtime_available() {
-            println!("no ONNX runtime here: skipped");
-            return;
+            sq_os::skip_test!("no ONNX runtime here: skipped");
         }
         let t = Translator::new(TranslateStore::new(folder.into()));
         let src = vec!["Hello, how are you today?".to_string(), "The weather is nice.".to_string()];
         let mut log = Vec::new();
         let de = t.translate(&src, "en", "de", &CurlFetcher, &mut |p| log.push(p), &Cancel::default()).unwrap();
-        println!("en->de: {de:?}");
+        sq_os::outln!("en->de: {de:?}");
         assert_eq!(de.len(), 2);
         assert!(de.iter().zip(&src).all(|(d, s)| !d.is_empty() && d != s));
         assert_eq!(detect(&de), Some("de"));
         if t.store.is_installed("de-en") || download {
             let back = t.translate(&de, "de", "en", &CurlFetcher, &mut |_| {}, &Cancel::default()).unwrap();
-            println!("de->en: {back:?}");
+            sq_os::outln!("de->en: {back:?}");
             assert!(back.iter().all(|b| !b.is_empty()));
         }
     }

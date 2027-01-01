@@ -66,6 +66,8 @@ pub struct RecoverySnapshotState {
     /// When the project first differed from the last snapshot (the longest a steady stream of edits waits).
     first_change: Option<Timestamp>,
     in_flight: Option<InFlight>,
+    /// Undo depth of what the disk holds (the last started snapshot, or the project as saved).
+    depth_on_disk: Option<usize>,
     /// The last poll saw an edit that no snapshot holds yet: the loop must poll again by itself.
     waiting: bool,
 }
@@ -297,6 +299,22 @@ impl EditorSession {
                     && let Ok((project, report)) = self.save_queue.read_salvaging(url)
                     && !report.is_empty()
                 {
+                    self.replace_with(project, None, true, Some(url));
+                    self.salvaged_from = Some(url.to_path_buf());
+                    self.salvage_report = Some(report.clone());
+                    return Ok(Some(report));
+                }
+                // Nothing in the file can be read: the automatic backup opens in its place, as an unsaved project.
+                if e == ProjectFileError::Corrupt
+                    && let Some((version, project)) = self.autosave_store.newest_backup_of(url)
+                {
+                    let c = sq_core_time::local_time::local_civil(version.date);
+                    let report = ProjectSalvageReport {
+                        dropped: vec![format!(
+                            "The whole file is damaged. You see its automatic backup from {:04}-{:02}-{:02}, {:02}:{:02}.",
+                            c.year, c.month, c.day, c.hour, c.minute
+                        )],
+                    };
                     self.replace_with(project, None, true, Some(url));
                     self.salvaged_from = Some(url.to_path_buf());
                     self.salvage_report = Some(report.clone());
@@ -555,7 +573,30 @@ impl EditorSession {
     /// Media whose file is not at its path.
     // Swift: EditorSession.swift:813
     pub fn missing_media(&self) -> Vec<MediaRef> {
-        self.project().missing_media()
+        self.with_missing_media(|m| m.to_vec())
+    }
+
+    /// How long a `stat()` pass over the media stays valid when nothing was notified (a file deleted outside the app).
+    pub(crate) const MISSING_MEDIA_TTL: std::time::Duration = std::time::Duration::from_secs(1);
+
+    /// Runs `f` on the offline media. The files are `stat()`ed again only after a project/media change or after
+    /// `MISSING_MEDIA_TTL`, never per call (the shell menus ask on every frame).
+    pub(crate) fn with_missing_media<T>(&self, f: impl FnOnce(&[MediaRef]) -> T) -> T {
+        let key = (self.version(crate::Change::PROJECT), self.version(crate::Change::MEDIA));
+        let id = self.project().id;
+        let mut slot = self.missing_media_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let fresh = slot
+            .as_ref()
+            .is_some_and(|c| c.project == id && c.versions == key && c.at.elapsed() < Self::MISSING_MEDIA_TTL);
+        if !fresh {
+            *slot = Some(crate::session::MissingMediaCache {
+                project: id,
+                versions: key,
+                at: std::time::Instant::now(),
+                missing: self.project().missing_media(),
+            });
+        }
+        f(slot.as_ref().map(|c| c.missing.as_slice()).unwrap_or_default())
     }
 
     /// Points media at new files: one undo step. Media without probe info is probed afterwards.
@@ -726,13 +767,16 @@ impl EditorSession {
     // MARK: Recovery snapshots
 
     /// One poll: starts a recovery snapshot when the project changed and then stayed quiet for `quiet` seconds (or kept
-    /// changing for `RECOVERY_MAX_WAIT`). The write runs on a worker thread, atomically (temp package, then rename), and
+    /// changing for `RECOVERY_MAX_WAIT`). A second undo step means the one before it is complete: it is written at once,
+    /// so a crash costs at most the last action however fast they follow; a drag is one step and waits until it rests. The write runs on a worker thread, atomically (temp package, then rename), and
     /// replaces this run's previous snapshot. Returns whether a write was started.
     // Swift: EditorSession+Recovery.swift:20
     pub fn tick_recovery(&mut self, state: &mut RecoverySnapshotState, quiet: f64, now: Timestamp) -> bool {
         state.poll_done(false);
         state.waiting = false;
+        let depth = self.history.undo_depth();
         if !self.is_dirty() {
+            state.depth_on_disk = Some(depth);
             return false;
         }
         let id = self.project().id;
@@ -742,6 +786,7 @@ impl EditorSession {
             state.last_project = None;
             state.observed = None;
             state.first_change = None;
+            state.depth_on_disk = None;
             state.project_id = Some(id);
         }
         let current = self.history.current();
@@ -759,17 +804,22 @@ impl EditorSession {
             return false;
         }
         let secs = |t: Option<Timestamp>| t.map_or(0.0, |t| now.unix_seconds() - t.unix_seconds());
-        if secs(state.changed_at) < quiet && now.unix_seconds() - first.unix_seconds() < RECOVERY_MAX_WAIT {
+        let on_disk = *state.depth_on_disk.get_or_insert(depth.saturating_sub(1));
+        let step_complete = depth.abs_diff(on_disk) > 1;
+        if !step_complete
+            && secs(state.changed_at) < quiet
+            && now.unix_seconds() - first.unix_seconds() < RECOVERY_MAX_WAIT
+        {
             state.waiting = true;
             return false;
         }
         let snapshot = current.clone();
+        let job = self.snapshot_for_save().1;
         let store = self.autosave_store.clone();
         let generation = std::sync::Arc::clone(&self.autosave_generation);
         let tmp_id = self.ids.next_id();
         let old = state.last_path.take();
         let (tx, rx) = std::sync::mpsc::channel();
-        let job = snapshot.clone();
         let spawned = std::thread::Builder::new().name("sq-recovery-snapshot".into()).spawn(move || {
             let written = store.write(&job, now, None, &mut OneId(Some(tmp_id))).ok();
             if let Some(v) = &written
@@ -787,6 +837,7 @@ impl EditorSession {
         }
         state.in_flight = Some(InFlight { project_id: id, done: rx });
         state.last_project = Some(snapshot);
+        state.depth_on_disk = Some(depth);
         state.first_change = None;
         true
     }

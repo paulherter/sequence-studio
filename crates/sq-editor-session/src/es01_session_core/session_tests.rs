@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use sq_core_edit::playback::{PlaybackRate, ShuttleAction};
 use sq_core_model::{Clip, TrackKind};
 use sq_core_time::{Id, SequentialIds, Time, TimeRange};
 use sq_playback::engine::preview_rate::PreviewRate;
@@ -14,10 +15,14 @@ fn id(n: u128) -> Id {
 
 /// Sequence at 1/30 with video clips A (0-2 s) and B (2-4 s) on V1 (targeted).
 fn session() -> EditorSession {
+    session_on(StubProgramEngine::new())
+}
+
+fn session_on(engine: StubProgramEngine) -> EditorSession {
     let mut ids = SequentialIds::default();
     let project = EditorSession::make_untitled(&mut ids);
     let dir = std::env::temp_dir().join("sq-es01-tests");
-    let mut s = EditorSession::new(project, SessionDeps::headless(dir));
+    let mut s = EditorSession::new(project, SessionDeps { engine: Box::new(engine), ..SessionDeps::headless(dir) });
     s.ids = Box::new(SequentialIds::default());
     for _ in 0..1000 {
         s.ids.next_id();
@@ -593,6 +598,53 @@ fn a_crash_after_the_debounce_offers_recovery_with_the_edit() {
     assert_eq!(restored.name, "Edited");
 }
 
+/// Fast cutting: an action every 0.2 s never comes to rest, and still a crash costs at most the last one.
+#[test]
+fn a_crash_while_cutting_fast_loses_at_most_the_last_action() {
+    use super::RecoverySnapshotState;
+    use sq_core_time::Timestamp;
+    let dir = temp("recovery-fast");
+    let mut s = session_in(&dir);
+    let mut state = RecoverySnapshotState::new();
+    for i in 1..=20 {
+        let now = Timestamp::from_unix_seconds(500.0 + f64::from(i) * 0.2);
+        s.perform("Cut", None, move |p| p.name = format!("{i}"));
+        s.tick_recovery(&mut state, 1.0, now);
+        state.finish_pending();
+        let newest = s.autosave_store.versions(s.project().id).into_iter().next();
+        let on_disk: i32 =
+            newest.and_then(|v| s.autosave_store.read(&v).ok()).and_then(|p| p.name.parse().ok()).unwrap_or_default();
+        assert!(on_disk >= i - 1, "after action {i} the disk holds {on_disk}");
+    }
+}
+
+/// A project file that cannot be read at all (cut off, zeros): its automatic backup opens instead, as an unsaved project,
+/// and the damaged file is neither changed nor silently written over.
+#[test]
+fn an_unreadable_project_opens_its_backup_and_is_never_written_over() {
+    let dir = temp("unreadable");
+    let mut s = session_in(&dir);
+    let path = dir.join("Film.sqproj");
+    assert!(s.save_as(&path).is_ok());
+    s.perform("Rename", None, |p| p.name = "Backed up".into());
+    assert!(s.tick_autosave());
+    assert!(s.save().is_ok());
+    s.close();
+    let file = sq_core_file::document_file(&path);
+    let whole = std::fs::read(&file).unwrap_or_default();
+    let half = &whole[..whole.len() / 2];
+    assert!(std::fs::write(&file, half).is_ok());
+
+    let mut other = session_in(&dir);
+    let report = other.open(&path).ok().flatten().expect("the backup opens and says so");
+    assert!(report.dropped[0].contains("automatic backup"), "{report:?}");
+    assert_eq!(other.project().name, "Backed up");
+    assert!(other.file_url().is_none() && other.is_dirty() && other.save().is_err(), "Save asks for a place");
+    assert_eq!(std::fs::read(&file).unwrap_or_default(), half, "the damaged file is untouched");
+    assert!(other.save_as(&path).is_ok());
+    assert_eq!(std::fs::read(dir.join("Film.sqproj.damaged.bak")).unwrap_or_default(), half);
+}
+
 /// A drag changes the project every few milliseconds: one write for the whole drag, after it settles.
 #[test]
 fn a_drag_makes_one_recovery_write_per_window() {
@@ -604,7 +656,7 @@ fn a_drag_makes_one_recovery_write_per_window() {
     let mut writes = 0;
     for i in 0..30 {
         let now = Timestamp::from_unix_seconds(500.0 + f64::from(i) * 0.1);
-        s.perform("Rename", None, move |p| p.name = format!("Drag {i}"));
+        s.perform("Rename", Some("drag"), move |p| p.name = format!("Drag {i}"));
         writes += usize::from(s.tick_recovery(&mut state, 1.0, now));
     }
     assert_eq!(writes, 0, "nothing is written while the project keeps changing");
@@ -913,6 +965,38 @@ fn a_load_policy_reaches_the_engine_and_pauses_the_render_cache() {
     assert!(!held.load(std::sync::atomic::Ordering::SeqCst));
 }
 
+/// The engine composes ahead and stops on the picture in the window, 3 frames before its last report: Space, K, a click and a
+/// step all leave the playhead on that picture, and a cut lands there.
+#[test]
+fn the_playhead_and_the_next_cut_are_on_the_picture_a_pause_stops_on() {
+    let fd = Time::new(1, 30);
+    type Stop = (&'static str, fn(&mut EditorSession));
+    let stops: [Stop; 4] = [
+        ("Space", |s| s.play_pause()),
+        ("K", |s| s.apply_shuttle(ShuttleAction::SetRate(PlaybackRate::ZERO))),
+        ("click", |s| s.stop_playback()),
+        ("step", |s| s.step_frames(1)),
+    ];
+    for (name, stop) in stops {
+        let mut engine = StubProgramEngine::new();
+        engine.pause_parks_ahead = Some(-(fd * 3));
+        let mut s = session_on(engine);
+        s.seek(Time::seconds(1));
+        s.play_pause();
+        s.engine_mut().seek(Time::seconds(2));
+        s.poll_engine_position();
+        assert_eq!(s.playhead(), Time::seconds(2), "{name}");
+        stop(&mut s);
+        let want = Time::seconds(2) - fd * 3 + if name == "step" { fd } else { Time::ZERO };
+        assert!(!s.is_playing(), "{name}");
+        assert_eq!(s.playhead(), want, "{name}: the playhead");
+        assert_eq!(s.engine().position(), want, "{name}: the picture");
+        assert_eq!(s.edit_point(), want, "{name}: where a cut lands");
+        s.poll_engine_position();
+        assert_eq!(s.playhead(), want, "{name}: it stays there");
+    }
+}
+
 #[test]
 fn play_in_to_out_hands_the_range_to_the_engine_and_stops_at_out() {
     let mut s = session();
@@ -1080,4 +1164,15 @@ fn the_project_input_color_default_reaches_the_resolver_and_redraws() {
     let settled = redraws(&s);
     s.perform("Rename", None, |p| p.name = "Film".into());
     assert_eq!(redraws(&s), settled, "an edit that leaves the rendered infos alone draws nothing extra");
+}
+
+#[test]
+fn session_keeps_the_longest_present_stall_until_taken() {
+    let s = session();
+    assert_eq!(s.take_present_stall(), None);
+    s.note_present_stall(std::time::Duration::from_millis(300));
+    s.note_present_stall(std::time::Duration::from_millis(900));
+    s.note_present_stall(std::time::Duration::from_millis(400));
+    assert_eq!(s.take_present_stall(), Some(std::time::Duration::from_millis(900)));
+    assert_eq!(s.take_present_stall(), None);
 }

@@ -7,6 +7,7 @@ use sq_app_hosts::ExportSnapshot;
 use sq_core_edit::source_edit_placement::SourceEditPlacementExt;
 use sq_core_time::{Id, Time, TimeRange};
 use sq_editor_session::ExportDialogModel;
+use sq_export::core::encoder_support::{answered, preset_here, settle_encoder};
 use sq_export::core::frame_output::FrameOutput;
 use sq_export::core::hdr::{HdrDelivery, HdrTransfer};
 use sq_export::core::preset::ExportPreset;
@@ -21,7 +22,7 @@ use std::time::{Duration, Instant};
 
 /// The preset names of the sheet, in its order.
 pub fn list_presets() -> Vec<String> {
-    ExportPreset::all().iter().map(ExportPreset::name).collect()
+    ExportPreset::all().iter().filter(|p| preset_here(**p, answered) == **p).map(ExportPreset::name).collect()
 }
 
 fn find_preset(text: &str) -> Result<ExportPreset, String> {
@@ -108,12 +109,12 @@ pub fn run(project: &Path, args: &ExportArgs) -> Result<(), String> {
                 "encoder": r.encoder,
                 "size_bytes": r.size_bytes,
             });
-            println!("{line}");
+            sq_os::outln!("{line}");
             Ok(())
         }
         Err(Stop::Error(e)) => Err(e),
         Err(Stop::Canceled(text)) => {
-            eprintln!("{text}");
+            sq_os::errln!("{text}");
             sq_media_ffmpeg::encode::finish_warm_up();
             std::process::exit(CANCELED_EXIT)
         }
@@ -146,6 +147,15 @@ pub fn execute(project: &Path, args: &ExportArgs, interrupted: &AtomicBool) -> R
         Some(text) => find_preset(text)?,
         None => ExportPreset::default_preset(Some(&timeline.format), None),
     };
+    let asked = preset;
+    let preset = preset_here(asked, answered);
+    if preset != asked {
+        sq_os::errln!(
+            "note: this computer has no software encoder for \u{201c}{}\u{201d}; exporting with \u{201c}{}\u{201d}.",
+            asked.name(),
+            preset.name()
+        );
+    }
     let mut settings = preset.settings_matching(Some(&timeline.format));
     // The sheet starts every output with "Captions: Burn in" (`ExportDialogModel::with_dialog_defaults`); an audio-only
     // file has no picture to burn into.
@@ -168,13 +178,18 @@ pub fn execute(project: &Path, args: &ExportArgs, interrupted: &AtomicBool) -> R
         }
         // The sheet lets SDR pictures be conformed to HLG/PQ (an SDR to HDR conform); it adds no HDR range.
         if ExportDialogModel::hdr_target(&timeline).is_none() {
-            eprintln!(
+            sq_os::errln!(
                 "note: the clips do not target HDR; --hdr {h} tags the file and converts SDR pictures, it adds no HDR range."
             );
         }
     } else {
         // The sheet's rule: clips that target PQ or HLG switch the HEVC delivery on; otherwise the file is tagged SDR.
         settings = ExportDialogModel::with_hdr_target(settings, ExportDialogModel::hdr_target(&timeline));
+    }
+    if settle_encoder(&mut settings, answered) {
+        sq_os::errln!(
+            "note: this computer has no software encoder for this format; exporting with the hardware encoder."
+        );
     }
     let duration = timeline.duration();
     let range = match args.range_ms {
@@ -211,7 +226,9 @@ pub fn execute(project: &Path, args: &ExportArgs, interrupted: &AtomicBool) -> R
     let name = out.file_stem().map_or_else(|| "export".to_string(), |s| s.to_string_lossy().into_owned());
 
     let encoder = Arc::new(FfmpegExportEncoder::new());
-    let queue = ExportQueue::new(Arc::clone(&encoder) as Arc<dyn sq_export::core::traits::ExportEncoding>);
+    let queue = crate::export::with_side_files(ExportQueue::new(
+        Arc::clone(&encoder) as Arc<dyn sq_export::core::traits::ExportEncoding>
+    ));
     let updates = queue.updates();
     let (tid, for_job) = (timeline.id, settings.clone());
     let mut job =
@@ -220,9 +237,9 @@ pub fn execute(project: &Path, args: &ExportArgs, interrupted: &AtomicBool) -> R
     job.replace_existing = args.overwrite;
     let id = queue.enqueue(job);
     if let Some(planned) = queue.status(id).map(|s| s.output_url).filter(|p| p.file_name() != out.file_name()) {
-        eprintln!("note: {} exists; writing {} (--overwrite replaces it).", out.display(), planned.display());
+        sq_os::errln!("note: {} exists; writing {} (--overwrite replaces it).", out.display(), planned.display());
     }
-    println!("export {} frames, preset {}, {codec}", frames, preset.name());
+    sq_os::outln!("export {} frames, preset {}, {codec}", frames, preset.name());
     let start = Instant::now();
     let finished = AtomicBool::new(false);
     let finished = &finished;
@@ -239,7 +256,7 @@ pub fn execute(project: &Path, args: &ExportArgs, interrupted: &AtomicBool) -> R
                 if let Ok(s) = updates.recv_timeout(Duration::from_millis(100)) {
                     let pct = (s.progress * 100.0) as i32;
                     if pct != last && matches!(s.state, ExportJobState::Running) {
-                        println!("progress {pct}%");
+                        sq_os::outln!("progress {pct}%");
                         last = pct;
                     }
                 }
@@ -265,7 +282,7 @@ pub fn execute(project: &Path, args: &ExportArgs, interrupted: &AtomicBool) -> R
             // The proof of hardware or software encoding, on every system (also in the app log: "export: video encoder ...").
             let encoder = encoder.last_video_encoder();
             if !encoder.is_empty() {
-                println!("video encoder {encoder}");
+                sq_os::outln!("video encoder {encoder}");
             }
             Ok(Report { file, frames, codec, encoder, size_bytes, seconds })
         }
@@ -311,8 +328,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sq-export-cli-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp folder");
         let Some(project) = project_in(&dir) else {
-            eprintln!("skipped: no ffmpeg or no graphics device");
-            return;
+            sq_os::skip_test!("skipped: no ffmpeg or no graphics device");
         };
         let by_codec = |c: sq_export::core::settings::VideoCodec| {
             ExportPreset::all()
@@ -330,7 +346,7 @@ mod tests {
             match run(&project, &args(&out, &preset)) {
                 Ok(()) => assert!(std::fs::metadata(&out).is_ok_and(|m| m.len() > 500), "no file for {preset}"),
                 // An encoder this FFmpeg build lacks (the LGPL build has no libx264/x265).
-                Err(e) => eprintln!("{preset}: {e}"),
+                Err(e) => sq_os::errln!("{preset}: {e}"),
             }
         }
         // At least the first available codec must have worked.
@@ -388,12 +404,14 @@ mod tests {
     #[test]
     fn an_interrupt_cancels_like_the_sheet_and_leaves_no_file() {
         let dir = scratch("cancel");
-        let Some(project) = project_in(&dir) else { return };
+        let Some(project) = project_in(&dir) else {
+            sq_os::skip_test!("not checked: let Some(project) = project_in(&dir)");
+        };
         let (out, flag) = (dir.join("c.mp4"), AtomicBool::new(true));
         let r = execute(&project, &args(&out, &preset_of(sq_export::core::settings::VideoCodec::H264)), &flag);
         match r {
             Err(Stop::Canceled(t)) => assert!(t.ends_with("canceled"), "{t}"),
-            Err(Stop::Error(e)) => eprintln!("skipped: {e}"),
+            Err(Stop::Error(e)) => sq_os::errln!("skipped: {e}"),
             Ok(_) => panic!("an interrupted run must not finish"),
         }
         assert!(!out.exists(), "the partial file is gone");
@@ -403,12 +421,14 @@ mod tests {
     #[test]
     fn a_second_export_to_the_same_name_is_numbered_unless_overwrite_is_asked() {
         let dir = scratch("same");
-        let Some(project) = project_in(&dir) else { return };
+        let Some(project) = project_in(&dir) else {
+            sq_os::skip_test!("not checked: let Some(project) = project_in(&dir)");
+        };
         let preset = preset_of(sq_export::core::settings::VideoCodec::ProRes422);
         let out = dir.join("same.mov");
         let flag = AtomicBool::new(false);
         let first = execute(&project, &args(&out, &preset), &flag);
-        let Ok(first) = first else { return eprintln!("skipped: {first:?}") };
+        let Ok(first) = first else { return sq_os::errln!("skipped: {first:?}") };
         assert_eq!(first.file, out);
         assert!(first.encoder.contains("prores"), "the report names the video encoder: {:?}", first.encoder);
         let second = execute(&project, &args(&out, &preset), &flag).expect("second");
@@ -427,7 +447,9 @@ mod tests {
         use sq_core_model::CaptionItem;
         use sq_core_time::{Time, TimeRange};
         let (plain_dir, burned_dir) = (scratch("cap-plain"), scratch("cap-burned"));
-        let Some(plain) = project_in(&plain_dir) else { return };
+        let Some(plain) = project_in(&plain_dir) else {
+            sq_os::skip_test!("not checked: let Some(plain) = project_in(&plain_dir)");
+        };
         let Some(burned) = project_with(&burned_dir, |t| {
             let item = CaptionItem {
                 id: Id::from_u128(9),
@@ -443,7 +465,7 @@ mod tests {
                 serde_json::from_value(serde_json::json!({"id": Id::from_u128(8), "items": [item]})).expect("track"),
             ];
         }) else {
-            return;
+            sq_os::skip_test!("not checked: ) else");
         };
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Packages/SQText/Sources/SQText/Resources/Fonts");
         sq_text::portable_font_match::set_fonts_root(&root);
@@ -452,7 +474,7 @@ mod tests {
         let (a, b) = (plain_dir.join("a.mov"), burned_dir.join("b.mov"));
         let (Ok(_), Ok(_)) = (execute(&plain, &args(&a, &preset), &flag), execute(&burned, &args(&b, &preset), &flag))
         else {
-            return;
+            sq_os::skip_test!("not checked: let (Ok(_), Ok(_)) = (execute(&plain, &args(&a, &preset), &flag), exec");
         };
         let md5 = |f: &Path| {
             let tool = ffmpeg_tool().expect("ffmpeg");
@@ -480,11 +502,13 @@ mod tests {
             t.in_out = Some(marks);
             t.in_out_kind = Some(sq_core_model::InOutKind::Both);
         }) else {
-            return;
+            sq_os::skip_test!("not checked: ) else");
         };
         let preset = preset_of(sq_export::core::settings::VideoCodec::ProRes422);
         let flag = AtomicBool::new(false);
-        let Ok(marked) = execute(&project, &args(&dir.join("a.mov"), &preset), &flag) else { return };
+        let Ok(marked) = execute(&project, &args(&dir.join("a.mov"), &preset), &flag) else {
+            sq_os::skip_test!("not checked: let Ok(marked) = execute(&project, &args(&dir.join(a.mov), &preset), &");
+        };
         let mut all = args(&dir.join("b.mov"), &preset);
         all.entire = true;
         let entire = execute(&project, &all, &flag).expect("entire");
@@ -504,7 +528,7 @@ mod tests {
                 tr.set_clips(clips);
             }
         }) else {
-            return;
+            sq_os::skip_test!("not checked: ) else");
         };
         // The same clip cut in two with half a second of nothing between the halves.
         std::fs::create_dir_all(dir.join("mid")).expect("folder");
@@ -546,7 +570,7 @@ mod tests {
                 match execute(&project, &args(&out, preset), &flag) {
                     Ok(r) => assert!(r.size_bytes > 100, "{label} {preset}: empty file"),
                     // An encoder this FFmpeg build lacks (the LGPL build has no libx264/x265).
-                    Err(Stop::Error(e)) if e.contains("encoder") => eprintln!("{label} {preset}: {e}"),
+                    Err(Stop::Error(e)) if e.contains("encoder") => sq_os::errln!("{label} {preset}: {e}"),
                     Err(e) => panic!("{label} {preset}: {e:?}"),
                 }
             }

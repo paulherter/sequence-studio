@@ -10,6 +10,7 @@ use crate::panel::{Gesture, TimelinePanel};
 use crate::skin::TimelineSkin;
 use sq_core_edit::clip_markers::ClipMarkersExt as _;
 use sq_core_edit::sync_offsets::SyncOffsetsExt as _;
+use sq_core_effects::adjustment_clip::ClipAdjustmentExt as _;
 use sq_core_effects::transition::TransitionKindExt as _;
 use sq_core_effects::transition::{ResolvedTransition, TrackTransitions as _};
 use sq_core_effects::transition_layer::ClipTransitionLayer as _;
@@ -66,6 +67,7 @@ impl TimelinePanel {
         cv.save_gstate();
         cv.clip_to(content);
         self.draw_lanes_through_cache(cv, &rows, content);
+        self.draw_pointer_feedback(cv, &rows, content);
         self.draw_lane_decorations(cv, &rows, content);
         self.draw_lane_veils(cv, &rows, content);
         self.draw_item_lanes(cv, &rows, content);
@@ -88,6 +90,7 @@ impl TimelinePanel {
         self.draw_item_lane_headers(cv, &rows);
         self.draw_zoom_bar(cv); // over the header column's foot, like the Mac footer subview
         self.draw_ruler(cv);
+        self.draw_new_track_strips(cv);
     }
 
     /// r8 states of the lanes: skeleton clips while the project opens (r8:1121), "Drag Clips Here" while no track holds a
@@ -378,6 +381,11 @@ impl TimelinePanel {
         cv.restore_gstate();
     }
 
+    /// A gesture shows its result by editing `self.timeline` in place, without the session: the cached clip layer is old.
+    pub(crate) fn preview_edited(&mut self) {
+        self.refresh_draw_caches();
+    }
+
     pub(crate) fn refresh_draw_caches(&mut self) {
         self.content_revision = self.content_revision.wrapping_add(1);
         self.transition_layer_tracks = self
@@ -425,42 +433,73 @@ impl TimelinePanel {
         lo..lo.max(a)
     }
 
-    /// `ClipDrawing.draw`: body, trim hints, edge, selection ring, thumbnail well and name.
+    /// `ClipDrawing.draw`: body, trim hints, edge, selection ring, thumbnail well and name. The cached layer holds this, so
+    /// nothing here may read the pointer or a gesture ([`Self::draw_pointer_feedback`] does).
     fn draw_clip(&self, cv: &mut Canvas, c: &Clip, rect: CGRect, visible: CGRect, selected: bool, track: &Track) {
+        use sq_uikit::redesign_tokens::color;
         self.draw_clip_content(cv, c, rect, visible, selected, track);
-        self.draw_clip_pressed_veil(cv, rect, visible);
-        self.draw_clip_ring(cv, rect, visible, selected);
+        self.draw_clip_ring(cv, rect, visible, selected, color::CLIP_RING);
     }
 
-    /// The pressed clip darkens (`brightness(.88)`, draft `.clip.is-down`): a black veil of 12 % under the ring. The
-    /// pressed clip is the one under the pointer while a clip gesture runs.
-    fn draw_clip_pressed_veil(&self, cv: &mut Canvas, rect: CGRect, visible: CGRect) {
+    /// What answers the pointer on a clip, drawn every frame over the cached layer: the pressed clip darkens
+    /// (`brightness(.88)`, draft `.clip.is-down`: a black veil of 12 % under the ring) for as long as its gesture runs,
+    /// and a clip under a free pointer gets the `clip-hover` ring.
+    fn draw_pointer_feedback(&self, cv: &mut Canvas, rows: &[TrackRow], clip: CGRect) {
         use sq_uikit::redesign_tokens::color;
-        if !matches!(self.gesture, Some(Gesture::Clips)) {
-            return;
+        let pressed = match self.gesture {
+            Some(Gesture::Clips) => match self.interaction.pressed_clip() {
+                Some(id) => Some(id),
+                None => return,
+            },
+            Some(_) => return,
+            None => None,
+        };
+        for row in rows {
+            let lane = CGRect::new(clip.min_x(), row.y, clip.width, row.height);
+            if !lane.intersects(&clip) || pressed.is_none() && !self.hover_point.is_some_and(|p| lane.has(p)) {
+                continue;
+            }
+            let Some(track) = self.timeline.track(row.track) else { continue };
+            for c in &track.clips()[self.visible_clip_indices(track, clip.min_x(), clip.max_x())] {
+                if pressed.is_some_and(|id| id != c.id) {
+                    continue;
+                }
+                let x0 = self.geometry.x(c.start);
+                let rect = CGRect::new(x0, row.y, self.geometry.x(c.timeline().end()) - x0, row.height);
+                let Some(drawn) = Self::drawn_body(rect, clip) else { continue };
+                let selected = self.selection.contains(&c.id);
+                if pressed.is_some() {
+                    let radius = Self::CLIP_RADIUS.min(drawn.height / 2.0);
+                    cv.fill_rounded(drawn, radius, self.theme.token(color::CLIP_PRESSED));
+                    self.draw_clip_ring(cv, rect, clip, selected, color::CLIP_RING);
+                } else if !selected && self.hover_point.is_some_and(|p| drawn.has(p)) {
+                    self.draw_clip_ring(cv, rect, clip, false, color::CLIP_HOVER);
+                }
+            }
         }
+    }
+
+    /// The body of a clip at `rect`, cut to a little more than what shows; `None` for a sliver, which has no ring.
+    fn drawn_body(rect: CGRect, visible: CGRect) -> Option<CGRect> {
         let body = rect.inset(0.0, TimelineSkin::CLIP_INSET);
         let x0 = body.min_x().max(visible.min_x() - 8.0);
         let x1 = body.max_x().min(visible.max_x() + 8.0);
-        let drawn = CGRect::new(x0, body.min_y(), (x1 - x0).max(0.0), body.height);
-        if body.width < 3.0 || !self.hover_point.is_some_and(|p| drawn.has(p)) {
-            return;
-        }
-        cv.fill_rounded(drawn, Self::CLIP_RADIUS.min(body.height / 2.0), self.theme.token(color::CLIP_PRESSED));
+        (body.width >= 3.0).then(|| CGRect::new(x0, body.min_y(), (x1 - x0).max(0.0), body.height))
     }
 
-    /// The ring above everything in the clip (r8:433-436): `clip-ring`, `clip-hover` under the pointer, and selected =
-    /// `inset 3px clip-selection` (white) under `inset 1px clip-selection-edge`.
-    fn draw_clip_ring(&self, cv: &mut Canvas, rect: CGRect, visible: CGRect, selected: bool) {
+    /// The ring above everything in the clip (r8:433-436): `rest` for an unselected clip (`clip-ring` or `clip-hover`), and
+    /// selected = `inset 3px clip-selection` (white) under `inset 1px clip-selection-edge`.
+    fn draw_clip_ring(
+        &self,
+        cv: &mut Canvas,
+        rect: CGRect,
+        visible: CGRect,
+        selected: bool,
+        rest: sq_uikit::redesign_token::Token,
+    ) {
         use sq_uikit::redesign_tokens::color;
-        let body = rect.inset(0.0, TimelineSkin::CLIP_INSET);
-        if body.width < 3.0 {
-            return;
-        }
-        let x0 = body.min_x().max(visible.min_x() - 8.0);
-        let x1 = body.max_x().min(visible.max_x() + 8.0);
-        let drawn = CGRect::new(x0, body.min_y(), (x1 - x0).max(0.0), body.height);
-        let radius = Self::CLIP_RADIUS.min(body.height / 2.0);
+        let Some(drawn) = Self::drawn_body(rect, visible) else { return };
+        let radius = Self::CLIP_RADIUS.min(drawn.height / 2.0);
         if selected {
             let w = 3.0;
             cv.stroke_rounded(
@@ -472,9 +511,7 @@ impl TimelinePanel {
             cv.stroke_rounded(drawn.inset(0.5, 0.5), radius, 1.0, self.theme.token(color::CLIP_SELECTION_EDGE));
             return;
         }
-        let hover = self.gesture.is_none() && self.hover_point.is_some_and(|p| drawn.has(p));
-        let ring = if hover { color::CLIP_HOVER } else { color::CLIP_RING };
-        cv.stroke_rounded(drawn.inset(0.5, 0.5), radius, 1.0, self.theme.token(ring));
+        cv.stroke_rounded(drawn.inset(0.5, 0.5), radius, 1.0, self.theme.token(rest));
     }
 
     fn draw_clip_content(
@@ -512,6 +549,8 @@ impl TimelinePanel {
             cv.restore_gstate();
         } else if drawn.height < ClipBodyMetrics::BODY_MIN_HEIGHT {
             cv.fill_rounded(drawn, radius, band_color);
+        } else if c.is_adjustment() {
+            self.draw_adjustment_body(cv, drawn, radius, band_h, fill_color, band_color);
         } else {
             cv.fill_rounded(drawn, radius, self.theme.clip_body(self.labels.label(c)));
             cv.save_gstate();
@@ -525,7 +564,7 @@ impl TimelinePanel {
         let flat = c.generator.is_some() || c.sequence.is_some() || offline;
         let tall = !flat && drawn.height >= ClipBodyMetrics::BODY_MIN_HEIGHT;
         let thumbs = if tall && track.kind == TrackKind::Video {
-            self.draw_thumbnails(cv, c, &ClipFrame { rect, body, drawn, radius, selected, visible })
+            self.draw_thumbnails(cv, c, &ClipFrame { rect, body, drawn, radius, visible })
         } else {
             (0.0, 0.0)
         };
@@ -576,6 +615,39 @@ impl TimelinePanel {
             f64::INFINITY,
             medium,
         );
+        cv.restore_gstate();
+    }
+
+    /// An Adjustment Layer: the name band in the label color, the body below see-through (the picture it adjusts shows
+    /// through) with a diagonal hatch, like a transition layer's held part.
+    fn draw_adjustment_body(
+        &self,
+        cv: &mut Canvas,
+        drawn: CGRect,
+        radius: f64,
+        band_h: f64,
+        fill_color: Color,
+        band_color: Color,
+    ) {
+        let skin = self.skin();
+        cv.fill_rounded(drawn, radius, fill_color.with_alpha(TimelineSkin::ADJUSTMENT_BODY_ALPHA));
+        let below = CGRect::new(drawn.min_x(), drawn.min_y() + band_h, drawn.width, (drawn.height - band_h).max(0.0));
+        cv.save_gstate();
+        cv.clip_to(below);
+        let mut x = below.min_x() - below.height;
+        while x < below.max_x() {
+            cv.stroke_line(
+                CGPoint { x, y: below.max_y() },
+                CGPoint { x: x + below.height, y: below.min_y() },
+                1.0,
+                skin.clip_edge(),
+            );
+            x += 6.0;
+        }
+        cv.restore_gstate();
+        cv.save_gstate();
+        cv.clip_to(CGRect::new(drawn.min_x(), drawn.min_y(), drawn.width, band_h));
+        cv.fill_rounded(drawn, radius, band_color);
         cv.restore_gstate();
     }
 
@@ -866,36 +938,6 @@ impl TimelinePanel {
 }
 
 #[cfg(test)]
-mod hover_ring_tests {
-    use crate::panel::TimelinePanel;
-    use sq_draw::{Canvas, DrawTheme};
-    use sq_uikit::controls_grid::{CGPoint, CGRect};
-
-    /// The ring's colors drawn for one clip with the pointer at `at`.
-    fn ring_colors(at: Option<CGPoint>, selected: bool) -> Vec<sq_draw::Color> {
-        let mut p = TimelinePanel::new(DrawTheme::default());
-        p.hover_point = at;
-        let mut cv = Canvas::with_size(400.0, 100.0, None, 1.0);
-        let rect = CGRect::new(10.0, 10.0, 200.0, 60.0);
-        p.draw_clip_ring(&mut cv, rect, CGRect::new(0.0, 0.0, 400.0, 100.0), selected);
-        cv.list.quads().iter().map(|q| q.color).collect()
-    }
-
-    #[test]
-    fn a_clip_under_the_pointer_draws_the_clip_hover_ring() {
-        use sq_uikit::redesign_tokens::color;
-        let t = DrawTheme::default();
-        let (hover, rest) = (t.token(color::CLIP_HOVER), t.token(color::CLIP_RING));
-        let under = ring_colors(Some(CGPoint::new(60.0, 40.0)), false);
-        assert!(!under.is_empty() && under.iter().all(|c| *c == hover), "hover ring expected: {under:?}");
-        let away = ring_colors(Some(CGPoint::new(300.0, 40.0)), false);
-        assert!(!away.is_empty() && away.iter().all(|c| *c == rest), "rest ring expected: {away:?}");
-        assert_ne!(hover, rest);
-    }
-}
-
-/// Selecting a clip changes only the ring; hovering the ruler or a track head highlights nothing.
-#[cfg(test)]
 mod select_hover_tests {
     use crate::panel::TimelinePanel;
     use crate::tests::{clip, track, uid};
@@ -924,7 +966,9 @@ mod select_hover_tests {
 
     #[test]
     fn a_selected_clip_keeps_its_name_where_it_was() {
-        let Some(atlas) = atlas() else { return };
+        let Some(atlas) = atlas() else {
+            sq_os::skip_test!("not checked: let Some(atlas) = atlas()");
+        };
         for kind in [TrackKind::Video, TrackKind::Audio] {
             let (off, on) = (clip_text(false, kind, &atlas), clip_text(true, kind, &atlas));
             assert!(off.iter().any(|(t, _)| t.contains("C2176")), "the name is drawn: {off:?}");
@@ -990,7 +1034,12 @@ mod select_hover_tests {
             std::fs::write(dir.join(format!("{name}.ppm")), ppm).unwrap();
         }
         // The name region inside the ring (3 pt = 6 px in from the clip edge), in pixels.
-        let (x0, x1, y0, y1) = (((10.0 + 8.0) * scale) as usize, ((410.0 - 8.0) * scale) as usize, ((6.0 + 4.0) * scale) as usize, ((6.0 + 20.0) * scale) as usize);
+        let (x0, x1, y0, y1) = (
+            ((10.0 + 8.0) * scale) as usize,
+            ((410.0 - 8.0) * scale) as usize,
+            ((6.0 + 4.0) * scale) as usize,
+            ((6.0 + 20.0) * scale) as usize,
+        );
         let mut differ = 0;
         for y in y0..y1 {
             for x in x0..x1 {
@@ -1000,6 +1049,10 @@ mod select_hover_tests {
                 }
             }
         }
-        std::fs::write(dir.join("text-region-diff.txt"), format!("region x {x0}..{x1} y {y0}..{y1} (px): {differ} differing pixels of {}\n", (x1 - x0) * (y1 - y0))).unwrap();
+        std::fs::write(
+            dir.join("text-region-diff.txt"),
+            format!("region x {x0}..{x1} y {y0}..{y1} (px): {differ} differing pixels of {}\n", (x1 - x0) * (y1 - y0)),
+        )
+        .unwrap();
     }
 }

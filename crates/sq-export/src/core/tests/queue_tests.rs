@@ -340,6 +340,87 @@ fn image_sequence_folder_has_no_extension_and_a_failed_job_removes_it() {
     assert!(dir.0.join("Shots").is_dir());
 }
 
+// MARK: The file that was there before
+
+/// Everything in `dir` by name, folders with their files.
+fn listing(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if e.path().is_dir() {
+            out.extend(listing(&e.path()).into_iter().map(|n| format!("{name}/{n}")));
+        } else {
+            out.push(name);
+        }
+    }
+    out.sort();
+    out
+}
+
+fn replacing(id: u128, name: &str, dir: &Path) -> ExportJob {
+    let mut j = job(id, name, dir, false);
+    j.replace_existing = true;
+    j
+}
+
+fn run_and_cancel(q: &ExportQueue, id: Id) {
+    let runner = spawn_run(q);
+    wait_until("running", || q.status(id).unwrap().state == ExportJobState::Running);
+    std::thread::sleep(Duration::from_millis(30)); // the encoder has begun to write
+    q.cancel(id);
+    runner.join().unwrap();
+    assert_eq!(q.status(id).unwrap().state, ExportJobState::Cancelled);
+}
+
+#[test]
+fn cancelling_a_replacing_export_keeps_the_old_file() {
+    let dir = TempDir::new();
+    std::fs::write(dir.0.join("Clip.mp4"), "yesterday's export").unwrap();
+    let q = ExportQueue::new(Arc::new(FakeEncoder { hold: true, ..Default::default() }));
+    let id = q.enqueue(replacing(1, "Clip", &dir.0));
+    run_and_cancel(&q, id);
+    assert_eq!(std::fs::read(dir.0.join("Clip.mp4")).unwrap(), b"yesterday's export");
+    assert_eq!(listing(&dir.0), ["Clip.mp4"], "nothing half-written stays");
+}
+
+#[test]
+fn a_replacing_export_that_fails_keeps_the_old_file() {
+    let dir = TempDir::new();
+    std::fs::write(dir.0.join("Clip.mp4"), "yesterday's export").unwrap();
+    let q = ExportQueue::new(Arc::new(FakeEncoder::default()));
+    let mut j = job(1, "Clip", &dir.0, true);
+    j.replace_existing = true;
+    let id = q.enqueue(j);
+    q.run_all();
+    assert!(matches!(q.status(id).unwrap().state, ExportJobState::Failed(_)));
+    assert_eq!(std::fs::read(dir.0.join("Clip.mp4")).unwrap(), b"yesterday's export");
+}
+
+#[test]
+fn a_finished_export_replaces_the_old_file_and_leaves_nothing_else() {
+    let dir = TempDir::new();
+    std::fs::write(dir.0.join("Clip.mp4"), "yesterday's export").unwrap();
+    let q = ExportQueue::new(Arc::new(FakeEncoder::default()));
+    let id = q.enqueue(replacing(1, "Clip", &dir.0));
+    q.run_all();
+    assert_eq!(q.status(id).unwrap().state, ExportJobState::Done(dir.0.join("Clip.mp4")));
+    assert_eq!(std::fs::read(dir.0.join("Clip.mp4")).unwrap(), [1u8]);
+    assert_eq!(listing(&dir.0), ["Clip.mp4"]);
+}
+
+#[test]
+fn cancelling_an_image_sequence_keeps_the_folder_it_would_replace() {
+    let dir = TempDir::new();
+    std::fs::create_dir(dir.0.join("Shots")).unwrap();
+    std::fs::write(dir.0.join("Shots").join("notes.txt"), "mine").unwrap();
+    let q = ExportQueue::new(Arc::new(FakeEncoder { hold: true, ..Default::default() }));
+    let mut j = replacing(1, "Shots", &dir.0);
+    j.settings.frame_output = Some(FrameOutput::Sequence(FrameStillFormat::Png));
+    let id = q.enqueue(j);
+    run_and_cancel(&q, id);
+    assert_eq!(listing(&dir.0), ["Shots/notes.txt"]);
+}
+
 // MARK: Preflight
 
 #[test]
@@ -784,4 +865,48 @@ fn a_job_whose_id_was_used_before_still_runs() {
     let ExportJobState::Done(url) = q.status(second).unwrap().state else { panic!("not done") };
     assert_eq!(url.file_name().unwrap().to_string_lossy(), "Main 2.mp4");
     assert!(matches!(q.status(first).unwrap().state, ExportJobState::Done(_)));
+}
+
+/// Frames that need work first: `prepare` reports two steps, then ends as told.
+struct Unprepared(Result<(), ExportError>);
+
+impl FrameSource for Unprepared {
+    fn frame_count(&self) -> usize {
+        3
+    }
+    fn frame_duration(&self) -> Time {
+        Time::new(1, 30)
+    }
+    fn frame(&mut self, index: usize) -> Result<ExportFrame, ExportError> {
+        Err(FrameSourceError::IndexOutOfRange(index).into())
+    }
+    fn prepare(&mut self, _: &CancelToken, progress: &mut dyn FnMut(f64)) -> Result<(), ExportError> {
+        progress(0.5);
+        self.0.clone()
+    }
+}
+
+#[test]
+fn missing_analyses_are_finished_before_the_encoder_starts_and_count_as_progress() {
+    let dir = TempDir::new();
+    for (end, why) in
+        [(Ok(()), None), (Err(ExportError::Other("clip A is not ready".into())), Some("clip A is not ready"))]
+    {
+        let encoder = Arc::new(FakeEncoder::default());
+        let queue = ExportQueue::new(Arc::clone(&encoder) as Arc<dyn ExportEncoding>);
+        let updates = queue.updates();
+        let make: MakeSources = Arc::new(move || Ok(ExportSources::new(Box::new(Unprepared(end.clone())), None)));
+        let id = queue.enqueue(ExportJob::new(Id::from_u128(1), "a", small_settings(), dir.0.join("out"), make));
+        queue.run_all();
+        let progress: Vec<f64> = updates.try_iter().map(|s| s.progress).collect();
+        assert!(progress.contains(&0.25) && progress.is_sorted(), "{progress:?}");
+        let state = queue.status(id).unwrap().state;
+        match why {
+            None => assert!(matches!(state, ExportJobState::Done(_)), "{state:?}"),
+            Some(why) => {
+                assert_eq!(state, ExportJobState::Failed(why.into()));
+                assert!(encoder.log.lock().unwrap().is_empty(), "the encoder ran");
+            }
+        }
+    }
 }

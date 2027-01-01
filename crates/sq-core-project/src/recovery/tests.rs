@@ -489,3 +489,55 @@ fn candidate_is_named_like_the_title_bar() {
     let unsaved = RecoveryCandidate { project_path: None, ..found[0].clone() };
     assert_eq!(unsaved.display_name(), "C-Userspaulmedia.wav");
 }
+
+/// After a restart of the Mac another program may run under the crashed run's process id: the crash is offered all the same.
+#[test]
+fn a_reused_process_id_does_not_hide_a_crash() {
+    let dir = TempDir::new();
+    let s = store(&dir);
+    let p = project("P");
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "recovery::tests::killed_run", "--ignored", "--nocapture"])
+        .env("SQ_KILLED_RUN", &s.base)
+        .env("SQ_KILLED_ID", p.id.to_string())
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "the run was killed");
+    let everyone_lives = RecoveryScanner::new(&s, |_| true, |_| None);
+    let found = everyone_lives.scan(t(20.0));
+    assert_eq!(found.len(), 1, "the dead run's work is offered");
+    // While a run is open nothing is offered.
+    begin(&s, p.id, "P", 77, 30.0);
+    assert!(everyone_lives.scan(t(40.0)).is_empty());
+}
+
+/// Not a test of its own: the run `a_reused_process_id_does_not_hide_a_crash` starts. It dies without any clean-up.
+#[test]
+#[ignore = "started by a_reused_process_id_does_not_hide_a_crash"]
+fn killed_run() {
+    let Some(base) = std::env::var_os("SQ_KILLED_RUN") else { return };
+    let mut p = project("P");
+    p.id = Id::parse(&std::env::var("SQ_KILLED_ID").unwrap()).unwrap();
+    let s = AutosaveStore::new(PathBuf::from(base), AutosavePolicy::default());
+    begin(&s, p.id, "P", std::process::id() as i32, 1.0);
+    s.write(&p, t(10.0), None, &mut SequentialIds::default()).unwrap();
+    std::process::abort();
+}
+
+/// The newest autosave does not read (a disk fault): the one before it comes back instead of nothing.
+#[test]
+fn recover_takes_an_older_version_when_the_newest_is_damaged() {
+    let dir = TempDir::new();
+    let s = store(&dir);
+    let mut p = project("P");
+    begin(&s, p.id, "P", 1, 1.0);
+    let mut ids = SequentialIds::default();
+    p.name = "Older".into();
+    s.write(&p, t(10.0), None, &mut ids).unwrap();
+    p.name = "Newest".into();
+    let newest = s.write(&p, t(20.0), None, &mut ids).unwrap();
+    fs::write(document_file(&newest.path), "{").unwrap();
+    let scanner = dead(&s);
+    let found = scanner.scan(t(30.0));
+    assert_eq!(scanner.recover(&found[0]).unwrap().name, "Older");
+}

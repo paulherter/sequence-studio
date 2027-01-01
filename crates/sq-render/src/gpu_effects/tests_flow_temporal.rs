@@ -132,7 +132,9 @@ fn flow_and_blend(
 
 #[test]
 fn translation_is_interpolated_close_to_the_truth() -> R {
-    let Some(gpu) = gpu() else { return Ok(()) };
+    let Some(gpu) = gpu() else {
+        sq_os::skip_test_ok!("no GPU adapter");
+    };
     let (w, h) = (320usize, 180usize);
     for ((dx, dy), t) in [((6.4f64, -3.3f64), 0.5f32), ((23.7, 11.2), 0.25)] {
         let a = picture(w, h, pattern);
@@ -147,7 +149,7 @@ fn translation_is_interpolated_close_to_the_truth() -> R {
             error(&better.blend, &truth, margin),
             error(&faster.flow, &truth, margin),
         );
-        eprintln!(
+        sq_os::errln!(
             "translation d=({dx}, {dy}) t={t}: flow(better) {fe:.2} flow(faster) {ff:.2} blend {be:.2} (8-bit steps)"
         );
         assert!(fe < be * 0.25, "flow {fe} vs blend {be}");
@@ -159,7 +161,9 @@ fn translation_is_interpolated_close_to_the_truth() -> R {
 
 #[test]
 fn a_cut_falls_back_to_the_blend() -> R {
-    let Some(gpu) = gpu() else { return Ok(()) };
+    let Some(gpu) = gpu() else {
+        sq_os::skip_test_ok!("no GPU adapter");
+    };
     let (w, h) = (320usize, 180usize);
     let a = encoded_texture(&gpu, w, h, &picture(w, h, pattern));
     let b = encoded_texture(&gpu, w, h, &picture(w, h, |x, y| other(x * 1.3, y * 0.8)));
@@ -171,7 +175,9 @@ fn a_cut_falls_back_to_the_blend() -> R {
 
 #[test]
 fn flow_is_cached_per_frame_pair_and_the_result_is_the_same() -> R {
-    let Some(gpu) = gpu() else { return Ok(()) };
+    let Some(gpu) = gpu() else {
+        sq_os::skip_test_ok!("no GPU adapter");
+    };
     let (w, h) = (160usize, 90usize);
     let a = encoded_texture(&gpu, w, h, &picture(w, h, pattern));
     let b = encoded_texture(&gpu, w, h, &picture(w, h, |x, y| pattern(x - 2.5, y - 1.0)));
@@ -273,7 +279,9 @@ fn flat_value(v: u8) -> f32 {
 
 #[test]
 fn temporal_denoise_lowers_the_noise_of_a_still_picture() -> R {
-    let Some(gpu) = gpu() else { return Ok(()) };
+    let Some(gpu) = gpu() else {
+        sq_os::skip_test_ok!("no GPU adapter");
+    };
     let (w, h) = (64usize, 64usize);
     let frames: Vec<_> = (0..5).map(|f| gray_frame(&gpu, w, h, |x, y| (128 + noise(x, y, f, 12)) as u8)).collect();
     let plain = Image::from_fn(w, h, |x, y| {
@@ -309,7 +317,9 @@ fn temporal_denoise_lowers_the_noise_of_a_still_picture() -> R {
 
 #[test]
 fn moving_detail_is_not_smeared_into_the_center_frame() -> R {
-    let Some(gpu) = gpu() else { return Ok(()) };
+    let Some(gpu) = gpu() else {
+        sq_os::skip_test_ok!("no GPU adapter");
+    };
     let (w, h) = (64usize, 64usize);
     // A white square that is somewhere else in every neighbor.
     let frame = |off: i32| {
@@ -331,7 +341,9 @@ fn moving_detail_is_not_smeared_into_the_center_frame() -> R {
 
 #[test]
 fn deflicker_pulls_a_frame_to_the_brightness_of_its_neighbors() -> R {
-    let Some(gpu) = gpu() else { return Ok(()) };
+    let Some(gpu) = gpu() else {
+        sq_os::skip_test_ok!("no GPU adapter");
+    };
     let frames: Vec<_> = [100u8, 100, 140, 100, 100].iter().map(|v| gray_frame(&gpu, 32, 32, |_, _| *v)).collect();
     for local in [false, true] {
         let filter = TemporalFilter { deflicker: Some(TemporalDeflicker::new(2, local, 1.0)), ..Default::default() };
@@ -349,7 +361,9 @@ fn deflicker_pulls_a_frame_to_the_brightness_of_its_neighbors() -> R {
 
 #[test]
 fn best_deflicker_leaves_a_region_that_really_changes() -> R {
-    let Some(gpu) = gpu() else { return Ok(()) };
+    let Some(gpu) = gpu() else {
+        sq_os::skip_test_ok!("no GPU adapter");
+    };
     let (w, h) = (64usize, 36usize);
     // The whole frame flickers, but the left quarter of the center frame really got brighter (a lamp switched on).
     let f = |base: u8, lamp: bool| gray_frame(&gpu, w, h, move |x, _| if lamp && x < 16 { 220 } else { base });
@@ -370,7 +384,9 @@ fn best_deflicker_leaves_a_region_that_really_changes() -> R {
 
 #[test]
 fn spatial_denoise_smooths_a_single_frame_and_no_neighbors_means_no_temporal_pass() -> R {
-    let Some(gpu) = gpu() else { return Ok(()) };
+    let Some(gpu) = gpu() else {
+        sq_os::skip_test_ok!("no GPU adapter");
+    };
     let (w, h) = (64usize, 64usize);
     let frame = gray_frame(&gpu, w, h, |x, y| (128 + noise(x, y, 0, 10)) as u8);
     let plain = Image::from_fn(w, h, |x, y| {
@@ -401,7 +417,9 @@ fn spatial_denoise_smooths_a_single_frame_and_no_neighbors_means_no_temporal_pas
 
 #[test]
 fn trails_lay_earlier_frames_over_the_shown_one() -> R {
-    let Some(gpu) = gpu() else { return Ok(()) };
+    let Some(gpu) = gpu() else {
+        sq_os::skip_test_ok!("no GPU adapter");
+    };
     let (w, h) = (64usize, 16usize);
     // Dark frames with a bright 16 px bar per frame at x = 16 * frame index (frames 0 and 1 are earlier).
     let bar = |i: usize| gray_frame(&gpu, w, h, move |x, _| if x / 16 == i { 200 } else { 20 });

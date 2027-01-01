@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+arboard.workspace = true
 sq-fault-text.workspace = true
 sq-os.workspace = true
 sq-setup-engine = { path = "../sq-setup-engine" }
@@ -19,6 +20,8 @@ workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 libc.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# Decodes a copied picture off the main thread; already in the tree through arboard.
+image = { version = "0.25", default-features = false, features = ["png", "tiff"] }
 sq-platform-mac.workspace = true
 
 [target.'cfg(windows)'.dependencies]

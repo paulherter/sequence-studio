@@ -1078,7 +1078,7 @@ fn the_text_styles_are_saved_in_the_support_folder_and_come_back() {
     library.add("Lower third", style, &mut SequentialIds::default());
     r.inspector.defer(SectionAction::StylesChanged(Box::new(library)));
     r.answer(&mut rig.cx());
-    assert!(support.join("looks.json").exists());
+    assert!(support.join("Library").join("looks.json").exists());
     let again = root().with_prefs(&support).text_styles().expect("a store");
     let names: Vec<String> = again.user().into_iter().map(|e: TextStyleEntry| e.name).collect();
     assert_eq!(names, ["Lower third"]);
@@ -2506,7 +2506,8 @@ fn a_sequences_own_preview_quality_replaces_the_app_quality_and_is_not_remembere
     let dir = crate::test_rig::test_dir("sq-app-hosts-seq-quality");
     let mut r = root().with_prefs(&dir).with_source(source_host());
     let mut rig = crate::test_rig::Rig::new(edit_session());
-    let app = AppSettings { preview_quality_auto: false, default_quality: MonitorQuality::Half, ..AppSettings::standard() };
+    let app =
+        AppSettings { preview_quality_auto: false, default_quality: MonitorQuality::Half, ..AppSettings::standard() };
     app.save(&mut *r.persist.as_ref().expect("prefs").defaults().borrow_mut());
     r.apply_settings_changed(&app, &mut rig.session);
     let mut settings = rig.session.active_timeline().expect("timeline").settings();

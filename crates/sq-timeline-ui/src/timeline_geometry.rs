@@ -92,7 +92,7 @@ impl CaptionRow {
     }
 }
 
-/// A ghost track: empty space under the last row where a drop creates a new track of `kind`.
+/// A ghost track: the strip past the outer edge of the tracks where a drop creates a new track of `kind`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GhostRow {
     /// Kind of the track a drop creates.
@@ -145,8 +145,6 @@ pub struct TimelineGeometry {
     /// Fit All Tracks: every track shares the panel height (`TrackSizing::fit_heights`); overrides and the preset are ignored
     /// until it is turned off (the view then freezes the drawn heights as overrides).
     pub fit_all_tracks: bool,
-    /// Keeps `GHOST_ROW_HEIGHT` x 2 free under the last track, so the ghost tracks (drop to add a track) are always in view.
-    pub reserves_ghost_space: bool,
     /// Space under a track's row for the item lanes of an opened Graphic (view state; rows below move down by it).
     pub lane_space: BTreeMap<Id, f64>,
     /// Where the V/A split sits, as a fraction of the track area under the ruler and caption rows (0.5 = the exact middle).
@@ -168,6 +166,8 @@ impl TimelineGeometry {
     pub const CAPTION_ROW_HEIGHT: f64 = 26.0;
     /// Ghost row height.
     pub const GHOST_ROW_HEIGHT: f64 = 24.0;
+    /// How far into the ruler the edge of the top track can be passed when it lies directly under it.
+    pub const NEW_TRACK_REACH: f64 = 16.0;
     /// Widest trim handle.
     pub const MAX_TRIM_HANDLE_WIDTH: f64 = 6.0;
     /// Default snap distance in points.
@@ -187,7 +187,6 @@ impl TimelineGeometry {
             viewport_height: 0.0,
             height_mode: TrackHeightMode::Auto,
             fit_all_tracks: false,
-            reserves_ghost_space: false,
             lane_space: BTreeMap::new(),
             split_fraction: TrackSizing::DEFAULT_SPLIT_FRACTION,
         }
@@ -368,23 +367,18 @@ impl TimelineGeometry {
             entries.iter().fold(0.0, |acc, e| acc + self.lane_space.get(&e.0.id).copied().unwrap_or(0.0))
         };
         if self.fit_all_tracks && self.viewport_height > 0.0 {
-            let avail = self.viewport_height
-                - Self::RULER_HEIGHT
-                - self.caption_height(timeline)
-                - if self.reserves_ghost_space { 2.0 * Self::GHOST_ROW_HEIGHT } else { 0.0 }
-                - lanes;
+            let avail = self.viewport_height - Self::RULER_HEIGHT - self.caption_height(timeline) - lanes;
             let weights: Vec<f64> =
                 entries.iter().map(|e| if e.0.kind == TrackKind::Video { 3.0 } else { 2.0 }).collect();
             heights = TrackSizing::fit_heights(&weights, avail);
         }
-        let ghost_reserve = if self.reserves_ghost_space { 2.0 * Self::GHOST_ROW_HEIGHT } else { 0.0 };
         let top = Self::RULER_HEIGHT + self.caption_height(timeline);
         let stretches = self.height_mode == TrackHeightMode::Auto || !self.height_overrides.is_empty();
         let splits = !self.fit_all_tracks && self.viewport_height > 0.0 && nv > 0 && !audio_empty;
         let mut video_lead = 0.0; // gap above the first video row: the video tracks sit on the split
         if splits {
             let lane = |i: usize| self.lane_space.get(&entries[i].0.id).copied().unwrap_or(0.0);
-            let avail = (self.viewport_height - top - ghost_reserve).max(0.0);
+            let avail = (self.viewport_height - top).max(0.0);
             let offset = TrackSizing::split_offset(self.split_fraction, avail);
             let v_idx: Vec<usize> = (0..nv).collect();
             let a_idx: Vec<usize> = (nv..entries.len()).collect();
@@ -407,7 +401,6 @@ impl TimelineGeometry {
                 - Self::RULER_HEIGHT
                 - self.caption_height(timeline)
                 - base.iter().fold(0.0, |acc, &x| acc + x)
-                - ghost_reserve
                 - lanes;
             if !self.fit_all_tracks && self.viewport_height > 0.0 && spare > 0.0 && stretches {
                 let caps: Vec<f64> = entries
@@ -447,34 +440,50 @@ impl TimelineGeometry {
             .collect()
     }
 
-    /// Height of the area the V/A split moves in: the viewport under the ruler and caption rows, less the ghost rows.
+    /// Height of the area the V/A split moves in: the viewport under the ruler and caption rows.
     pub fn split_available(&self, timeline: &Timeline) -> f64 {
-        (self.viewport_height
-            - Self::RULER_HEIGHT
-            - self.caption_height(timeline)
-            - if self.reserves_ghost_space { 2.0 * Self::GHOST_ROW_HEIGHT } else { 0.0 })
-        .max(0.0)
+        (self.viewport_height - Self::RULER_HEIGHT - self.caption_height(timeline)).max(0.0)
     }
 
-    /// Two ghost rows directly under the last track: a new top video track (V n+1), then a new audio track (A n+1).
+    /// The ghost rows at the outer edges: a new top video track (V n+1) directly above the first track, a new audio track
+    /// (A n+1) directly below the last. They take no room of their own: the tracks never move for them. Without any
+    /// track they lie one below the other where the first tracks will be.
     pub fn ghost_rows(&self, timeline: &Timeline) -> [GhostRow; 2] {
-        let top = self
-            .rows(timeline)
-            .last()
-            .map(|r| r.bottom())
-            .unwrap_or(Self::RULER_HEIGHT - self.scroll_y + self.caption_height(timeline));
+        let rows = self.rows(timeline);
+        let h = Self::GHOST_ROW_HEIGHT;
+        let (video, audio) = match (rows.first(), rows.last()) {
+            (Some(first), Some(last)) => (first.y - h, last.bottom()),
+            _ => {
+                let top = Self::RULER_HEIGHT - self.scroll_y + self.caption_height(timeline);
+                (top, top + h)
+            }
+        };
         [
-            GhostRow { kind: TrackKind::Video, y: top, height: Self::GHOST_ROW_HEIGHT },
-            GhostRow { kind: TrackKind::Audio, y: top + Self::GHOST_ROW_HEIGHT, height: Self::GHOST_ROW_HEIGHT },
+            GhostRow { kind: TrackKind::Video, y: video, height: h },
+            GhostRow { kind: TrackKind::Audio, y: audio, height: h },
         ]
     }
 
-    /// The kind of track a drop at `point` (view coordinates) would create, when the point is over a ghost row.
+    /// The kind of track a drop at `point` (view coordinates) would create: video anywhere above the first track, audio
+    /// anywhere below the last. An edge that is scrolled out of view cannot be passed. A first track directly under the
+    /// ruler leaves no room above it, so there the lower part of the ruler (`NEW_TRACK_REACH`) counts.
     pub fn ghost_kind(&self, point: Point, timeline: &Timeline) -> Option<TrackKind> {
-        if !(point.x >= Self::TOOL_COLUMN_WIDTH && point.y >= Self::RULER_HEIGHT) {
+        if point.x < Self::TOOL_COLUMN_WIDTH {
             return None;
         }
-        self.ghost_rows(timeline).iter().find(|g| point.y >= g.y && point.y < g.max_y()).map(|g| g.kind)
+        let rows = self.rows(timeline);
+        let (Some(first), Some(last)) = (rows.first(), rows.last()) else {
+            let over = |g: &GhostRow| point.y >= g.y.max(Self::RULER_HEIGHT) && point.y < g.max_y();
+            return self.ghost_rows(timeline).iter().find(|g| over(g)).map(|g| g.kind);
+        };
+        let edge = first.y;
+        if edge >= Self::RULER_HEIGHT
+            && point.y < edge
+            && point.y >= Self::RULER_HEIGHT.min(edge - Self::NEW_TRACK_REACH)
+        {
+            return Some(TrackKind::Video);
+        }
+        (point.y >= Self::RULER_HEIGHT.max(last.bottom())).then_some(TrackKind::Audio)
     }
 
     /// Total content height (ruler plus all rows, ignoring scroll).
@@ -483,7 +492,6 @@ impl TimelineGeometry {
             .last()
             .map(|r| r.max_y() + r.lane_space + self.scroll_y)
             .unwrap_or(Self::RULER_HEIGHT + self.caption_height(timeline))
-            + if self.reserves_ghost_space { 2.0 * Self::GHOST_ROW_HEIGHT } else { 0.0 }
     }
 
     // MARK: Trim handles

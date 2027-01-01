@@ -33,6 +33,8 @@ fn shared() -> &'static Shared {
         });
         pollster::block_on(Gpu::with_instance(&instance, None)).map(|gpu| {
             harden(&gpu);
+            // Known pipelines build in the background while the project opens and the first frame decodes.
+            let _ = gpu.prewarm();
             (instance, gpu)
         })
     })
@@ -45,14 +47,14 @@ pub fn shared_gpu() -> Option<&'static (wgpu::Instance, Arc<Gpu>)> {
     match shared() {
         Ok(pair) => Some(pair),
         Err(e) => {
-            eprintln!("no GPU: {e}");
+            sq_os::errln!("no GPU: {e}");
             None
         }
     }
 }
 
 /// Free intermediate textures the device keeps are capped by the machine's RAM as well as the adapter class: RAM / 32,
-/// 128 MB to 1 GB (`MemoryBudget`); an integrated GPU's own, lower default stays.
+/// 128 MB to 1 GB (`MemoryBudget`), which is the budget itself on a GPU that shares the RAM (every Apple chip).
 pub(crate) fn limit_pool(gpu: &Gpu) {
     let ram = sq_platform::physical_memory().unwrap_or(16 << 30);
     let budget = sq_playback::engine::memory_budget::MemoryBudget::current(|k| std::env::var(k).ok(), ram);
@@ -166,6 +168,14 @@ struct HdrState {
 
 /// The window's drawing target.
 pub struct Surface {
+    /// `SQ_PRESENT_DUMP`: copies the viewer region of every presented frame (present_dump.rs).
+    dump: Option<crate::present_dump::PresentDump>,
+    /// The dump ticket of the last present, taken by the window loop to label it with the present's sequence number.
+    dump_ticket: Option<usize>,
+    /// The drawable accepts a copy (`COPY_DST`): the UI is kept in a layer and redrawn only where it changed.
+    can_copy: bool,
+    /// Presented UI frames by what they redrew: nothing, some regions, everything (`SQ_RETAIN_LOG`).
+    damage_counts: [u64; 3],
     gpu: Arc<Gpu>,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
@@ -194,10 +204,29 @@ pub struct Surface {
     timing: PresentTiming,
     /// Whether the system presents in Mailbox mode (the newest frame replaces a queued one).
     mailbox: bool,
+    /// `SQ_PRESENT_IMMEDIATE=1` and the system has Immediate: playback presents without display sync (A/B for the drawable stalls
+    /// under load; wgpu-hal Metal maps Immediate to `displaySyncEnabled = false`). The pacer paces the frames then.
+    immediate_playback: bool,
+    /// The drag path is on ([`Surface::set_interactive`]).
+    interactive: bool,
+    /// The timeline plays ([`Surface::set_playing`]).
+    playing: bool,
 }
 
-/// The images the swap chain may queue while the app is not dragging: playback overlaps the CPU and the GPU work of two frames.
-const QUEUED_LATENCY: u32 = 2;
+// A/B switches (all default off; list in plans/fable/q1-ab-switches.md): SQ_PRESENT_IMMEDIATE, SQ_PLAY_LATENCY (here),
+// SQ_PACE_SEQ (main.rs), SQ_LEAD_FRAMES (sq-playback core.rs), SQ_VT_ALLOW_SW (sq-video-hw ffi.rs).
+
+/// Images the playback path queues ahead (wgpu `desired_maximum_frame_latency`; on the Mac the layer gets one drawable more).
+/// 1 on the Mac missed vsyncs (run7: glass interval p95 16.7 ms), so every system queues 2 images while playing.
+/// `SQ_PLAY_LATENCY=<1..3>` overrides it for a comparison run.
+const QUEUED_LATENCY_DEFAULT: u32 = 2;
+
+fn queued_latency() -> u32 {
+    std::env::var("SQ_PLAY_LATENCY")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .map_or(QUEUED_LATENCY_DEFAULT, |n| n.clamp(1, 3))
+}
 
 impl Surface {
     /// Opens the window's surface on the shared device (the G4 setup); a device of its own when that cannot present.
@@ -234,7 +263,7 @@ impl Surface {
             width: size.width.max(1),
             height: size.height.max(1),
             present_mode: wgpu::PresentMode::Fifo,
-            desired_maximum_frame_latency: QUEUED_LATENCY,
+            desired_maximum_frame_latency: queued_latency(),
             alpha_mode: wgpu::CompositeAlphaMode::Auto,
             color_space: wgpu::SurfaceColorSpace::Auto,
             view_formats: vec![],
@@ -243,13 +272,34 @@ impl Surface {
         can_present(&caps.formats, config.format)
             .map_err(|e| StartFailure::new(StartCode::GpuPresent, "checking the window surface", e))?;
         let float_ok = float_surface_supported(&caps);
+        // The retained UI layer is copied into the drawable: the surface must allow it (else every frame is drawn in full).
+        let can_copy = caps.usages.contains(wgpu::TextureUsages::COPY_DST);
+        let mut config = config;
+        if can_copy {
+            config.usage |= wgpu::TextureUsages::COPY_DST;
+        }
+        // `SQ_PRESENT_DUMP` copies the presented picture out (present_dump.rs); off by default, no flag set then.
+        let dump = crate::present_dump::PresentDump::from_env()
+            .filter(|_| caps.usages.contains(wgpu::TextureUsages::COPY_SRC));
+        if dump.is_some() {
+            config.usage |= wgpu::TextureUsages::COPY_SRC;
+        }
         crate::applog::info(&format!("float display surface supported: {float_ok}"));
         configure(&surface, &gpu, &config, SurfaceMode::Sdr8);
         let renderer = WgpuRenderer::new(Arc::clone(&gpu), PixelFormat::Bgra8Unorm)
             .map_err(|e| StartFailure::new(StartCode::GpuShaders, "building the drawing pipelines", e.to_string()))?;
         let mailbox = caps.present_modes.contains(&wgpu::PresentMode::Mailbox);
+        let immediate_playback = std::env::var("SQ_PRESENT_IMMEDIATE").is_ok_and(|v| v == "1")
+            && caps.present_modes.contains(&wgpu::PresentMode::Immediate);
         let mut s = Surface {
+            dump,
+            dump_ticket: None,
+            can_copy,
+            damage_counts: [0; 3],
             mailbox,
+            immediate_playback,
+            interactive: false,
+            playing: false,
             gpu,
             surface,
             config,
@@ -268,9 +318,11 @@ impl Surface {
             timing: PresentTiming::default(),
         };
         if resize_log::on() {
-            eprintln!(
+            sq_os::errln!(
                 "surface: present modes {:?}, using {:?}, frame latency {}",
-                caps.present_modes, s.config.present_mode, s.config.desired_maximum_frame_latency
+                caps.present_modes,
+                s.config.present_mode,
+                s.config.desired_maximum_frame_latency
             );
         }
         s.probe_display(window);
@@ -282,11 +334,27 @@ impl Surface {
     /// queues one image; the playback path is Fifo with two queued images, which keeps the frames on the display's beat.
     /// Returns what the reconfigure cost.
     pub fn set_interactive(&mut self, on: bool) -> std::time::Duration {
+        self.interactive = on;
+        self.apply_present_mode()
+    }
+
+    /// Tells the surface whether the timeline plays. Only matters with `SQ_PRESENT_IMMEDIATE=1`: Immediate while playing,
+    /// Fifo for the idle UI and the drag path (no tearing on a still picture). Returns what the reconfigure cost.
+    pub fn set_playing(&mut self, playing: bool) -> std::time::Duration {
+        if self.playing == playing {
+            return std::time::Duration::ZERO;
+        }
+        self.playing = playing;
+        if self.immediate_playback { self.apply_present_mode() } else { std::time::Duration::ZERO }
+    }
+
+    fn apply_present_mode(&mut self) -> std::time::Duration {
         let began = std::time::Instant::now();
-        let (mode, latency) = match on {
+        let (mode, latency) = match self.interactive {
             true if self.mailbox => (wgpu::PresentMode::Mailbox, 1),
             true => (wgpu::PresentMode::Fifo, 1),
-            false => (wgpu::PresentMode::Fifo, QUEUED_LATENCY),
+            false if self.immediate_playback && self.playing => (wgpu::PresentMode::Immediate, queued_latency()),
+            false => (wgpu::PresentMode::Fifo, queued_latency()),
         };
         if (self.config.present_mode, self.config.desired_maximum_frame_latency) != (mode, latency) {
             self.config.present_mode = mode;
@@ -426,6 +494,16 @@ impl Surface {
         self.occluded
     }
 
+    /// The present dump, when `SQ_PRESENT_DUMP` is set and the surface allows copies out.
+    pub fn dump_mut(&mut self) -> Option<&mut crate::present_dump::PresentDump> {
+        self.dump.as_mut()
+    }
+
+    /// The dump ticket of the last present (once).
+    pub fn take_dump_ticket(&mut self) -> Option<usize> {
+        self.dump_ticket.take()
+    }
+
     /// Where the last `present` spent its time (`SQ_RESIZE_LOG`).
     pub fn timing(&self) -> PresentTiming {
         self.timing
@@ -434,6 +512,7 @@ impl Surface {
     /// Draws `list` and presents it; false when the system was not ready for a frame (the caller draws again soon).
     pub fn present(&mut self, window: &Window, list: &DrawList, atlas: Option<&GlyphAtlas>) -> Result<bool, String> {
         self.follow_mode();
+        let _present_span = sq_os::trace::span("ui", "ui present");
         let began = std::time::Instant::now();
         // The first draws of a cold start can come before the surface is configured: configure it now, so the frame
         // below (or the next one) works instead of failing.
@@ -443,7 +522,10 @@ impl Surface {
         let configured_in = began.elapsed();
         self.ready_at_present = self.configured;
         // wgpu panics (not an error value) when the surface was never configured; a lost configuration skips the frame.
+        let waiting = crate::loop_trace::enter(crate::loop_trace::Phase::Acquire);
         let acquired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.surface.get_current_texture()));
+        drop(waiting);
+        let _drawing = crate::loop_trace::enter(crate::loop_trace::Phase::Draw);
         self.timing = PresentTiming {
             configure: configured_in,
             acquire: began.elapsed() - configured_in,
@@ -474,10 +556,42 @@ impl Surface {
             self.draw_extended(list, atlas, &frame.texture)?;
         } else {
             let target = GpuTexture::from_texture(frame.texture.clone());
-            self.renderer.draw(list, &target, CLEAR, atlas, 1.0).map_err(|e| e.to_string())?;
+            if self.can_copy {
+                let redrawn = self.renderer.draw_retained(list, &target, CLEAR, atlas).map_err(|e| e.to_string())?;
+                let slot = match &redrawn {
+                    sq_draw::damage::Damage::None => 0,
+                    sq_draw::damage::Damage::Regions(_) => 1,
+                    sq_draw::damage::Damage::Full => 2,
+                };
+                self.damage_counts[slot] += 1;
+                let n: u64 = self.damage_counts.iter().sum();
+                if n.is_multiple_of(240) && std::env::var_os("SQ_RETAIN_LOG").is_some() {
+                    sq_os::errln!(
+                        "ui layer frames: none {} regions {} full {}",
+                        self.damage_counts[0],
+                        self.damage_counts[1],
+                        self.damage_counts[2]
+                    );
+                }
+            } else {
+                self.renderer.draw(list, &target, CLEAR, atlas, 1.0).map_err(|e| e.to_string())?;
+            }
         }
         self.timing.draw = drawing.elapsed();
         let presenting = std::time::Instant::now();
+        self.dump_ticket = None;
+        if crate::drive::active() && crate::present_dump::covered(list) {
+            crate::drive::note_cover();
+        }
+        if let Some(dump) = self.dump.as_mut() {
+            // The texture is final here (UI and viewer composed), so the copy is queued before the present.
+            if let Some(q) = sq_draw::hdr_present::VideoQuad::of(list) {
+                if let Some(cover) = crate::present_dump::cover_of(list) {
+                    dump.note_cover(cover);
+                }
+                self.dump_ticket = dump.capture(&self.gpu, &frame.texture, q.rect);
+            }
+        }
         window.pre_present_notify();
         self.gpu.queue().present(frame);
         self.timing.present = presenting.elapsed();
@@ -638,7 +752,9 @@ mod tests {
     fn write_hdr_check_project() {
         use sq_core_model::{Clip, MediaFingerprint, MediaRef, Project, SequenceFormat, Timeline, Track, TrackKind};
         use sq_core_time::{Id, Time, TimeRange};
-        let (Ok(clip), Ok(out)) = (std::env::var("SQ_HDR_CLIP"), std::env::var("SQ_HDR_OUT")) else { return };
+        let (Ok(clip), Ok(out)) = (std::env::var("SQ_HDR_CLIP"), std::env::var("SQ_HDR_OUT")) else {
+            sq_os::skip_test!("not checked: let (Ok(clip), Ok(out)) = (std::env::var(SQ_HDR_CLIP), std::env::var(S");
+        };
         let dir = std::path::PathBuf::from(out);
         std::fs::create_dir_all(&dir).expect("folder");
         let media = Id::from_u128(100);

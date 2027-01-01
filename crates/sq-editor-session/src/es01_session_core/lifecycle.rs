@@ -51,7 +51,7 @@ impl FollowTiming {
     // Swift: EditorSession+FollowSelection.swift:135
     pub fn report(name: &str, since: Duration) {
         let ms = mono_now().saturating_sub(since).as_secs_f64() * 1000.0;
-        eprintln!("SQFOLLOW {name} {ms:.3} ms");
+        sq_os::errln!("SQFOLLOW {name} {ms:.3} ms");
     }
 }
 
@@ -962,9 +962,17 @@ impl EditorSession {
         if !self.is_playing && self.engine.rate().is_paused() {
             return;
         }
-        self.engine.pause();
-        self.is_playing = false;
+        self.pause_engine();
         self.notify(Change::TRANSPORT);
+    }
+
+    /// Pause from the user. The engine stops on the picture in the window, which is some frames before its last report; the
+    /// playhead follows there, so the time display and the next cut are on the frame one sees.
+    fn pause_engine(&mut self) {
+        self.engine.pause();
+        // While `is_playing` still holds: afterwards a report is no longer followed.
+        self.engine_position_changed(self.engine.position());
+        self.is_playing = false;
     }
 
     // Swift: EditorSession.swift:1154
@@ -1053,8 +1061,7 @@ impl EditorSession {
     pub fn play_pause(&mut self) {
         self.end_skim();
         if self.is_playing || !self.engine.rate().is_paused() {
-            self.engine.pause();
-            self.is_playing = false;
+            self.pause_engine();
         } else {
             if self.monitor_duration() <= Time::ZERO {
                 return; // nothing to play: an empty sequence never enters the playing state
@@ -1076,8 +1083,7 @@ impl EditorSession {
         match action {
             ShuttleAction::SetRate(r) => {
                 if r.is_paused() {
-                    self.engine.pause();
-                    self.is_playing = false;
+                    self.pause_engine();
                 } else {
                     if self.monitor_duration() <= Time::ZERO {
                         return; // nothing to play
@@ -1104,8 +1110,7 @@ impl EditorSession {
     pub fn step_frames(&mut self, n: i64) {
         self.end_skim();
         if self.is_playing {
-            self.engine.pause();
-            self.is_playing = false;
+            self.pause_engine();
             self.follow_transport_changed();
             self.notify(Change::TRANSPORT);
         }

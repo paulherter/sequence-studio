@@ -147,6 +147,17 @@ impl Uniforms {
         }
     }
 
+    /// The placement of `o` (`layer_geometry`'s transform fields) on this draw; size, canvas and corners stay.
+    pub fn place_like(&mut self, o: &Uniforms) {
+        self.position = o.position;
+        self.anchor = o.anchor;
+        self.scale = o.scale;
+        self.rot_cos = o.rot_cos;
+        self.rot_sin = o.rot_sin;
+        self.opacity = o.opacity;
+        self.tilt = o.tilt;
+    }
+
     /// Camera distance (px) of a tilted draw, from the draw's own `size` (after any blur or shadow padding), anchor, scale
     /// and canvas, so the depth never reaches the camera plane (`focal(layer_radius + 2)`, as the overlay does).
     pub fn tilt_focal(&self) -> f32 {

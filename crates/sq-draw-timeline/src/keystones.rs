@@ -155,6 +155,7 @@ impl TimelinePanel {
         let mut t = self.timeline.clone();
         if t.replace_clip(c).is_ok() {
             self.timeline = t;
+            self.preview_edited();
         }
         self.keystone_bar = Some(bar);
     }

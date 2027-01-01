@@ -36,11 +36,43 @@ impl MenuKeys {
         })
     }
 
+    /// The cutting keys: bound everywhere, so what keeps them out of a text field is this list and not their scope.
+    pub const CUTTING: [EditorCommand; 22] = {
+        use EditorCommand as C;
+        [
+            C::AddEdit,
+            C::AddEditAllTracks,
+            C::RippleTrimPrevious,
+            C::RippleTrimNext,
+            C::ExtendEdit,
+            C::RollTrimPrevious,
+            C::RollTrimNext,
+            C::TrimPrevious,
+            C::TrimNext,
+            C::RippleDelete,
+            C::ToggleSnapping,
+            C::SelectClipAtPlayhead,
+            C::AudioGain,
+            C::AudioGainDown,
+            C::AudioGainUp,
+            C::AudioGainDown6,
+            C::AudioGainUp6,
+            C::ZoomIn,
+            C::ZoomOut,
+            C::ZoomFit,
+            C::Lift,
+            C::Extract,
+        ]
+    };
+
     /// True when a menu item for `c` must be disabled while the user types: a Command shortcut that only exists in a
     /// panel scope (not global) would otherwise act on timeline clips from inside a text field.
     pub fn blocked_while_typing(c: &EditorCommand, map: &CommandMap) -> bool {
         if Self::text_editing().contains(c) {
             return false;
+        }
+        if Self::CUTTING.contains(c) {
+            return true;
         }
         let own: Vec<_> = map.entries.iter().filter(|e| e.command == *c).collect();
         if own.is_empty() || !own.iter().all(|e| e.scope != CommandScope::Global) {
@@ -57,8 +89,11 @@ mod tests {
     #[test]
     fn panel_scoped_command_shortcuts_are_blocked_while_typing() {
         let map = CommandMap::premiere_default();
-        // Cmd+K in the Timeline is Add Edit and exists in no other scope.
+        // Cmd+K (Add Edit) works in every panel, but never from inside a text field.
         assert!(MenuKeys::blocked_while_typing(&EditorCommand::AddEdit, &map));
+        assert!(MenuKeys::blocked_while_typing(&EditorCommand::AddEditAllTracks, &map));
+        // Cmd+R in the Timeline exists in no other scope.
+        assert!(MenuKeys::blocked_while_typing(&EditorCommand::SpeedDuration, &map));
         // Cut/Copy/Paste keep their meaning in a text field, and Save is global.
         assert!(!MenuKeys::blocked_while_typing(&EditorCommand::Paste, &map));
         assert!(!MenuKeys::blocked_while_typing(&EditorCommand::Save, &map));

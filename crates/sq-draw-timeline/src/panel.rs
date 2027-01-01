@@ -22,7 +22,7 @@ use sq_core_model::{Clip, LabelResolver, SequenceFormat, Timeline, Track, TrackK
 use sq_core_time::{Id, IdSource, Time, TimeRange};
 use sq_draw::ui_cx::DrawCursor;
 use sq_draw::{DrawTheme, InputModifiers, Rect, ZoomScrollBarControl};
-use sq_editor_session::{ToolHold, ToolState};
+use sq_editor_session::{TimelineTool, ToolHold, ToolState};
 use sq_library::library_folder_store::SettingsStore;
 use sq_timeline_ui::{
     ClipMarkerHit, DropPreview, DuckCurveSource, InOutPart, KeystoneBar, KeystoneEdgeDrag, ThumbnailMode,
@@ -30,8 +30,12 @@ use sq_timeline_ui::{
     TransitionDropTarget, TransitionHit, TransitionLayerDropTarget, ZoomAnimation, ZoomFitToggle,
     ZoomMode as ZoomAnimationMode,
 };
+use sq_uikit::command_map::CommandMap;
 use sq_uikit::controls_grid::{CGPoint, CGRect, CGSize};
 use sq_uikit::design_tokens::sq_tokens::spacing;
+use sq_uikit::editor_command::EditorCommand;
+use sq_uikit::key_binding::{Key, KeyModifiers};
+use sq_uikit::panel_id::PanelID;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -203,6 +207,8 @@ pub struct TimelinePanel {
     pub clock: Box<dyn Fn() -> f64>,
     /// Hold-to-temp tool: a tool key held past the threshold returns to the tool from before when it comes up.
     pub(crate) tool_hold: ToolHold,
+    /// The plain keys the panel runs itself, read from the key map ([`TimelinePanel::set_command_map`]).
+    pub(crate) own_keys: BTreeMap<char, OwnKey>,
     pub(crate) fitted: bool,
     /// Whether the tracks were scrolled to the video/audio boundary once for the shown timeline.
     pub(crate) scrolled_to_base: bool,
@@ -315,6 +321,41 @@ fn uptime() -> f64 {
     START.get_or_init(Instant::now).elapsed().as_secs_f64()
 }
 
+/// A plain key the timeline runs itself instead of through the key map: a tool (held, it is a temporary tool) or a zoom.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OwnKey {
+    Tool(TimelineTool),
+    ZoomIn,
+    ZoomOut,
+    ZoomFit,
+}
+
+impl OwnKey {
+    /// The plain keys `map` gives a tool of the timeline or a zoom.
+    fn of(map: &CommandMap) -> BTreeMap<char, OwnKey> {
+        let chars = map.entries.iter().filter_map(|e| match e.binding.key {
+            Key::Char(c) if e.binding.modifiers == KeyModifiers::EMPTY => Some((c, e.binding)),
+            _ => None,
+        });
+        chars
+            .filter_map(|(c, b)| {
+                let own = match map.command_for(&b, Some(PanelID::Timeline))? {
+                    EditorCommand::ZoomIn => OwnKey::ZoomIn,
+                    EditorCommand::ZoomOut => OwnKey::ZoomOut,
+                    EditorCommand::ZoomFit => OwnKey::ZoomFit,
+                    EditorCommand::Tool(t) => OwnKey::Tool(
+                        TimelineTool::ALL
+                            .into_iter()
+                            .find(|own| sq_timeline_ui::ToolStripTools::editor_tool(*own) == Some(t))?,
+                    ),
+                    _ => return None,
+                };
+                Some((c, own))
+            })
+            .collect()
+    }
+}
+
 impl TimelinePanel {
     /// The selected edges with their ripple and link flags (`interaction.edgeSelection`).
     pub fn edge_selection(&self) -> Option<sq_editor_session::EdgeSelection> {
@@ -338,6 +379,11 @@ impl TimelinePanel {
 
     /// Height of the zoom scroll bar.
     pub(crate) const ZOOM_BAR_HEIGHT: f64 = ZoomScrollBarControl::HEIGHT;
+
+    /// The key map the user runs: its tool letters and zoom keys are the panel's.
+    pub fn set_command_map(&mut self, map: &CommandMap) {
+        self.own_keys = OwnKey::of(map);
+    }
 
     /// An empty panel.
     pub fn new(theme: DrawTheme) -> TimelinePanel {
@@ -367,6 +413,7 @@ impl TimelinePanel {
             size: CGSize { width: 0.0, height: 0.0 },
             clock: Box::new(uptime),
             tool_hold: ToolHold::new(),
+            own_keys: OwnKey::of(&CommandMap::premiere_default()),
             fitted: false,
             scrolled_to_base: false,
             zoom_animation: None,
@@ -838,12 +885,10 @@ impl TimelinePanel {
     /// `TimelineView.maxScrollY`: vertical overflow, under one point counts as none.
     pub(crate) fn max_scroll_y(&self) -> f64 {
         let rows = self.rows();
-        let base = match rows.last() {
+        let content = match rows.last() {
             Some(r) => r.max_y() + r.lane_space + self.geometry.scroll_y,
             None => TimelineGeometry::RULER_HEIGHT + self.geometry.caption_height(&self.timeline),
         };
-        let content =
-            base + if self.geometry.reserves_ghost_space { 2.0 * TimelineGeometry::GHOST_ROW_HEIGHT } else { 0.0 };
         let over = content + Self::ZOOM_BAR_HEIGHT - self.size.height;
         if over < 1.0 { 0.0 } else { over }
     }

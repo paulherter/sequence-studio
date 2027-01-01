@@ -88,7 +88,10 @@ fn shortcuts_window_search() {
         ["Redo"]
     );
     assert!(redo("nonsense words").is_empty());
-    assert_eq!(rows.iter().find(|r| r.command == "Add Edit").map(|r| r.scope.as_str()), Some("Timeline"));
+    // The cutting keys work whatever panel has the keyboard; Speed is a key of the Timeline alone.
+    let scope = |q: &str| rows.iter().find(|r| r.command == q).map(|r| r.scope.as_str());
+    assert_eq!(scope("Add Edit"), Some("Everywhere"));
+    assert_eq!(scope("Speed\u{2026}"), Some("Timeline"));
 }
 
 #[test]

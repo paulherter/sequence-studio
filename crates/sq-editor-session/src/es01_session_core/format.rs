@@ -9,6 +9,7 @@ use sq_core_model::{Clip, MediaRef, PixelAspect, Project, SequenceFormat};
 use sq_core_time::Id;
 use sq_uikit::sqmenu_model::SQMenuItem;
 
+use super::conform_graphics::conform_graphics;
 use crate::EditorSession;
 
 impl EditorSession {
@@ -38,10 +39,14 @@ impl EditorSession {
         selected_mode: Option<ConformMode>,
     ) -> bool {
         let Some(tl) = self.active_timeline().filter(|t| t.format != *format) else { return false };
-        let id = tl.id;
+        let (id, old) = (tl.id, tl.format.clone());
         let overrides = self.conform_overrides(selected_mode);
         self.try_perform("Change Format", None, |p| {
-            p.change_format(id, format, mode, &overrides, &Self::conform_text_block)
+            p.change_format(id, format, mode, &overrides, &Self::conform_text_block)?;
+            if let Some(t) = p.timelines.iter_mut().find(|t| t.id == id) {
+                conform_graphics(t, &old);
+            }
+            Ok::<(), sq_core_model::EditError>(())
         })
         .is_ok()
     }
@@ -56,6 +61,7 @@ impl EditorSession {
         name: &str,
     ) -> Option<Id> {
         let id = self.active_timeline_id?;
+        let old = self.active_timeline()?.format.clone();
         let overrides = self.conform_overrides(selected_mode);
         let typed = name.trim();
         let lease = self.lend_ids();
@@ -71,6 +77,9 @@ impl EditorSession {
                 &Self::conform_text_block,
                 &mut *ids,
             )?);
+            if let Some(t) = p.timelines.iter_mut().find(|t| Some(t.id) == new_id) {
+                conform_graphics(t, &old);
+            }
             Ok::<(), sq_core_model::EditError>(())
         });
         self.return_ids(lease);

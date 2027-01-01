@@ -1,8 +1,8 @@
 // Swift: TimelineDrop.swift, TimelinePanel+Drop.swift
-//! Media dragged in from the Project panel: the ghost clips, the ghost "new track" strips, the snap line and the insert
-//! arrow, translated from TimelineView's dragging and `drawDropPreview` with the same `DropPreview`. The host drives it
-//! (its drag source knows the items): `drop_hover` per pointer move, `drop_commit` on release, `drop_exit` when it
-//! leaves.
+//! Media dragged in from the Project panel: the ghost clips, the ghost "new track" strips past the outer tracks, the snap
+//! line and the insert arrow, translated from TimelineView's dragging and `drawDropPreview` with the same `DropPreview`.
+//! The host drives it (its drag source knows the items): `drop_hover` per pointer move, `drop_commit` on release,
+//! `drop_exit` when it leaves.
 
 use crate::action::TimelineAction;
 use crate::geom::RectExt as _;
@@ -15,7 +15,7 @@ use sq_core_time::{Id, Time};
 use sq_draw::Canvas;
 use sq_editor_session::EditorSession;
 use sq_timeline_ui::{
-    DropContext, DropItem, EffectDropRules, TimelineGeometry, TrackRow, TransitionDropTarget,
+    DropContext, DropGhost, DropItem, EffectDropRules, TimelineGeometry, TrackRow, TransitionDropTarget,
     TransitionLayerDropTarget, TransitionLayerLayout, TransitionLayout,
 };
 use sq_uikit::controls_grid::{CGPoint, CGRect};
@@ -117,7 +117,7 @@ pub enum EffectDrop {
 
 impl TimelinePanel {
     /// The pointer (window pixels) over the panel during a drag of `items`; Command = insert. `can_create_tracks` for
-    /// Project-panel media and sequences (they may land on the ghost strips under the last track).
+    /// Project-panel media and sequences (past the outer edge of the tracks they get a new one).
     pub fn drop_hover(
         &mut self,
         items: Vec<DropItem>,
@@ -130,7 +130,6 @@ impl TimelinePanel {
         if !self.drop_preview.is_active() {
             let items = if items.is_empty() { vec![DropItem::new("", Time::seconds(5))] } else { items };
             self.drop_preview.begin(items, can_create_tracks, streams);
-            self.geometry.reserves_ghost_space = can_create_tracks; // two ghost rows under the last track, only during the drag
         }
         let p = self.point(x, y);
         let ctx = DropContext {
@@ -181,8 +180,6 @@ impl TimelinePanel {
             return;
         }
         self.drop_preview.cancel();
-        self.geometry.reserves_ghost_space = false;
-        self.clamp_scroll();
     }
 
     /// An Effects panel drag at window pixels `x, y` (the Mac `trackedUpdate` for `.effect`): a transition shows its box
@@ -205,6 +202,14 @@ impl TimelinePanel {
                         layer_duration,
                     );
                 }
+            } else if ids.first().is_some_and(|id| sq_editor_session::EffectDragPayload::is_adjustment_layer(id)) {
+                layer = TransitionLayerLayout::adjustment_drop_target(
+                    p,
+                    &self.timeline,
+                    &self.geometry,
+                    self.playhead,
+                    layer_duration,
+                );
             } else {
                 clip_target = self.effect_drop_clip(p, ids);
             }
@@ -245,7 +250,16 @@ impl TimelinePanel {
         }
         if let Some(l) = &self.transition_layer_drop_target {
             box_(cv, l.rect);
-            crate::bands::draw_cut_marker(cv, &self.theme, self.geometry.x(l.cut), l.rect.min_y(), l.rect.height, true);
+            if !l.adjustment {
+                crate::bands::draw_cut_marker(
+                    cv,
+                    &self.theme,
+                    self.geometry.x(l.cut),
+                    l.rect.min_y(),
+                    l.rect.height,
+                    true,
+                );
+            }
         }
         if let Some(t) = &self.transition_drop_target {
             for r in std::iter::once(t.rect).chain(t.tail_rect) {
@@ -292,63 +306,21 @@ impl TimelinePanel {
             return;
         }
         let skin: TimelineSkin = self.skin();
-        let ghost_rows = if self.drop_preview.can_create_tracks() {
-            self.geometry.ghost_rows(&self.timeline).to_vec()
-        } else {
-            Vec::new()
-        };
-        let small = f64::from(radius::SMALL);
-        for gr in &ghost_rows {
-            let hot = self.drop_preview.ghost_kind() == Some(gr.kind);
-            let r = CGRect::new(
-                TimelineGeometry::TOOL_COLUMN_WIDTH + 2.0,
-                gr.y + 1.0,
-                (clip.max_x() - TimelineGeometry::TOOL_COLUMN_WIDTH - 4.0).max(0.0),
-                gr.height - 2.0,
-            );
-            cv.fill(r, if hot { skin.accent_tint() } else { skin.fill2() });
-            let edge = if hot { self.theme.accent() } else { self.theme.label3() };
-            cv.stroke_dashed_rounded(r.inset(0.5, 0.5), small, 1.0, 4.0, 3.0, edge);
-            let title = if gr.kind == TrackKind::Video {
-                "Drop here to add a video track"
-            } else {
-                "Drop here to add an audio track"
-            };
-            cv.draw_text(
-                title,
-                CGPoint { x: TimelineGeometry::CONTENT_ORIGIN_X + 8.0, y: r.mid_y() - 6.0 },
-                f64::from(type_size::CAPTION),
-                edge,
-                f64::INFINITY,
-                0,
-            );
-        }
-        for g in self.drop_preview.ghosts() {
+        for g in self.drop_preview.ghosts().iter().filter(|g| !g.on_ghost_row) {
             let (row_y, row_h);
-            if let (true, Some(gr)) = (g.on_ghost_row, ghost_rows.iter().find(|gr| gr.kind == g.kind)) {
-                row_y = gr.y;
-                row_h = gr.height;
-            } else if let Some(row) = rows.iter().find(|r| r.track == g.track) {
+            if let Some(row) = rows.iter().find(|r| r.track == g.track) {
                 row_y = row.y;
                 row_h = row.height;
             } else if let Some(n) = g.new_track_ordinal {
                 let audio: Vec<&TrackRow> = rows.iter().filter(|r| r.kind == TrackKind::Audio).collect(); // an audio track the drop creates: below the last audio row
                 let last = audio.last().copied().or(rows.last());
                 row_h = last.map_or(40.0, |l| l.height);
-                row_y = last.map_or(TimelineGeometry::RULER_HEIGHT, |l| l.max_y())
+                row_y = last.map_or(TimelineGeometry::RULER_HEIGHT, |l| l.bottom())
                     + n.saturating_sub(audio.len()) as f64 * row_h;
             } else {
                 continue;
             }
-            let r = CGRect::new(
-                self.geometry.x(g.range.start),
-                row_y,
-                self.geometry.width(g.range.duration).max(2.0),
-                row_h - 1.0,
-            );
-            let label = if g.kind == TrackKind::Audio { LabelColor::AUDIO_DEFAULT } else { LabelColor::VIDEO_DEFAULT };
-            cv.fill_rounded(r, small, self.theme.clip(label).with_alpha(0.55)); // `clipGhostAlpha`
-            cv.stroke_dashed_rounded(r.inset(0.5, 0.5), small, 1.0, 4.0, 3.0, self.theme.accent());
+            self.draw_drop_ghost(cv, g, row_y, row_h);
         }
         if let Some(t) = self.drop_preview.snap_time() {
             cv.fill(CGRect::new(self.geometry.x(t).round() - 0.5, clip.min_y(), 1.0, clip.height), skin.snap_line());
@@ -362,5 +334,60 @@ impl TimelinePanel {
             let p = |x: f64, y: f64| CGPoint { x, y };
             cv.fill_polygon(&[p(x, cy - 7.0), p(x + 9.0, cy), p(x, cy + 7.0)], self.theme.accent());
         }
+    }
+
+    fn draw_drop_ghost(&self, cv: &mut Canvas, g: &DropGhost, row_y: f64, row_h: f64) {
+        let small = f64::from(radius::SMALL);
+        let r = CGRect::new(
+            self.geometry.x(g.range.start),
+            row_y,
+            self.geometry.width(g.range.duration).max(2.0),
+            row_h - 1.0,
+        );
+        let label = if g.kind == TrackKind::Audio { LabelColor::AUDIO_DEFAULT } else { LabelColor::VIDEO_DEFAULT };
+        cv.fill_rounded(r, small, self.theme.clip(label).with_alpha(0.55)); // `clipGhostAlpha`
+        cv.stroke_dashed_rounded(r.inset(0.5, 0.5), small, 1.0, 4.0, 3.0, self.theme.accent());
+    }
+
+    /// The strips where a drop adds a track, above the first and below the last track. The tracks make no room for them:
+    /// a strip shows in the free space next to them, and without free space only while the pointer is past that edge
+    /// (then over the ruler or the zoom bar, so it is drawn after both).
+    pub(crate) fn draw_new_track_strips(&self, cv: &mut Canvas) {
+        if !(self.drop_preview.is_active() && self.drop_preview.can_create_tracks()) {
+            return;
+        }
+        let skin: TimelineSkin = self.skin();
+        let small = f64::from(radius::SMALL);
+        let left = TimelineGeometry::CONTENT_ORIGIN_X;
+        let area = CGRect::new(left, 0.0, (self.size.width - left).max(0.0), self.size.height);
+        let free_top = TimelineGeometry::RULER_HEIGHT + self.geometry.caption_height(&self.timeline);
+        cv.save_gstate();
+        cv.clip_to(area);
+        for gr in self.geometry.ghost_rows(&self.timeline) {
+            let hot = self.drop_preview.ghost_kind() == Some(gr.kind);
+            let fits = gr.y >= free_top && gr.max_y() <= self.track_area_height();
+            if !self.drop_preview.offers(gr.kind) || !(hot || fits) {
+                continue;
+            }
+            let y = gr.y.min(self.size.height - gr.height).max(0.0);
+            let r = CGRect::new(left + 2.0, y + 1.0, (area.width - 4.0).max(0.0), gr.height - 2.0);
+            if !fits {
+                cv.fill(r, self.theme.timeline()); // the ruler or zoom bar does not shine through
+            }
+            cv.fill(r, if hot { skin.accent_tint() } else { skin.fill2() });
+            let edge = if hot { self.theme.accent() } else { self.theme.label3() };
+            cv.stroke_dashed_rounded(r.inset(0.5, 0.5), small, 1.0, 4.0, 3.0, edge);
+            let title = if gr.kind == TrackKind::Video {
+                "Drop here to add a video track"
+            } else {
+                "Drop here to add an audio track"
+            };
+            let at = CGPoint { x: left + 8.0, y: r.mid_y() - 6.0 };
+            cv.draw_text(title, at, f64::from(type_size::CAPTION), edge, f64::INFINITY, 0);
+            for g in self.drop_preview.ghosts().iter().filter(|g| g.on_ghost_row && g.kind == gr.kind) {
+                self.draw_drop_ghost(cv, g, y, gr.height);
+            }
+        }
+        cv.restore_gstate();
     }
 }

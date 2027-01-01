@@ -54,6 +54,9 @@ pub fn route_project(
             ProjectListEvent::OpenVariant(id, variant) => session.open_sequence_tab_variant(id, variant),
             ProjectListEvent::Flash(line) => status.push(line),
             ProjectListEvent::Host(ProjectMenuAction::ImportMedia, _) => flows.push(ShellFlow::ImportAnything),
+            ProjectListEvent::Host(ProjectMenuAction::NewAdjustmentLayer, _) => {
+                flows.push(ShellFlow::Project(ShellAction::NewAdjustmentLayer));
+            }
             ProjectListEvent::Host(ProjectMenuAction::Find, _) => flows.push(ShellFlow::Tool(ShellTool::Find)),
             // The panel menu's "Custom Ratio…" (`customSelectionPixelAspect`); "New Color Matte…" opens the dialog in the root.
             event @ ProjectListEvent::Host(ProjectMenuAction::NewColorMatte, _) => deferred.push(event),
@@ -131,7 +134,11 @@ pub struct ProjectHost {
 impl ProjectHost {
     /// A host over an empty project; the first `sync` loads the session's. Posters come from FFmpeg on two workers.
     pub fn new() -> ProjectHost {
-        ProjectHost::with_services(Arc::new(FfmpegPosters), Arc::new(WorkerPool::threads(2)), Box::new(SystemPlatform))
+        ProjectHost::with_services(
+            Arc::new(FfmpegPosters),
+            Arc::new(crate::project_services::poster_pool(2)),
+            Box::new(SystemPlatform),
+        )
     }
 
     /// Like [`ProjectHost::new`] with the poster source, the pool that runs it and the file manager given (tests).
@@ -146,7 +153,11 @@ impl ProjectHost {
         view.shows_title = false; // the dock's tab strip names the panel
         ProjectHost {
             view,
-            model: ProjectPanelModel::new(project, ProjectPanelDeps::headless()),
+            // The pool also checks now and then whether the media files are still there.
+            model: ProjectPanelModel::new(
+                project,
+                ProjectPanelDeps { pool: Arc::clone(&pool), ..ProjectPanelDeps::headless() },
+            ),
             ids,
             shown: None,
             deferred: Vec::new(),
@@ -219,8 +230,9 @@ impl ProjectHost {
         }
     }
 
-    /// Runs `wake` when a poster decode finishes, so the window redraws without waiting for input.
+    /// Runs `wake` when a poster decode or a check of the media files finishes, so the window redraws without waiting for input.
     pub fn set_wake(&mut self, wake: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        self.model.set_wake(Arc::clone(&wake));
         self.posters.set_wake(wake);
     }
 
@@ -435,6 +447,7 @@ impl AppHost for ProjectHost {
             self.shown = Some(version);
             self.model.set_project(session.project().clone());
         }
+        self.model.take_offline_look();
         self.pump_posters();
     }
 

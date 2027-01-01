@@ -137,7 +137,8 @@ mod tests {
             assert_eq!(MediaManagement::disposition(inside, &project(mode), url, &d), Disposition::Link);
         }
         let at = |m| MediaManagement::disposition(outside, &project(m), url, &d);
-        assert_eq!(at(None), Disposition::Ask, "the app default asks");
+        assert_eq!(at(None), Disposition::Link, "the app default uses the file where it lies");
+        assert_eq!(at(Some(OutsideMediaMode::Ask)), Disposition::Ask);
         assert_eq!(at(Some(OutsideMediaMode::Copy)), Disposition::Apply(ImportMode::Copy));
         assert_eq!(at(Some(OutsideMediaMode::Move)), Disposition::Apply(ImportMode::Move));
         assert_eq!(at(Some(OutsideMediaMode::Leave)), Disposition::Link);
@@ -165,7 +166,7 @@ mod tests {
     /// FINAL-LIN-5 row 1: the question must come only where its answer can be done, whatever the layout or setting.
     #[test]
     fn a_question_or_an_applied_copy_needs_a_project_folder() {
-        let d = MediaPolicyDefaults::default();
+        let d = MediaPolicyDefaults { outside: OutsideMediaMode::Ask, ..MediaPolicyDefaults::default() };
         let layouts = [
             ("/tmp/sqmp-rules/Film/Film.sqproj", true),
             ("/tmp/sqmp-rules/Film/Untitled Project.sqproj", false), // a `Files` folder beside it changes nothing

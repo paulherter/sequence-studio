@@ -19,8 +19,8 @@ use sq_uikit::sqdialog_model::{SQDialogResponse, SQDialogRole};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-/// The key of the answer Return takes the next time (Swift `sq.mediaPlacement.lastChoice`).
-const LAST_CHOICE_KEY: &str = "sq.mediaPlacement.lastChoice";
+/// Esc on the question: no button (they are 0 to 2). It leaves the files and remembers nothing.
+const ESCAPED: SQDialogResponse = SQDialogResponse(3);
 
 /// The three answers of the question.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,18 +32,6 @@ enum Choice {
 
 impl Choice {
     const ALL: [Choice; 3] = [Choice::Copy, Choice::Move, Choice::Leave];
-
-    fn raw(self) -> &'static str {
-        match self {
-            Choice::Copy => "copy",
-            Choice::Move => "move",
-            Choice::Leave => "leave",
-        }
-    }
-
-    fn from_raw(raw: &str) -> Option<Choice> {
-        Self::ALL.into_iter().find(|c| c.raw() == raw)
-    }
 
     fn mode(self) -> sq_core_model::OutsideMediaMode {
         match self {
@@ -118,7 +106,8 @@ fn copy_jobs(jobs: Vec<Job>, imported: PathBuf, library: PathBuf) -> Vec<Outcome
 
 impl ShellHost {
     /// The one import: probes `urls` into the bin, then applies the Outside files setting. `generated` marks a file the
-    /// app made itself (a voiceover): it is copied without asking whenever it lies outside the project folder.
+    /// app made itself (a voiceover): it is copied without asking whenever it lies outside the project folder, whatever
+    /// the setting says, because the folder it was recorded into is the app's and not one the user keeps.
     pub async fn import_media<R: ShellRoot + ?Sized>(h: UiRef<R>, urls: Vec<PathBuf>, generated: bool) {
         ProjectPanelModel::import_files(h.clone(), urls).await;
         if let Some(plan) = Self::plan_outside(h.clone(), generated).await {
@@ -138,9 +127,6 @@ impl ShellHost {
                 // The project changed while the question was up: it keeps its files where they are.
                 if p.session.project().id != plan.project_id {
                     return;
-                }
-                if choice != Choice::Leave || always {
-                    p.shell.defaults.set_string(LAST_CHOICE_KEY, choice.raw());
                 }
                 if always {
                     Self::change_media_policy(p.session, move |policy| policy.outside = Some(choice.mode()));
@@ -186,18 +172,21 @@ impl ShellHost {
                 }
                 continue; // a Library item never asks
             }
+            if generated && let Some(folder) = MediaManagement::project_folder(Some(&url)) {
+                if !MediaManagement::is_inside(&path, &folder) {
+                    plan.jobs.push(Job { id: f.id, source: f.url, library: false });
+                }
+                continue;
+            }
             match MediaManagement::disposition(&path, project, Some(&url), &defaults) {
                 Disposition::Link => {}
                 Disposition::Stay => stayed += usize::from(!generated),
-                Disposition::Ask if generated => plan.jobs.push(Job { id: f.id, source: f.url, library: false }),
                 Disposition::Ask => ask.push(f),
                 Disposition::Apply(mode) => {
-                    if !generated || mode != ImportMode::Leave {
-                        if mode == ImportMode::Move && !generated {
-                            plan.moves.insert(f.id);
-                        }
-                        plan.jobs.push(Job { id: f.id, source: f.url, library: false });
+                    if mode == ImportMode::Move && !generated {
+                        plan.moves.insert(f.id);
                     }
+                    plan.jobs.push(Job { id: f.id, source: f.url, library: false });
                 }
             }
         }
@@ -213,13 +202,9 @@ impl ShellHost {
     }
 
     /// The question (Swift `MediaPlacementPrompt`): Copy, Move or Leave, and whether the project remembers the answer.
-    /// Esc or closing leaves the files where they are.
+    /// Esc or closing leaves the files where they are, and so does Return: gigabytes are copied only on a click. The box is
+    /// ticked, so a project made when every import asked (its file says "ask") asks once and not at every file.
     async fn ask_outside<R: ShellRoot + ?Sized>(h: &UiRef<R>, count: usize) -> (Choice, bool) {
-        let last = h
-            .with(|r| r.shell_parts().shell.defaults.string(LAST_CHOICE_KEY))
-            .flatten()
-            .and_then(|s| Choice::from_raw(&s))
-            .unwrap_or(Choice::Copy);
         let title = if count == 1 {
             SQL10n::string("This file is outside the project folder")
         } else {
@@ -234,7 +219,7 @@ impl ShellHost {
         d.form = Some(Box::new(ShellForm::new(vec![Row::check(
             "always",
             &SQL10n::string("Always do this in this project"),
-            false,
+            true,
         )])));
         for choice in Choice::ALL {
             let name = match choice {
@@ -242,10 +227,10 @@ impl ShellHost {
                 Choice::Move => "Move into project",
                 Choice::Leave => "Leave where it is",
             };
-            let role = if choice == last { SQDialogRole::Default } else { SQDialogRole::Normal };
+            let role = if choice == Choice::Leave { SQDialogRole::Default } else { SQDialogRole::Normal };
             d.add_button(&SQL10n::string(name), role, false);
         }
-        d.escape_response = Some(SQDialogResponse::THIRD);
+        d.escape_response = Some(ESCAPED);
         let answer = Self::ask(h, d).await;
         let always = h
             .with(|r| r.shell_parts().shell.take_answered_form().and_then(|f| f.bool("always")))
@@ -256,7 +241,7 @@ impl ShellHost {
             Some(SQDialogResponse::SECOND) => Choice::Move,
             _ => Choice::Leave,
         };
-        (choice, always && answer.is_some())
+        (choice, always && answer.is_some_and(|a| a != ESCAPED))
     }
 
     /// Copies the files of `plan` on a worker, then points the clips at the verified copies (no undo step). A failed

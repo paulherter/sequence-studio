@@ -81,7 +81,7 @@ pub trait TimelineEditsExt {
     ) -> Result<Time, EditError>;
 }
 
-fn require_unlocked(tl: &Timeline, group: &[Member]) -> Result<(), EditError> {
+pub(crate) fn require_unlocked(tl: &Timeline, group: &[Member]) -> Result<(), EditError> {
     if group.iter().any(|m| tl.tracks[m.track].is_locked) {
         return Err(EditError::TrackLocked);
     }
@@ -89,7 +89,7 @@ fn require_unlocked(tl: &Timeline, group: &[Member]) -> Result<(), EditError> {
 }
 
 /// Accepts `work` when every track is consistent and applies the Fast Cut main-track invariant.
-fn commit(mut work: CowVec<Track>) -> Result<CowVec<Track>, EditError> {
+pub(crate) fn commit(mut work: CowVec<Track>) -> Result<CowVec<Track>, EditError> {
     if !work.iter().all(Track::is_consistent) {
         return Err(EditError::Collision);
     }

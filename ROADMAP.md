@@ -4,11 +4,11 @@ Sequence Studio is an open-source video editor for Mac, Windows and Linux, writt
 This page lists everything that is still planned, small things included, in one table sorted by priority.
 It has no dates and no version numbers: we ship when it works, and 1.0 comes only when the app is really finished.
 
-Last reviewed: 2026-11-29
+Last reviewed: 2027-01-01
 
 ## How to read the table
 
-Items are sorted by priority, then by rank inside a priority. Finished items sit at the end of their priority group.
+Items are sorted by priority, then by rank inside a priority. Finished items leave the list.
 The priorities are:
 
 1. Smooth playback and reliability, including that everything the app offers really works, local crash reports with a pre-filled GitHub form, and Stable and Nightly channels.
@@ -60,15 +60,12 @@ preview is meant only for very weak machines. The app collects no telemetry.
 | SQ-018 | 1 | Playback | Memory stays flat with hundreds of large photos or deeply nested sequences; heavy cases give a clear message, never a black frame. | not started |
 | SQ-019 | 1 | Playback | Opening a project and jumping to an exact frame in 4K footage feel instant. | not started |
 | SQ-020 | 1 | Export | Export is faster than real time for 4K H.264 on Mac and PC, with scaling on the GPU and B-frames on the Mac. | not started |
-| SQ-021 | 1 | Export | The caption files (SRT, VTT, ITT) and cover image that the export dialog offers are actually written. | not started |
-| SQ-022 | 1 | Export | Export writes to a temporary file first, so a failed or cancelled export never destroys the old file. | not started |
 | SQ-023 | 1 | Export | Exported files look the same in QuickTime, VLC and web browsers, with correct color tags. | not started |
 | SQ-024 | 1 | Export | HEVC export warns honestly when no HEVC encoder is available instead of quietly using something worse. | not started |
 | SQ-025 | 1 | Export | The export dialog can render from the original or from proxies for fast draft exports. | not started |
 | SQ-026 | 1 | Text & Captions | The WebVTT writer keeps '-->' inside caption text, and the reader keeps cues whose identifier is 'STYLE'. | not started |
 | SQ-027 | 1 | Editing | Razor cuts made through the edit API round to whole frames or return a clear error. | not started |
 | SQ-028 | 1 | Editing | Switches such as snapping, linked selection and track targets no longer count as undo steps. | not started |
-| SQ-029 | 1 | Editing | Typing letters into number, timecode and text fields never triggers shortcuts. | not started |
 | SQ-030 | 1 | Editing | Keys that do nothing and greyed-out commands say why, for example which locked track blocks a ripple. | not started |
 | SQ-031 | 1 | Reliability | Every command that answers 'not available on this computer yet' on Windows and Linux either works or is greyed out with a reason. | not started |
 | SQ-032 | 1 | Reliability | Settings and menu items that have no effect are connected or removed, including 'check for updates on start'. | not started |
@@ -85,7 +82,6 @@ preview is meant only for very weak machines. The app collects no telemetry.
 | SQ-043 | 1 | Reliability | Effects look the same in preview at reduced resolution as in the final export. | not started |
 | SQ-044 | 1 | Reliability | A broken LUT file shows an error instead of being ignored. | not started |
 | SQ-045 | 1 | Reliability | Before each release a short release-candidate period fixes only things that got worse. | not started |
-| SQ-046 | 1 | Platform | Stable and Nightly release channels, switchable in the settings; Nightly warns you to back up your projects. | not started |
 | SQ-047 | 1 | Platform | Stabilization (Gyroflow), auto reframe, HDR display and export, and hardware encoding behave on Windows and Linux like on the Mac, and are verified there. | not started |
 | SQ-048 | 1 | Platform | Windows and Linux get a complete set of default shortcuts, checked in a real window. | not started |
 | SQ-049 | 1 | Platform | Scrolling and zooming with a trackpad feel equally good on Mac, Windows and Linux. | not started |
@@ -96,12 +92,8 @@ preview is meant only for very weak machines. The app collects no telemetry.
 | SQ-202 | 1 | Platform | On Linux (KDE Plasma) the installer and update window shows no gray veil outside its rounded corners. | not started |
 | SQ-221 | 1 | Playback | Playing the same range a second time is 100 % smooth with no late frames, on every project. | in progress |
 | SQ-222 | 1 | Playback | Playback on Windows is measured on a real PC with hardware video decoding, so it is as smooth as on Mac. | not started |
-| SQ-205 | 1 | Playback | Real phone footage (the Oppo Enco Buds and Oppo Reno 16F TikTok projects) plays butter-smooth in the Edit page at full quality: no dropped frames and even frame pacing, so it feels like normal footage. On Mac, 99 % or more of the frames now arrive on time. | done |
-| SQ-216 | 1 | Playback | 4K camera and phone footage plays more smoothly on Mac, Linux and Windows: fewer dropped frames and even frame pacing, and playing the same range a second time is smooth too. | done |
-| SQ-217 | 1 | Playback | Releasing a long scrub no longer hangs, and the still frame is sharp right away. | done |
-| SQ-218 | 1 | Playback | Title animations no longer stutter when they play a second time. | done |
-| SQ-219 | 1 | Platform | The Magic Mask models are included in the Linux package again. | done |
-| SQ-220 | 1 | Reliability | On smaller machines the app lowers the preview quality automatically when memory runs short instead of running out of memory; a Full quality you set yourself is kept. | done |
+| SQ-223 | 1 | Playback | Playback never skips a few frames at a cut, also in long projects. | in progress |
+| SQ-224 | 1 | Playback | Two stabilized 360-degree clips on top of each other always show the current picture while playing. | not started |
 | SQ-055 | 2 | Transcription | The speech model is chosen from measurements on real clips on Mac, Windows and Linux, not from guesses. | not started |
 | SQ-056 | 2 | Transcription | Transcription uses the GPU on Mac and PC, and a faster, more accurate model than the small default. | not started |
 | SQ-057 | 2 | Transcription | Word times are accurate to about one frame, with voice activity detection. | not started |
@@ -117,6 +109,7 @@ preview is meant only for very weak machines. The app collects no telemetry.
 | SQ-067 | 2 | Text & Captions | Safe zones for TikTok, Reels and Shorts keep captions out of the platform's buttons. | not started |
 | SQ-068 | 2 | Text & Captions | Arabic, Hebrew, Hindi, Thai and other complex scripts display correctly in titles and captions, including text input. | not started |
 | SQ-069 | 2 | Text & Captions | Captions keep their exact frame positions when you ripple, trim or close gaps. | not started |
+| SQ-225 | 2 | Text & Captions | Captions stay easy to read on a bright picture with every built-in style. | not started |
 | SQ-070 | 2 | Text & Captions | Add Title starts with empty text, the length setting works, and the look row shows a preview. | not started |
 | SQ-071 | 2 | Text & Captions | A smaller set of redesigned caption animations replaces the current large list. | not started |
 | SQ-072 | 2 | Text & Captions | You can type, drag and resize text and captions in the monitor, and edit their keyframes in the Graphics panel. | not started |
@@ -150,9 +143,9 @@ preview is meant only for very weak machines. The app collects no telemetry.
 | SQ-102 | 4 | Masks & Tracking | Stabilization results are cached so a second run starts at once, and long analysis runs use bounded memory and cancel within seconds. | not started |
 | SQ-103 | 4 | Masks & Tracking | Stabilize from the Clip menu can queue several clips at once. | not started |
 | SQ-104 | 4 | Masks & Tracking | Stabilization says whether it worked, for example 'Partly stabilized'. | not started |
+| SQ-226 | 4 | Masks & Tracking | Stabilize leaves a still tripod shot still, and zooms in no more than the movement needs. | not started |
 | SQ-105 | 4 | Masks & Tracking | Green-screen keying keeps colored edges such as red hair or flames free of green. | not started |
 | SQ-210 | 5 | Editing | Each sequence can be its own timeline panel: drag it anywhere, dock two timelines stacked, and drag clips from one into the other. An empty timeline panel stays open. | in progress |
-| SQ-211 | 5 | Editing | Adjustment layers: a clip whose effects apply to everything below it, for example one zoom over B-roll and text together. | in progress |
 | SQ-212 | 5 | Editing | Transitions as their own layer, for example a zoom in/out preset laid over a cut. | not started |
 | SQ-213 | 5 | Library & Packs | Templates for titles and graphics with their animation: save them in library folders, drag them in, then change text and emoji. | in progress |
 | SQ-109 | 5 | Import | The Premiere project import report lists, per clip, what was skipped and is saved with the project. | not started |
@@ -170,16 +163,17 @@ preview is meant only for very weak machines. The app collects no telemetry.
 | SQ-121 | 5 | Editing | In a format variant, text stays inside the picture, each clip can use fill, fit or blur, and the list shows which clips differ. | not started |
 | SQ-122 | 5 | Editing | Transform and crop handles, mask tools and zoom keys work directly in the monitor. | not started |
 | SQ-123 | 5 | Editing | Speed ramps are easy to find: the speed band appears by itself and presets sit in one row. | not started |
-| SQ-124 | 5 | Editing | You can leave a nested group or Combine again with one command. | in progress |
 | SQ-125 | 5 | Editing | A four-point edit asks before silently cutting clips, and Append to the end of the timeline has its own shortcut. | not started |
 | SQ-126 | 5 | Editing | Hidden tool variants such as Ripple, Roll and Slide are easy to discover in the toolbar. | not started |
+| SQ-227 | 5 | Editing | A click anywhere on a transition picks it, also when it is short or the timeline is zoomed out. | in progress |
 | SQ-127 | 5 | Export | Export offers Fit, Fill and Stretch, and warns when the picture shape changes. | not started |
 | SQ-128 | 5 | Library & Packs | One library view for presets, looks, LUTs, transitions and titles, with the built-in items as one pack. | not started |
 | SQ-129 | 5 | Library & Packs | Packs can be switched off, removed cleanly and show their icon and license. | not started |
 | SQ-130 | 5 | Library & Packs | One save dialog stores a preset or only its motion. | not started |
 | SQ-131 | 5 | Library & Packs | Importing .cube, .mogrt (more completely) and .prfpset files works from one place, and .lottie files can be read. | not started |
-| SQ-132 | 5 | Library & Packs | Presets and effects are found by search words for all effects and transitions, for example 'camera shake' finds Shake. | not started |
+| SQ-132 | 5 | Library & Packs | Presets are found by other search words too, as effects and transitions already are. | not started |
 | SQ-133 | 5 | Library & Packs | Zoom presets are easy to reach and Dynamic Zoom takes two clicks. | not started |
+| SQ-228 | 5 | Library & Packs | Motion presets can be dragged onto a clip, and a place that does not take one says so. | in progress |
 | SQ-134 | 5 | Library & Packs | Transitions sit in family folders, and one can be set as default for the shortcut. | not started |
 | SQ-135 | 5 | Effects | New position, scale and rotation keyframes use smooth easing by default. | not started |
 | SQ-136 | 5 | Effects | Look effects that show nothing when applied get a visible start value. | not started |
@@ -188,6 +182,7 @@ preview is meant only for very weak machines. The app collects no telemetry.
 | SQ-139 | 5 | Color | A before/after strip and the scopes are available on the Edit page. | not started |
 | SQ-140 | 5 | Audio | Clean Voice has a menu entry and one undo step, and loudness is measured after it. | not started |
 | SQ-141 | 5 | Audio | A safety limiter at the final output prevents peaks above -1 dBTP, and ducking timing is tuned by listening tests. | not started |
+| SQ-229 | 5 | Audio | Music can be faded in and out with handles at the normal track height. | in progress |
 | SQ-142 | 5 | Audio | One loudness target per sequence replaces the targets in five places. | not started |
 | SQ-143 | 5 | Audio | Compressor, limiter and EQ show their effect with level meters and curves. | not started |
 | SQ-144 | 5 | Audio | Text-to-speech reads prices, times and dates naturally on every system. | not started |
@@ -198,7 +193,6 @@ preview is meant only for very weak machines. The app collects no telemetry.
 | SQ-154 | 6 | Platform | Linux uses hardware decoding where the driver offers it. | not started |
 | SQ-155 | 6 | Platform | Frames are timed against real display timestamps. | not started |
 | SQ-156 | 6 | Platform | The Windows installer is code-signed, so SmartScreen shows no warning. | not started |
-| SQ-157 | 6 | Platform | The app updates itself, following your chosen channel. | not started |
 | SQ-158 | 6 | Platform | Release builds for all systems are made in the cloud, so a release does not depend on one machine. | not started |
 | SQ-159 | 6 | Platform | A render cache for very heavy sections, with timeline stripes showing what is ready, and cache size and 'Delete Cache' in settings. | not started |
 | SQ-160 | 6 | Platform | Display color management on Windows and Linux (Windows color management, Wayland color management). | not started |
@@ -254,10 +248,12 @@ preview is meant only for very weak machines. The app collects no telemetry.
   readers (VoiceOver, Narrator), audio sync with external devices.
 - **Voiceover from Text on Linux** needs `espeak-ng` from your package manager.
 - **Premiere import** covers a subset of effects and project features. The import report lists what was skipped.
-- **Caption files and cover image on export.** The export dialog offers them, but this build ends with "Caption sidecars
-  are not available in this build".
-- **Updates are manual.** Download the new installer, AppImage or disk image; Help > Check for Updates tells you when
-  one is out.
+- **Magic Mask** may have no visible effect on the picture in this version.
+- **Stabilize** with the Standard method can make a still tripod shot sway. Use it on moving shots only, or use Gyroflow.
+- **Transitions** that look short in the timeline are hard to pick: click near their left or right end, or zoom in.
+- **Motion presets** cannot be dragged onto a clip yet. Select the clip and double-click the preset.
+- **The app does not look for updates by itself.** Help > Check for Updates tells you when one is out. From 0.3.0 on it
+  also installs the update; in 0.2.1 and older you download the new version and install it yourself.
 
 ## Not planned
 

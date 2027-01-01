@@ -1,38 +1,39 @@
 {
-  "version": "0.1.2",
-  "date": "2026-11-12",
+  "version": "0.3.0",
+  "date": "2027-01-01",
   "tests": [
-    { "icon": "maximize", "name": "Floating panel windows", "what": "Drag a panel tab out of the window", "try": "panel:project" },
-    { "icon": "pencil", "name": "Create tool shapes", "what": "Drag in the monitor, or Sequence › New Shape", "try": "tool:draw" }
+    { "icon": "pencil", "name": "Captions for upright videos", "what": "Captions panel: Transcribe, then Create Captions", "try": "panel:text" },
+    { "icon": "sparkles", "name": "New motion presets", "what": "Library › Presets: Tail Zoom, Head Zoom", "try": "panel:library" }
   ],
   "changes": [
     {
       "icon": "sparkles",
       "title": "New",
       "items": [
-        "Panels can float in their own window.",
-        "Create tool: shapes and strokes straight in the monitor.",
-        "Import LUTs fills the LUT library on the Color page.",
-        "Stabilize and Find Scene Changes work on every system."
+        "Updates install from inside the app.",
+        "Motion presets Tail Zoom, Head Zoom, Overlay Pop and Talk Pulse.",
+        "Color emoji work in titles and captions.",
+        "Motion blur works on nested sequences and graphics."
       ]
     },
     {
       "icon": "arrowUpRight",
       "title": "Improved",
       "items": [
-        "Library previews show waveforms, transparency and rotation.",
-        "Fonts from packs work in text right away.",
-        "Motion presets mark built-ins you changed.",
-        "Scaled 8-bit exports look cleaner (linear-light scaling)."
+        "Playback, scrubbing and the start after Play are smoother.",
+        "Clicks and drags answer faster in long projects.",
+        "Add Title opens one text that you can type in right away.",
+        "Captions in upright videos are shorter and break where the sentence allows it.",
+        "Imported files are used where they lie, without a question."
       ]
     },
     {
       "icon": "check",
       "title": "Fixed",
       "items": [
-        "Clicking a Graphic's text in the monitor picks the text layer.",
-        "Pasted images in an unsaved project are kept safe.",
-        "The app could hang when closing during a background task."
+        "Export writes the caption file and the cover image.",
+        "A canceled or failed export keeps the old file.",
+        "After a crash at most the last action is missing."
       ]
     }
   ]

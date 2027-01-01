@@ -735,11 +735,15 @@ mod tests {
     fn duplicate_copies_values_and_names_the_copy() {
         let mut m = pro();
         let id = m.selected_step();
-        let Some(id) = id else { return };
+        let Some(id) = id else {
+            sq_os::skip_test!("not checked: let Some(id) = id");
+        };
         m.set_step(id, StepParam::Contrast, 1.5);
         m.duplicate_step(id);
         let copy = m.selected_step();
-        let Some(copy) = copy else { return };
+        let Some(copy) = copy else {
+            sq_os::skip_test!("not checked: let Some(copy) = copy");
+        };
         assert_ne!(copy, id);
         assert_eq!(m.step_value(copy, StepParam::Contrast), 1.5);
         assert!(m.step(copy).is_some_and(|s| s.label.ends_with(" copy")));
@@ -748,7 +752,9 @@ mod tests {
     #[test]
     fn step_params_clamp_and_the_primaries_write_every_channel() {
         let mut m = pro();
-        let Some(id) = m.selected_step() else { return };
+        let Some(id) = m.selected_step() else {
+            return;
+        }; // skip-ok: unreachable, asserted by the fixture just before
         m.set_step(id, StepParam::Gain, 9.0);
         assert_eq!(m.step_value(id, StepParam::Gain), 4.0);
         m.set_step(id, StepParam::Lift, 0.25);
@@ -760,9 +766,13 @@ mod tests {
     #[test]
     fn selection_extends_and_shrinks() {
         let mut m = pro();
-        let Some(a) = m.selected_step() else { return };
+        let Some(a) = m.selected_step() else {
+            return;
+        }; // skip-ok: unreachable, asserted by the fixture just before
         m.add_step_at_end(StepKind::Serial);
-        let Some(b) = m.selected_step() else { return };
+        let Some(b) = m.selected_step() else {
+            return;
+        }; // skip-ok: unreachable, asserted by the fixture just before
         m.select_step(a, true);
         assert_eq!(m.selected_steps, BTreeSet::from([a, b]));
         assert_eq!(m.command_steps().len(), 2);
@@ -776,7 +786,9 @@ mod tests {
     #[test]
     fn toggle_turns_all_off_then_on() {
         let mut m = pro();
-        let Some(a) = m.selected_step() else { return };
+        let Some(a) = m.selected_step() else {
+            return;
+        }; // skip-ok: unreachable, asserted by the fixture just before
         m.toggle_selected_steps();
         assert!(m.step(a).is_some_and(|s| !s.enabled));
         m.toggle_selected_steps();
@@ -803,7 +815,9 @@ mod tests {
     #[test]
     fn load_graph_keeps_a_selection_that_still_exists() {
         let mut m = pro();
-        let Some(g) = m.graph().cloned() else { return };
+        let Some(g) = m.graph().cloned() else {
+            sq_os::skip_test!("not checked: let Some(g) = m.graph().cloned()");
+        };
         let keep = m.selected_step();
         m.load_graph(Some(&g));
         assert_eq!(m.selected_step(), keep);

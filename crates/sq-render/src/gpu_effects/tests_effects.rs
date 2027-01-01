@@ -222,7 +222,9 @@ fn every_style_filter_matches_its_reference() -> R {
 
 #[test]
 fn blur_matches_the_cpu_blur_with_and_without_repeated_edges() -> R {
-    let Some(gpu) = gpu() else { return Ok(()) };
+    let Some(gpu) = gpu() else {
+        sq_os::skip_test_ok!("no GPU adapter");
+    };
     let img = video_image(40, 24, |x, y| {
         if x < 20 {
             (230, 100, 40)
@@ -267,7 +269,9 @@ fn shadow_case(opacity: f64, shadow_only: bool) -> Result<Option<(Image, Image)>
 
 #[test]
 fn drop_shadow_falls_beside_the_picture_and_keeps_it() -> R {
-    let Some((_, out)) = shadow_case(0.5, false)? else { return Ok(()) };
+    let Some((_, out)) = shadow_case(0.5, false)? else {
+        sq_os::skip_test_ok!("not checked: let Some((_, out)) = shadow_case(0.5, false)?");
+    };
     let at = |x: usize, y: usize| out.px[y * 64 + x];
     assert!((at(32, 32).x - 1.0).abs() < 0.01 && (at(32, 32).w - 1.0).abs() < 0.01, "picture intact: {:?}", at(32, 32));
     // Shadow: black at half opacity 8 px to the right of the square (x 32...47), alpha 0.5 deep inside, none far away.
@@ -279,7 +283,9 @@ fn drop_shadow_falls_beside_the_picture_and_keeps_it() -> R {
 
 #[test]
 fn shadow_only_drops_the_picture() -> R {
-    let Some((_, out)) = shadow_case(1.0, true)? else { return Ok(()) };
+    let Some((_, out)) = shadow_case(1.0, true)? else {
+        sq_os::skip_test_ok!("not checked: let Some((_, out)) = shadow_case(1.0, true)?");
+    };
     let at = |x: usize, y: usize| out.px[y * 64 + x];
     assert!(at(26, 32).w < 0.01, "picture hidden where no shadow falls: {:?}", at(26, 32));
     assert!(at(43, 32).w > 0.95);
@@ -302,7 +308,7 @@ fn outline_has_the_requested_width_on_each_side() -> R {
         render(&ImageFilter::Outline { width: 6.0, color: [1.0, 0.0, 0.0], softness: 0.0, position }, &img, &frame, 1.0)
     };
     let (Some(outside), Some(inside)) = (run(OutlinePosition::Outside)?, run(OutlinePosition::Inside)?) else {
-        return Ok(());
+        sq_os::skip_test_ok!("not checked: let (Some(outside), Some(inside)) = (run(OutlinePosition::Outside)?, r");
     };
     let row = 48;
     let edge = (96.0f32 / 6.0 + 47.5) as usize; // first column right of the disc's edge, about 63.5
@@ -323,7 +329,9 @@ fn long_shadow_runs_along_its_angle_for_its_length() -> R {
     });
     // 90 degrees = to the right (clockwise from up), 40 px long, black, opaque, no fade.
     let f = ImageFilter::LongShadow { angle: 90.0, length: 40.0, color: [0.0; 3], fade: 0.0, opacity: 1.0 };
-    let Some(out) = render(&f, &img, &whole(&img), 1.0)? else { return Ok(()) };
+    let Some(out) = render(&f, &img, &whole(&img), 1.0)? else {
+        sq_os::skip_test_ok!("not checked: let Some(out) = render(&f, &img, &whole(&img), 1.0)?");
+    };
     let alpha = |x: usize| out.px[32 * 128 + x].w;
     assert!(alpha(15) > 0.99, "picture stays");
     assert!(alpha(40) > 0.9 && alpha(58) > 0.9, "shadow between: {} {}", alpha(40), alpha(58));

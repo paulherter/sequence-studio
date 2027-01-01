@@ -81,6 +81,14 @@ const DEEP_420: Kind = Kind {
     encode: &["-c:v", "ffv1", "-pix_fmt", "yuv420p10le", "-color_range", "tv"],
 };
 
+/// 10-bit 4:2:2 limited range (a camera's XAVC / ProRes pixel layout, software decoded).
+const DEEP_422: Kind = Kind {
+    name: "deep-422",
+    ext: "mkv",
+    size: (640, 360),
+    encode: &["-c:v", "ffv1", "-pix_fmt", "yuv422p10le", "-color_range", "tv"],
+};
+
 /// H.264 High 4:2:2 10-bit with the full range flag and no colour tags (a Sony XAVC clip like the user's C2177): on the Mac
 /// VideoToolbox decodes it, on other systems FFmpeg.
 const XAVC: Kind = Kind {
@@ -199,11 +207,11 @@ fn compare(a: &[u8], b: &[u8]) -> (f64, f64, f64) {
 /// opener gets the GPU like the app's, so the platform decoder (VideoToolbox on the Mac) reads the clip.
 fn mismatch(kind: &Kind, with_proxy: bool, hardware: bool) -> Option<(f64, f64, f64, bool)> {
     let Some(tool) = ffmpeg_tool() else {
-        eprintln!("skipped: no ffmpeg command or no linked FFmpeg shim");
+        sq_os::errln!("skipped: no ffmpeg command or no linked FFmpeg shim");
         return None;
     };
     let Ok(gpu) = sq_gpu::gpu::Gpu::new() else {
-        eprintln!("skipped: no GPU adapter");
+        sq_os::errln!("skipped: no GPU adapter");
         return None;
     };
     let dir = std::env::temp_dir().join(format!(
@@ -230,10 +238,10 @@ fn mismatch(kind: &Kind, with_proxy: bool, hardware: bool) -> Option<(f64, f64, 
                 .iter()
                 .map(|x| format!("x{x} {} vs {}", at(&scrubbed, *x), at(&paused, *x)))
                 .collect();
-            eprintln!("  row {row} (scrub vs paused): {}", points.join(" | "));
+            sq_os::errln!("  row {row} (scrub vs paused): {}", points.join(" | "));
         }
     }
-    eprintln!(
+    sq_os::errln!(
         "scrub vs paused {} proxy={with_proxy} hardware={hardware}: mean diff {diff:.2}, mean sample scrub {a:.1} paused {b:.1}",
         kind.name
     );
@@ -343,8 +351,7 @@ fn picture(
 #[test]
 fn every_download_route_hands_out_the_same_codes() {
     let Some(tool) = ffmpeg_tool() else {
-        eprintln!("skipped: no ffmpeg command or no linked FFmpeg shim");
-        return;
+        sq_os::skip_test!("skipped: no ffmpeg command or no linked FFmpeg shim");
     };
     for kind in [&LIMITED, &FULL, &FLAGGED, &DEEP_420] {
         let dir = std::env::temp_dir().join(format!("sq-download-routes-{}-{}", std::process::id(), kind.name));
@@ -389,6 +396,67 @@ fn every_download_route_hands_out_the_same_codes() {
     }
 }
 
+/// A deep 4:2:2 clip keeps its chroma height on the playing route (P210: the GPU samples it, no CPU merge to 4:2:0): the
+/// luma plane equals the paused (swscale) picture exactly, the chroma plane holds full-height rows, and a reduced download
+/// is the 2 x 2 box of the full one.
+#[test]
+fn a_deep_422_frame_keeps_its_chroma_height_on_the_playing_route() {
+    use sq_frame::sqframe::SQFramePixelFormat::{P010, P210};
+    let Some(tool) = ffmpeg_tool() else {
+        sq_os::skip_test!("skipped: no ffmpeg command or no linked FFmpeg shim");
+    };
+    let dir = std::env::temp_dir().join(format!("sq-422-routes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp folder");
+    let clip = make_clip(&tool, &dir, &DEEP_422).expect("a test clip");
+    let opened = DefaultOpener::new(None).open(&clip, Id::from_u128(1)).expect("open the clip");
+    let (paused_format, pixels, paused) = picture(&opened, 1, false);
+    let (format, _, full) = picture(&opened, 1, true);
+    assert_eq!(paused_format, P010);
+    assert_eq!(format, P210);
+    let (w, h) = (DEEP_422.size.0 as usize, DEEP_422.size.1 as usize);
+    assert_eq!(full.len(), w * h * 4, "luma plus full-height chroma, 16 bit");
+    assert_eq!(full[..pixels * 2], paused[..pixels * 2], "luma codes are the paused picture's");
+    // Reduced pictures (Half, Quarter) merge the chroma rows to P010: 3 bytes a pixel, a third less than P210 per picture
+    // and per frame-cache entry (the 2026-11-29 RAM bisect of 73f9203ff). Luma is the 2 x 2 (4 x 4) box of the full one, and
+    // chroma the box of the full chroma over the same picture area: reducing differs from Full only by chroma subsampling.
+    let word = |b: &[u8], i: usize| i32::from(u16::from_le_bytes([b[2 * i], b[2 * i + 1]]));
+    for d in [2usize, 4] {
+        let (reduced_format, reduced_pixels, reduced) = picture(&opened, d as u32, true);
+        assert_eq!(reduced_format, P010, "divisor {d}: reduced pictures are P010, not P210");
+        assert_eq!(reduced.len(), reduced_pixels * 3, "divisor {d}: luma plus quarter-size chroma, 16 bit");
+        let (rw, rh) = (w / d, h / d);
+        let chroma = rw * rh * 2; // byte offset of the chroma plane
+        for (x, y) in [(0, 0), (10, 7), (rw - 1, rh - 1), (rw / 3, rh / 2)] {
+            let mut luma = 0;
+            for dy in 0..d {
+                for dx in 0..d {
+                    luma += word(&full, (d * y + dy) * w + d * x + dx) >> 6;
+                }
+            }
+            let area = (d * d) as i32;
+            assert_eq!(word(&reduced, y * rw + x) >> 6, (luma + area / 2) / area, "divisor {d}: luma box at {x},{y}");
+        }
+        // Chroma sample (cx, cy) of the reduced picture covers 2d luma columns and 2d luma rows of the full one.
+        let full_chroma = w * h * 2;
+        for (cx, cy) in [(0usize, 0usize), (3, 2), (rw / 2 - 1, rh / 2 - 1)] {
+            for (plane, name) in [(0usize, "Cb"), (1, "Cr")] {
+                let mut sum = 0;
+                for dy in 0..2 * d {
+                    for dx in 0..d {
+                        let i = (2 * d * cy + dy) * (w / 2) + d * cx + dx;
+                        sum += word(&full[full_chroma..], 2 * i + plane) >> 6;
+                    }
+                }
+                let area = (2 * d * d) as i32;
+                let got = word(&reduced[chroma..], 2 * (cy * (rw / 2) + cx) + plane) >> 6;
+                assert_eq!(got, (sum + area / 2) / area, "divisor {d}: {name} box at {cx},{cy}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The opener-level rule behind the pixel tests (needs no GPU): a proxy file cannot say full range, so it is read the way its
 /// original is.
 #[test]
@@ -396,8 +464,7 @@ fn a_proxy_is_read_with_the_range_of_its_original() {
     use sq_frame::sqframe::SQFramePixelFormat::{Nv12, Nv12FullRange, P010, P010FullRange};
     use sq_media::media_opener::MonitorUse;
     let Some(tool) = ffmpeg_tool() else {
-        eprintln!("skipped: no ffmpeg command or no linked FFmpeg shim");
-        return;
+        sq_os::skip_test!("skipped: no ffmpeg command or no linked FFmpeg shim");
     };
     for (kind, full) in [(&LIMITED, false), (&FLAGGED, true), (&FULL, true)] {
         let dir = std::env::temp_dir().join(format!("sq-proxy-range-{}-{}", std::process::id(), kind.name));
@@ -415,5 +482,26 @@ fn a_proxy_is_read_with_the_range_of_its_original() {
         let expected = if full { [Nv12FullRange, P010FullRange] } else { [Nv12, P010] };
         assert!(expected.contains(&format), "{}: the proxy's pictures are labeled {format:?}", kind.name);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Not a check: with `SQ_DUMP_CLIP=<file> SQ_DUMP_FRAMES=<i,j,..> SQ_DUMP_OUT=<folder>` it writes the playing route's pictures
+/// (Full size, as the compositor receives them) of a real clip as `<frame>.<w>x<h>.p210` for the sq-render comparison test.
+#[test]
+fn dump_playing_pictures_of_a_clip() {
+    let (Ok(clip), Ok(frames), Ok(out)) =
+        (std::env::var("SQ_DUMP_CLIP"), std::env::var("SQ_DUMP_FRAMES"), std::env::var("SQ_DUMP_OUT"))
+    else {
+        return; // skip-ok: opt-in tool, not a check
+    };
+    let opened = DefaultOpener::new(None).open(std::path::Path::new(&clip), Id::from_u128(1)).expect("open the clip");
+    for i in frames.split(',').filter_map(|v| v.trim().parse::<usize>().ok()) {
+        let f = sq_playback::engine::media_source::block_on(opened.decoder.decode(i..=i)).expect("decode");
+        let frame = f.into_iter().next().expect("one frame");
+        let stats = sq_playback::engine::stats::PlayStats::default();
+        let p = sq_playback::engine::media_source::picture_of(frame, 1, true, &stats).expect("a picture");
+        let cpu = p.frame.storage_as::<sq_render::program::CpuPlanes>().expect("cpu planes");
+        let name = format!("{out}/{i}.{}x{}.{:?}", p.frame.width, p.frame.height, p.frame.pixel_format);
+        std::fs::write(name, &cpu.bytes[..]).expect("write");
     }
 }

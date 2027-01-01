@@ -137,7 +137,6 @@ impl World {
             ("controls selection", format!("{:?}", root.inspector.controls().model.selection())),
             ("edge selection", format!("{:?}", root.timeline.inner().panel.edge_selection())),
             ("tool", format!("{:?}", root.timeline.inner().panel.tool_state().tool)),
-            ("trim mode", format!("{}", root.shell.shell().trim.is_active())),
             ("safe margins", format!("{}", root.monitor.panel.model.safe_margins())),
             ("overlays hidden", format!("{}", root.monitor.panel.model.overlays_hidden())),
             ("focused panel", format!("{:?}", root.dock.focused())),
@@ -294,6 +293,9 @@ enum Expect {
     /// The Mac's system menu bar runs this key equivalent itself (the shared row becomes an NSMenu key equivalent in
     /// sq-platform-mac); the app's key handler never sees the key, so nothing may take it here.
     RunByTheMacSystemMenu,
+    /// Windows closes the window on this key itself (Alt+F4, WM_CLOSE), so the app must not take it as well. Only on
+    /// Windows, or a Mac playing it: Linux shows Ctrl+Q there, which the shell takes like any other key.
+    RunByWindows,
     /// The command needs the app's export queue, which the test root has none (the same limit as `UNAVAILABLE` in
     /// dead_commands_tests.rs): the shell reports it as not run.
     NeedsTheAppsExportQueue,
@@ -332,8 +334,8 @@ const ALLOWED: &[Allowed] = &[
         ids: &[
             "View > Playback > Step and Keyframes > Step Back 1 Frame",
             "View > Playback > Step and Keyframes > Step Forward 1 Frame",
-            "View > Playback > Step and Keyframes > Step Back 10 Frames",
-            "View > Playback > Step and Keyframes > Step Forward 10 Frames",
+            "View > Playback > Step and Keyframes > Step Back 5 Frames",
+            "View > Playback > Step and Keyframes > Step Forward 5 Frames",
         ],
         focus: Some(PanelID::Library),
         expect: Expect::TakenByThePanel,
@@ -351,6 +353,12 @@ const ALLOWED: &[Allowed] = &[
         reason: "the Mac system menu bar owns these key equivalents (Quit and Hide are the OS's, Save Checkpoint is menu-only text)",
     },
     Allowed {
+        ids: &["File > Exit"],
+        focus: None,
+        expect: Expect::RunByWindows,
+        reason: "Alt+F4 is the system's own key on Windows",
+    },
+    Allowed {
         ids: &["File > Export…", "File > Quick Export"],
         focus: None,
         expect: Expect::NeedsTheAppsExportQueue,
@@ -358,9 +366,13 @@ const ALLOWED: &[Allowed] = &[
     },
 ];
 
-fn allowed(focus: PanelID, id: &str) -> Option<&'static Allowed> {
+fn allowed(platform: Platform, focus: PanelID, id: &str) -> Option<&'static Allowed> {
     // The ids are the row titles without the key; the shown text follows the system, so compare the title part.
-    ALLOWED.iter().find(|a| a.focus.is_none_or(|f| f == focus) && a.ids.contains(&id))
+    ALLOWED.iter().find(|a| {
+        a.focus.is_none_or(|f| f == focus)
+            && a.ids.contains(&id)
+            && (!matches!(a.expect, Expect::RunByWindows) || platform == Platform::Windows)
+    })
 }
 
 /// Rows no fixture enables yet, each with the state it needs. The audit of the Timeline focus must list exactly these:
@@ -575,7 +587,7 @@ fn audit_main_menu(style: Style, focus: PanelID) -> Report {
             done.insert(id.clone());
             let mut by_key = World::new(style, fixture, focus);
             let taken = by_key.press(key, mods);
-            if let Some(a) = allowed(focus, &id) {
+            if let Some(a) = allowed(platform, focus, &id) {
                 report.allowed.insert(id.clone());
                 if let Some(why) = check_allowed(a.expect, &mut by_key, &row, taken) {
                     report.failures.push(format!("{id} ({}): {why} [allowed: {}]", row.shortcut, a.reason));
@@ -610,7 +622,10 @@ fn audit_main_menu(style: Style, focus: PanelID) -> Report {
 /// The check of one allowed difference; `Some(why)` when it does not hold.
 fn check_allowed(expect: Expect, by_key: &mut World, row: &Row, taken: bool) -> Option<String> {
     match expect {
-        Expect::NeedsTheAppsExportQueue | Expect::RunByTheMacSystemMenu => {
+        Expect::RunByWindows if row.shortcut != "Alt+F4" => {
+            Some(format!("{} is not the system's key, so the app has to take it", row.shortcut))
+        }
+        Expect::NeedsTheAppsExportQueue | Expect::RunByTheMacSystemMenu | Expect::RunByWindows => {
             taken.then(|| "the key ran here: drop the allowance".to_string())
         }
         Expect::TakenByThePanel => (!taken).then(|| "nobody took the key".to_string()),
@@ -631,7 +646,7 @@ fn check_allowed(expect: Expect, by_key: &mut World, row: &Row, taken: bool) -> 
 }
 
 fn assert_clean(label: &str, focus: PanelID, r: &Report, main_menu: bool) {
-    eprintln!(
+    sq_os::errln!(
         "{label} {focus:?}: shown {}, ran same {}, allowed {}, not in this focus {}, never enabled {}, FAILED {}",
         r.shown.len(),
         r.ran.len(),
@@ -640,7 +655,7 @@ fn assert_clean(label: &str, focus: PanelID, r: &Report, main_menu: bool) {
         r.never_enabled.len(),
         r.failures.len()
     );
-    eprintln!("never enabled: {:?}", r.never_enabled);
+    sq_os::errln!("never enabled: {:?}", r.never_enabled);
     if main_menu && focus == PanelID::Timeline && std::env::var("SQ_SHOWN_KEYS_ONLY").is_err() {
         let expected: BTreeSet<String> =
             UNCOVERED.iter().map(|(id, _)| id.to_string()).filter(|id| r.shown.contains(id)).collect();

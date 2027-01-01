@@ -135,10 +135,9 @@ pub(crate) fn atomic_write(
     let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = dir.join(format!(".{:08X}-{n:08X}.tmp", std::process::id()));
     let mut out = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-    out.write_all(data)?;
-    out.sync_all()?; // contents on disk before the rename can make them visible
+    let written = out.write_all(data).and_then(|()| out.sync_all()); // on disk before the rename makes it visible
     drop(out);
-    let replaced = before_rename.map_or(Ok(()), |f| f()).and_then(|()| fs::rename(&tmp, file));
+    let replaced = written.and_then(|()| before_rename.map_or(Ok(()), |f| f())).and_then(|()| fs::rename(&tmp, file));
     if let Err(e) = replaced {
         let _ = fs::remove_file(&tmp);
         return Err(e.into());
@@ -246,7 +245,7 @@ impl ProjectFile<'_> {
         if !file.exists() {
             return Err(ProjectFileError::Missing);
         }
-        let data = fs::read(file).map_err(|_| ProjectFileError::Corrupt)?;
+        let data = fs::read(file)?; // no permission or a drive that is gone is not a damaged file
         self.decode(&data, migrations)
     }
 

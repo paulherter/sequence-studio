@@ -11,7 +11,7 @@ use sq_core_model::ClipEdge;
 use sq_core_model::ThreePointMode;
 use sq_core_model::{Clip, Timeline};
 use sq_core_time::Time;
-use sq_editor_session::{EditorSession, PlaceOptions, TrackToggle, TransitionTimingChange};
+use sq_editor_session::{EditorSession, GraphicLayerSelection, PlaceOptions, TrackToggle, TransitionTimingChange};
 use sq_timeline_ui::KeystoneBar;
 use std::collections::BTreeSet;
 
@@ -96,9 +96,6 @@ pub fn apply(
         TimelineAction::OpenNestedSequence(id) => s.enter_nested_sequence(id),
         // The editors belong to other panels: the host opens them (a status line when it has none yet).
         TimelineAction::EditTransition(id) => return host.request(&TimelineEditorRequest::EditTransitionDuration(id)),
-        TimelineAction::OpenTrimMode { point, pointer_before } => {
-            return host.request(&TimelineEditorRequest::TrimMode { point, pointer_before });
-        }
         // The Mac selects the clip (and stops playback) before it opens the monitor's text editing or the Graphics panel.
         TimelineAction::EditTextClip(id) => {
             s.stop_playback();
@@ -108,6 +105,9 @@ pub fn apply(
         TimelineAction::EditToneClip(id) => {
             s.select(BTreeSet::from([id]), BTreeSet::new());
             return host.request(&TimelineEditorRequest::ToneClip(id));
+        }
+        TimelineAction::EditGraphicText { clip, item } => {
+            return host.request(&TimelineEditorRequest::GraphicText { clip, item });
         }
         TimelineAction::OpenGraphicLayers(id) => {
             s.stop_playback();
@@ -210,12 +210,14 @@ pub fn apply(
             }
         }
         TimelineAction::SelectItems { clip, items } => {
-            if s.single_selected_clip().map(|c| c.id) != Some(clip) {
+            // The clip first: a clip change drops the text selection of another Graphic.
+            if !items.is_empty() && s.single_selected_clip().map(|c| c.id) != Some(clip) {
                 s.select(BTreeSet::from([clip]), BTreeSet::new());
             }
-            if let Some(hook) = &mut host.item_selection {
-                hook(clip, &items);
-            }
+            s.set_graphic_layer_selection((!items.is_empty()).then(|| GraphicLayerSelection::new(clip, items)));
+        }
+        TimelineAction::DeleteItems { clip, items } => {
+            s.delete_graphics_layers(clip, &items);
         }
         TimelineAction::MakeGraphic(id) => {
             s.select(BTreeSet::from([id]), BTreeSet::new());
@@ -231,12 +233,11 @@ pub fn apply(
                 return s.last_error().map(str::to_string);
             };
             s.select(BTreeSet::from([landed.clip]), BTreeSet::new());
+            let items: BTreeSet<_> = landed.layers.iter().copied().collect();
             if let Some(p) = panel.as_mut() {
-                p.set_item_selection(Some(landed.clip), landed.layers.iter().copied().collect());
+                p.set_item_selection(Some(landed.clip), items.clone());
             }
-            if let Some(hook) = &mut host.item_selection {
-                hook(landed.clip, &landed.layers.iter().copied().collect());
-            }
+            s.set_graphic_layer_selection(Some(GraphicLayerSelection::new(landed.clip, items)));
         }
         TimelineAction::SetAttachPoint { clip, time } => {
             return s.set_attach_point_at(clip, time).then(|| "Attach point set.".to_string());

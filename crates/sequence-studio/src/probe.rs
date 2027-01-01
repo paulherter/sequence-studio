@@ -65,6 +65,7 @@ impl FfmpegProbe {
     }
 
     pub(crate) fn media_info(path: &Path) -> Result<MediaInfo, ImportError> {
+        let _span = sq_os::trace::span_args("open", "media probe", || format!("file={}", path.display()));
         if still_image::is_still(path) {
             return Self::still_info(path);
         }
@@ -350,7 +351,7 @@ mod tests {
     #[test]
     fn a_still_image_imports_with_the_default_length_and_no_sound() {
         let Some(path) = fixture("pic.png", &["-f", "lavfi", "-i", "testsrc=d=1:s=64x48:r=1", "-frames:v", "1"]) else {
-            return;
+            sq_os::skip_test!("not checked: let Some(path) = fixture(pic.png, &[-f, lavfi, -i, testsrc=d=1:s=64x48");
         };
         let m = FfmpegProbe::default().probe_in(&path, &path.with_extension("strips")).map_err(|e| format!("{e:?}"));
         let _ = std::fs::remove_dir_all(path.parent().unwrap_or(&path));
@@ -364,7 +365,7 @@ mod tests {
     fn a_video_import_records_color_space_and_the_probe_flags() {
         let Some(path) = fixture("tagged.mp4", &["-f", "lavfi", "-i", "testsrc=d=1:s=64x64:r=25", "-c:v", "mpeg4"])
         else {
-            return;
+            sq_os::skip_test!("not checked: let Some(path) = fixture(tagged.mp4, &[-f, lavfi, -i, testsrc=d=1:s=64");
         };
         let m = FfmpegProbe::default().probe_in(&path, &path.with_extension("strips")).map_err(|e| format!("{e:?}"));
         let _ = std::fs::remove_dir_all(path.parent().unwrap_or(&path));
@@ -396,7 +397,7 @@ mod tests {
                 "-shortest",
             ],
         ) else {
-            return;
+            sq_os::skip_test!("not checked: ) else");
         };
         let m = FfmpegProbe::default().probe_in(&path, &path.with_extension("strips")).map_err(|e| format!("{e:?}"));
         let _ = std::fs::remove_dir_all(path.parent().unwrap_or(&path));
@@ -412,7 +413,9 @@ mod tests {
 
     #[test]
     fn animated_gif_imports_as_a_strip_under_its_own_name() {
-        let Some(path) = fixture("anim.gif", &["-f", "lavfi", "-i", "testsrc=d=1:s=64x48:r=5"]) else { return };
+        let Some(path) = fixture("anim.gif", &["-f", "lavfi", "-i", "testsrc=d=1:s=64x48:r=5"]) else {
+            sq_os::skip_test!("not checked: let Some(path) = fixture(anim.gif, &[-f, lavfi, -i, testsrc=d=1:s=64x4");
+        };
         let cache = path.with_file_name("cache");
         let m = FfmpegProbe::default().probe_in(&path, &cache);
         let _ = std::fs::remove_file(&path);
@@ -427,7 +430,7 @@ mod tests {
     fn numbered_stills_import_as_one_named_clip() {
         let Some(first) = fixture("fx_0001.png", &["-f", "lavfi", "-i", "color=c=red:s=32x24", "-frames:v", "1"])
         else {
-            return;
+            sq_os::skip_test!("not checked: let Some(first) = fixture(fx_0001.png, &[-f, lavfi, -i, color=c=red:s=");
         };
         let dir = first.parent().map(Path::to_path_buf).unwrap_or_default();
         let mut frames = vec![first];
@@ -457,7 +460,7 @@ mod tests {
     fn video_without_sound_has_no_audio_track() {
         let Some(path) = fixture("mute.mp4", &["-f", "lavfi", "-i", "testsrc=d=1:s=64x64:r=25", "-c:v", "mpeg4"])
         else {
-            return;
+            sq_os::skip_test!("not checked: let Some(path) = fixture(mute.mp4, &[-f, lavfi, -i, testsrc=d=1:s=64x6");
         };
         let m = FfmpegProbe::default().probe_in(&path, &path.with_extension("strips"));
         let _ = std::fs::remove_dir_all(path.parent().unwrap_or(&path));
@@ -467,7 +470,7 @@ mod tests {
     #[test]
     fn sound_only_file_takes_its_length_from_the_container() {
         let Some(path) = fixture("tone.wav", &["-f", "lavfi", "-i", "sine=d=2:r=22050", "-ac", "1"]) else {
-            return;
+            sq_os::skip_test!("not checked: let Some(path) = fixture(tone.wav, &[-f, lavfi, -i, sine=d=2:r=22050,");
         };
         let m = FfmpegProbe::default().probe_in(&path, &path.with_extension("strips"));
         let _ = std::fs::remove_dir_all(path.parent().unwrap_or(&path));
@@ -504,7 +507,7 @@ mod tests {
                 "pcm_s16le",
             ],
         ) else {
-            return;
+            sq_os::skip_test!("not checked: ) else");
         };
         let m = FfmpegProbe::default()
             .probe_in(&path, &path.with_extension("strips"))

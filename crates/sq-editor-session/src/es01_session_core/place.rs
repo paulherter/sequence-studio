@@ -46,6 +46,9 @@ pub struct PlaceOptions {
     pub backtimed: bool,
     /// Source patch targets (`source_patch`) instead of the drop rule.
     pub patched: bool,
+    /// The part of every placed media item to use instead of its Mark In / Mark Out (the edit API's `sourceIn` /
+    /// `sourceOut`); `None` = the marks of the item.
+    pub source: Option<(Option<Time>, Option<Time>)>,
 }
 
 impl Default for PlaceOptions {
@@ -60,6 +63,7 @@ impl Default for PlaceOptions {
             place_on_top: false,
             backtimed: false,
             patched: false,
+            source: None,
         }
     }
 }
@@ -156,7 +160,12 @@ impl EditorSession {
             }
         }
         let requested = options.at.unwrap_or(self.playhead);
-        let marks = self.project().source_marks.clone();
+        let mut marks = self.project().source_marks.clone();
+        if let Some((mark_in, mark_out)) = options.source {
+            for r in &refs {
+                marks.insert(r.id, SourceMarks { mark_in, mark_out, ..SourceMarks::default() });
+            }
+        }
         let patch = (options.patched && options.video_track.is_none() && options.new_track.is_none())
             .then(|| self.source_patch());
         let existing: BTreeSet<Id> = t.tracks.iter().flat_map(|tr| tr.clips().iter().map(|c| c.id)).collect();
@@ -249,8 +258,14 @@ impl EditorSession {
                 let m = if still { SourceMarks::default() } else { usable_marks(&marks, r.id) };
                 let plan = Timeline::source_edit_plan(&m, total, None, None, at, tl.frame_duration(), still)
                     .ok_or(EditError::EmptyClip)?;
-                let source =
-                    if still { TimeRange::new(Time::ZERO, total.snapped(tl.frame_duration())) } else { plan.source };
+                // A still has no media length: its default is `total`; the edit API's `sourceOut` / `duration` sets its
+                // length (the marks of a still stay ignored, as in the UI).
+                let still_length =
+                    options.source.and_then(|(_, out)| out).unwrap_or(total).snapped(tl.frame_duration());
+                if still && still_length <= Time::ZERO {
+                    return Err(EditError::EmptyClip);
+                }
+                let source = if still { TimeRange::new(Time::ZERO, still_length) } else { plan.source };
                 let has_video = r.info.as_ref().is_none_or(|i| i.video.is_some()) && streams.includes_video();
                 let has_audio = r.info.as_ref().is_some_and(|i| i.audio.is_some()) && streams.includes_audio();
                 let mut targets: Vec<Id> = Vec::new();
@@ -260,7 +275,11 @@ impl EditorSession {
                         .source_patch_targets(p, has_video, has_audio, true, true, &mut ensure)
                         .ok_or(EditError::ClipNotFound)?;
                 } else {
-                    let d = tl.drop_targets(video_track, has_video, has_audio);
+                    let d = if options.mode == ThreePointMode::Overwrite {
+                        tl.drop_targets_in(video_track, has_video, has_audio, TimeRange::new(at, source.duration))
+                    } else {
+                        tl.drop_targets(video_track, has_video, has_audio)
+                    };
                     if let Some(v) = d.video {
                         targets.push(v);
                     }
@@ -336,21 +355,7 @@ impl EditorSession {
             return None;
         }
         let clips: Vec<Id> = self.selection.iter().copied().collect();
-        let trimmed = name.trim();
-        // Fast Cut: the attached clips inside the span go into the nest too; Normal: `nest`.
-        let mut seq = None;
-        let lease = self.lend_ids();
-        let ids = &mut lease.source();
-        let result = self.try_perform("Combine", None, |p| {
-            seq = Some(p.magnetic_nest(&clips, id, (!trimmed.is_empty()).then_some(trimmed), &mut *ids)?);
-            Ok::<(), EditError>(())
-        });
-        self.return_ids(lease);
-        if let Err(e) = result {
-            self.set_error(Self::message_for(&e));
-            return None;
-        }
-        let seq = seq?;
+        let seq = self.nest_clips(id, &clips, name)?;
         if let Some(t) = self.active_timeline() {
             let nested: BTreeSet<Id> = t
                 .tracks
@@ -362,6 +367,26 @@ impl EditorSession {
             self.set_selection(nested, BTreeSet::new());
         }
         Some(seq)
+    }
+
+    /// Nest (Combine) of `clips` of `timeline` into a new sequence, one undo step "Combine"; the selection is left alone.
+    /// The one path of the Combine command and the edit API's `combine`. Failure sets the error line.
+    pub fn nest_clips(&mut self, timeline: Id, clips: &[Id], name: &str) -> Option<Id> {
+        let trimmed = name.trim();
+        // Fast Cut: the attached clips inside the span go into the nest too; Normal: `nest`.
+        let mut seq = None;
+        let lease = self.lend_ids();
+        let ids = &mut lease.source();
+        let result = self.try_perform("Combine", None, |p| {
+            seq = Some(p.magnetic_nest(clips, timeline, (!trimmed.is_empty()).then_some(trimmed), &mut *ids)?);
+            Ok::<(), EditError>(())
+        });
+        self.return_ids(lease);
+        if let Err(e) = result {
+            self.set_error(Self::message_for(&e));
+            return None;
+        }
+        seq
     }
 
     /// Group of the selected clips.
@@ -459,13 +484,60 @@ impl EditorSession {
         name: &str,
         timeline: Id,
         clips: &[Clip],
-        mut restore: impl FnMut(
+        restore: impl FnMut(
             &mut sq_core_model::Project,
             Id,
             Id,
             &mut dyn sq_core_time::IdSource,
         ) -> Result<Vec<Id>, EditError>,
     ) -> bool {
+        match self.restore_content(name, timeline, clips, restore) {
+            Some(restored) => {
+                self.set_selection(restored.into_iter().collect(), BTreeSet::new());
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Unnest of the nested-sequence clips among `clips` of `timeline` (the edit API's `uncombine`), one undo step
+    /// "Unnest"; the selection is left alone. Returns the ids of the restored clips; failure sets the error line.
+    pub fn unnest_clips(&mut self, timeline: Id, clips: &[Id]) -> Option<Vec<Id>> {
+        let nested: Vec<Clip> = self
+            .project()
+            .timeline(timeline)
+            .map(|t| {
+                t.tracks
+                    .iter()
+                    .flat_map(|tr| tr.clips().iter())
+                    .filter(|c| {
+                        clips.contains(&c.id)
+                            && c.angle.is_none()
+                            && c.sequence.and_then(|s| self.project().timeline(s)).is_some_and(|s| !s.is_group())
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        if nested.is_empty() {
+            self.set_error(Self::message_for(&EditError::NotNested));
+            return None;
+        }
+        self.restore_content("Unnest", timeline, &nested, |p, clip, tl, ids| p.unnest(clip, tl, ids))
+    }
+
+    fn restore_content(
+        &mut self,
+        name: &str,
+        timeline: Id,
+        clips: &[Clip],
+        mut restore: impl FnMut(
+            &mut sq_core_model::Project,
+            Id,
+            Id,
+            &mut dyn sq_core_time::IdSource,
+        ) -> Result<Vec<Id>, EditError>,
+    ) -> Option<Vec<Id>> {
         let mut restored: Vec<Id> = Vec::new();
         let result = self.with_ids(|s, ids| {
             s.try_perform(name, None, |p| {
@@ -489,10 +561,9 @@ impl EditorSession {
         });
         if let Err(e) = result {
             self.set_error(Self::message_for(&e));
-            return false;
+            return None;
         }
-        self.set_selection(restored.into_iter().collect(), BTreeSet::new());
-        true
+        Some(restored)
     }
 
     /// Marks the placement changed (for callers that edit the media list directly).

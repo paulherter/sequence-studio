@@ -50,7 +50,7 @@ impl QuickExport {
         let has_target =
             model.sequences().iter().find(|s| s.id == selected).is_some_and(|s| s.delivery_target.is_some());
         let Some(last) = last_preset_id else { return };
-        if has_target || !model.presets().iter().any(|p| p.id() == last) {
+        if has_target || model.preset_here(last).is_none() {
             return;
         }
         model.open_with_preset_id(last);

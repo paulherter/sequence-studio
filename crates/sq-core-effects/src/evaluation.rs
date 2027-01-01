@@ -51,6 +51,9 @@ pub struct LayerGroup {
     pub effects: ClipEffects,
     /// How the group image meets the layers below.
     pub blend_mode: BlendMode,
+    /// Sub-frame transforms of the nested clip when its Shutter Angle blurs its motion (`None` = sharp): the whole group
+    /// image is drawn once per sample.
+    pub motion_blur: Option<MotionBlurSamples>,
 }
 
 impl LayerGroup {
@@ -65,6 +68,7 @@ impl LayerGroup {
             corner_radius: 0.0,
             effects: ClipEffects::none(),
             blend_mode: BlendMode::Normal,
+            motion_blur: None,
         }
     }
 }
@@ -172,6 +176,8 @@ pub struct LayerRequest {
     /// The clip's enabled Stabilizer uses Gyroflow: the decoded source frame is warped by the gyro engine with these
     /// options before anything else. `None` = no gyro warp.
     pub gyro: Option<GyroflowOptions>,
+    /// The clip is reversed: its source frames fall while the timeline plays on (the engine decodes a GOP window).
+    pub reversed: bool,
     /// Transition layers this layer is part of (it lies on a track below them), outermost (highest) first.
     pub stack_transitions: Vec<StackTransition>,
     /// C6 Picture masks: set on the layers of a matte track (evaluated alone at the same time, eye ignored, transition
@@ -207,6 +213,7 @@ impl LayerRequest {
             motion_blur: None,
             clip_duration: None,
             gyro: None,
+            reversed: false,
             stack_transitions: Vec::new(),
             matte_for: None,
             matte_depth: 0,
@@ -667,6 +674,7 @@ fn layers_at(
                     corner_radius: fx.corner_radius(),
                     effects: fx.clone(),
                     blend_mode: blend,
+                    motion_blur: c.motion_blur(t, fd, &canvas, *factor),
                 };
                 // A held nested clip shows one instant of the inner sequence. A held half of a transition (no inner time
                 // beyond the edge) shows the clip's edge frame.
@@ -713,6 +721,7 @@ fn layers_at(
                     corner_radius: fx.corner_radius(),
                     effects: fx.clone(),
                     blend_mode: blend,
+                    motion_blur: c.motion_blur(t, fd, &canvas, *factor),
                 };
                 let local = t - c.start;
                 let frame = Vec2::new(canvas.display_width() as f64, canvas.height as f64);
@@ -749,6 +758,7 @@ fn layers_at(
             } else {
                 let local = t - c.start;
                 let mut r = LayerRequest::new(c.id, c.media, track.id, c.source_time(tq, fd));
+                r.reversed = c.reversed;
                 r.transform = tr;
                 r.corner_radius = fx.corner_radius();
                 r.groups = groups.to_vec();

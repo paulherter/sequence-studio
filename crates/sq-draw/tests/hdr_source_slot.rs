@@ -11,8 +11,7 @@ const SLOT: usize = 5;
 #[test]
 fn an_image_slot_can_be_forced_to_black_and_white() {
     let Ok(gpu) = Gpu::new() else {
-        eprintln!("skipped: no GPU adapter");
-        return;
+        sq_os::skip_test!("skipped: no GPU adapter");
     };
     let mut renderer = WgpuRenderer::new(std::sync::Arc::clone(&gpu), PixelFormat::Rgba8Unorm).expect("renderer");
     renderer.set_image(SLOT, &RgbaImage { width: 1, height: 1, pixels: vec![200, 40, 20, 255] });

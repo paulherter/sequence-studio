@@ -91,7 +91,9 @@ pub fn active_keyboard(positions: &[(u16, char)]) -> Option<ActiveKeyboard> {
 mod tests {
     #[test]
     fn the_active_layout_has_an_id_and_types_letters() {
-        let Some(k) = super::active_keyboard(&[(0, 'a')]) else { return };
+        let Some(k) = super::active_keyboard(&[(0, 'a')]) else {
+            sq_os::skip_test!("not checked: let Some(k) = super::active_keyboard(&[(0, 'a')])");
+        };
         assert!(!k.layout_id.is_empty() || k.probes.is_empty());
         if let Some(p) = k.probes.first() {
             assert!(p.plain.is_some());

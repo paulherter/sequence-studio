@@ -16,6 +16,7 @@ use crate::shell_app_menu::{AppMenuOutcome, AppMenuRequest};
 use crate::shell_commands::{ShellCommands, ShellPanelFacts};
 use crate::shell_dialog::{DialogForm, FormValue, ShellDialog};
 use crate::shell_dock::ShellDock;
+use crate::shell_focused_edit::RippleDeleteHere;
 use crate::shell_mascot::ShellMascot;
 use crate::shell_menu_bar::{PerformAction, ShellAction, ShellMenu, ShellMenuBar, ShellMenuState};
 use crate::shell_platform_text::ShellPlatformText;
@@ -29,7 +30,8 @@ use sq_core_time::{Id, IdSource, Timestamp};
 use sq_draw::{Canvas, DrawTheme, InputEvent, InputKey, InputModifiers, TextMeasure, UiCx};
 use sq_editor_session::{
     AudioRoleDefaults, CommandRouting, EdgeSelection, EditAction, EditorLookCommands, EditorSession, KeyRouter,
-    MagicTrackHealthCache, PasteContent, PasteRoute, QuickApplyItem, RecentProjects, StorageLocations, TrimModeModel,
+    MagicTrackHealthCache, PasteContent, PasteOffer, PasteRoute, QuickApplyItem, RecentProjects, StorageLocations,
+    TrimModeModel,
 };
 use sq_library::preset_store::PresetItem;
 use sq_os::Platform;
@@ -88,6 +90,14 @@ pub enum ShellEvent {
     PresetsChanged,
     /// `openURL`: open a link in the browser or mail client.
     OpenUrl(String),
+    /// A verified update goes in place of the running app (the platform's `apply_update`); with `restart` the new
+    /// version starts and this one quits.
+    ApplyUpdate {
+        /// The staged installer with what is needed to check it once more.
+        update: sq_editor_session::PendingUpdate,
+        /// Start the new version afterwards.
+        restart: bool,
+    },
     /// Linux AppImage: Settings > General added the app to the menu or removed it; the host does the file work and
     /// answers with `ShellFlow::AppMenuDone`.
     AppMenu(AppMenuRequest),
@@ -151,6 +161,54 @@ pub struct StartSettings {
     pub reopen_last: bool,
     /// `sq.start.whatsNewSeen`: the version whose What's new page was opened last.
     pub whats_new_seen: Option<String>,
+}
+
+/// A one-shot answer slot for a flow the edit API starts: the flow sends once, the API thread waits on the receiver.
+pub struct FlowReply<T>(std::sync::Arc<std::sync::Mutex<Option<std::sync::mpsc::Sender<T>>>>);
+
+impl<T> FlowReply<T> {
+    /// A slot and the receiver of its answer.
+    pub fn channel() -> (FlowReply<T>, std::sync::mpsc::Receiver<T>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        (FlowReply(std::sync::Arc::new(std::sync::Mutex::new(Some(tx)))), rx)
+    }
+
+    /// Answers once; later calls do nothing.
+    pub fn send(&self, value: T) {
+        let sender = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        if let Some(tx) = sender {
+            let _ = tx.send(value);
+        }
+    }
+}
+
+impl<T> Clone for FlowReply<T> {
+    fn clone(&self) -> Self {
+        FlowReply(std::sync::Arc::clone(&self.0))
+    }
+}
+
+impl<T> std::fmt::Debug for FlowReply<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FlowReply")
+    }
+}
+
+impl<T> PartialEq for FlowReply<T> {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// What one path of an edit API import became.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApiImported {
+    /// The path as asked for.
+    pub path: PathBuf,
+    /// The media item it is now (an existing item for a file the project already had).
+    pub media: Option<Id>,
+    /// Why there is none.
+    pub error: Option<String>,
 }
 
 /// A flow that awaits dialogs or file choosers: the host asks its owner to run it with [`ShellHost::run_flow`] (Swift
@@ -228,6 +286,29 @@ pub enum ShellFlow {
     ImportAnything,
     /// Import these files, folders and projects (`importMixed`: Paste, drops).
     ImportMixed(Vec<PathBuf>),
+    /// The edit API's import: the same flow as a drop on the window, then the answer per path.
+    ApiImport {
+        /// The files.
+        urls: Vec<PathBuf>,
+        /// Gets one entry per path once the import ended.
+        reply: FlowReply<Vec<ApiImported>>,
+    },
+    /// The edit API's export: builds the job like the Export sheet and queues it; answers the queue job ids.
+    ApiExport {
+        /// What to export.
+        request: crate::ApiExportRequest,
+        /// The queue job ids, or why not.
+        reply: FlowReply<Result<Vec<Id>, String>>,
+    },
+    /// The edit API's Sync Audio: the fit of `clip` against `to` (timecode, sound or capture date), without moving anything.
+    ApiSyncFit {
+        /// The clip to move.
+        clip: Id,
+        /// The reference clip.
+        to: Id,
+        /// The fit, or why there is none.
+        reply: FlowReply<Result<sq_core_audio::audio_drift_fit::AudioDriftFit, String>>,
+    },
     /// Files dragged from the Library onto the timeline: imported if new, then placed at the playhead.
     PlaceFiles(Vec<PathBuf>),
     /// The same, landing where the pointer was released (the drop preview's time, track and insert or overwrite).
@@ -351,6 +432,16 @@ pub trait ShellHooks {
     fn media_clipboard(&self) -> Option<PasteContent> {
         None
     }
+    /// What the clipboard offers, for the menu rules that run every frame: must not read or encode clipboard data.
+    /// The default reads it through [`ShellHooks::media_clipboard`]; a host with cheap facts overrides this.
+    fn media_clipboard_offer(&self) -> Option<PasteOffer> {
+        self.media_clipboard().map(|c| PasteOffer::of(&c))
+    }
+    /// The full clipboard read as a job for a worker thread (Paste of a picture is slow); `None` = read it on the UI
+    /// thread through [`ShellHooks::media_clipboard`].
+    fn media_clipboard_job(&self) -> Option<Box<dyn FnOnce() -> PasteContent + Send>> {
+        None
+    }
     /// Where a pasted image is written (`pastedImageFolder`): a saved project copies it on import, so the scratch folder
     /// (or temp) does; an unsaved one keeps the file where it is, so it should survive a restart.
     fn pasted_image_folder(&self, saved: bool) -> PathBuf {
@@ -401,6 +492,12 @@ pub struct ShellHost {
     /// What the last bar built by `refresh_menus` was made from.
     pub(crate) menu_stamp: RefCell<Option<crate::shell_menu_cache::MenuStamp>>,
     pub(crate) menu_builds: Cell<u64>,
+    /// `has_angles_clip` of the last clip scan, keyed on the project and the session's change counters.
+    pub(crate) angles_scan: RefCell<Option<(sq_core_time::Id, [u64; sq_editor_session::Change::COUNT], bool)>>,
+    /// How many clip scans ran (tests).
+    pub angles_scans: Cell<u64>,
+    /// A Paste whose clipboard read runs on a worker thread; its result is taken in `poll_paste`.
+    pub(crate) pending_paste: RefCell<Option<crate::shell_paste_media::PendingPaste>>,
     /// Tests turn this on: every frame that keeps the bar builds it again and must find it equal (`refresh_menus`).
     pub verify_menu_cache: bool,
     pub(crate) menus_built: RefCell<Vec<ShellMenu>>,
@@ -447,6 +544,13 @@ pub struct ShellHost {
     pub log_directory: Option<PathBuf>,
     /// The address of Help > Check for Updates (`UpdateCheck::feed_url`); empty switches the check off.
     pub update_feed: String,
+    /// Whether this system installs an update in place (the platform's `apply_update` is wired); else the Download
+    /// button opens the link.
+    pub update_install: bool,
+    /// Where downloaded installers are staged; `None` switches the in-app download off.
+    pub update_cache: Option<PathBuf>,
+    /// A downloaded, verified update chosen with "Later": applied when the app quits, after a second check.
+    pub pending_update: Option<sq_editor_session::PendingUpdate>,
     pub(crate) full_screen_started: f64,
     pub(crate) shuttle_router: KeyRouter,
     /// When the shuttle router wants its `tick` (Swift's `shuttleDeadline` task).
@@ -464,6 +568,9 @@ pub struct ShellHost {
     pub menu_bar: MenuBar,
     /// The items selected in the Project list; the list keeps it current (Swift `projectSelection`).
     pub project_selection: Vec<BinItemRef>,
+    /// Add Title ran: the Graphic and the text the root opens for typing, or `Some(None)` when no title could be made (the
+    /// user types all the same, and those keys must not reach the timeline).
+    pub title_to_type: Option<Option<(sq_core_time::Id, sq_core_time::Id)>>,
     /// Edit > Find asked for this search; the app root runs it on the Project model ([`ShellHost::take_find_request`]).
     pub(crate) find_request: Option<sq_editor_session::FindCriteria>,
     /// The user's saved sequence templates (Swift `templateFolder`); `None` = only the built-in ones.
@@ -564,6 +671,9 @@ impl ShellHost {
             facts_memo: RefCell::new(None),
             menu_stamp: RefCell::new(None),
             menu_builds: Cell::new(0),
+            angles_scan: RefCell::new(None),
+            angles_scans: Cell::new(0),
+            pending_paste: RefCell::new(None),
             verify_menu_cache: false,
             menus_built: RefCell::new(Vec::new()),
             focus: None,
@@ -592,6 +702,9 @@ impl ShellHost {
             os_version: String::new(),
             log_directory: None,
             update_feed: String::new(),
+            update_install: false,
+            update_cache: None,
+            pending_update: None,
             shuttle_wake: None,
             settings: Rc::clone(&settings),
             audio_role_defaults: AudioRoleDefaults::standard(),
@@ -599,6 +712,7 @@ impl ShellHost {
             magic_health: None,
             menu_bar: MenuBar::new(),
             project_selection: Vec::new(),
+            title_to_type: None,
             find_request: None,
             // Random: the importers and templates mint ids that land in saved projects.
             ids: Box::new(sq_core_time::RandomIds),
@@ -665,7 +779,7 @@ impl ShellHost {
         Rc::clone(&self.events)
     }
 
-    pub(crate) fn emit(&mut self, e: ShellEvent) {
+    pub fn emit(&mut self, e: ShellEvent) {
         self.events.borrow_mut().push(e);
     }
 
@@ -845,6 +959,13 @@ impl ShellHost {
         {
             return (if c == C::Copy { facts.can_copy_grade } else { facts.can_paste_grade }).unwrap_or(true);
         }
+        if c == C::RippleDelete {
+            match self.ripple_delete_here(session, &facts) {
+                RippleDeleteHere::Clips => return self.enabled(session, hooks, c),
+                RippleDeleteHere::Files => return false,
+                RippleDeleteHere::Picked => return true,
+            }
+        }
         if let Some(verb) = EditVerb::from_command(&c) {
             use sq_editor_session::EditEnabled as E;
             match CommandRouting::edit_route(FocusedEditTarget::from_panel(self.focus), verb).enabled {
@@ -907,12 +1028,20 @@ impl ShellHost {
 
     pub(crate) fn current_facts_uncached(&self, session: &EditorSession, hooks: &dyn ShellHooks) -> ShellPanelFacts {
         let mut p = self.panels.clone();
-        p.has_angles_clip = session
-            .active_timeline()
-            .is_some_and(|t| t.tracks.iter().any(|tr| tr.clips().iter().any(AnglesClipExt::is_angles_clip)));
-        if hooks.media_clipboard().is_some() {
+        // The scan walks every clip; it reruns only after a session change (the stamp asks on every frame).
+        let key = (session.project().id, crate::shell_menu_cache::versions_without_playhead(session));
+        let cached = self.angles_scan.borrow().filter(|c| (c.0, c.1) == key).map(|c| c.2);
+        p.has_angles_clip = cached.unwrap_or_else(|| {
+            self.angles_scans.set(self.angles_scans.get() + 1);
+            let found = session
+                .active_timeline()
+                .is_some_and(|t| t.tracks.iter().any(|tr| tr.clips().iter().any(AnglesClipExt::is_angles_clip)));
+            *self.angles_scan.borrow_mut() = Some((key.0, key.1, found));
+            found
+        });
+        if let Some(offer) = hooks.media_clipboard_offer() {
             p.can_paste_media =
-                matches!(self.media_route(session, hooks, None), PasteRoute::ImportFiles | PasteRoute::ImportImage);
+                matches!(self.media_route(session, offer), PasteRoute::ImportFiles | PasteRoute::ImportImage);
         }
         hooks.fill_facts(&mut p);
         let focus = self.focus;
@@ -1095,6 +1224,9 @@ impl ShellHost {
                 return self.escape_key(cx);
             }
             if let Some(c) = ShellKeys::command(key, modifiers, self.focus, &self.map, self.mac_keys) {
+                if self.typing_keeps(cx, c) {
+                    return true;
+                }
                 return self.key_command(cx, c, key);
             }
         }
@@ -1138,7 +1270,24 @@ impl ShellHost {
 
     /// Performs the rows picked outside the drawn bar (the system menu bar calls the row's action, which queues it).
     pub fn perform_pending(&mut self, cx: &mut ShellCx) {
-        self.perform_queued(cx);
+        // The system bar answers Cmd+K itself, also while a field types: such a chord must not cut behind the field.
+        let queued: Vec<ShellAction> = self.actions.borrow_mut().drain(..).collect();
+        for a in queued {
+            if matches!(&a, ShellAction::Command(c) if self.typing_keeps(cx, *c)) {
+                self.flash("Leave the text field first (Return or Esc).");
+                continue;
+            }
+            self.perform(cx, a);
+        }
+    }
+
+    /// Whether a field that types is open and keeps `c` away from the clips. The last frame drew its caret; a dialog and
+    /// the Quick Apply palette have fields of their own and run their commands themselves.
+    fn typing_keeps(&self, cx: &ShellCx, c: EditorCommand) -> bool {
+        cx.ui.requests.caret.is_some()
+            && self.dialog().is_none()
+            && self.quick_apply.is_none()
+            && MenuKeys::blocked_while_typing(&c, &self.map)
     }
 
     fn perform_queued(&mut self, cx: &mut ShellCx) {
@@ -1220,6 +1369,7 @@ impl ShellHost {
             // The flow that asked reads the typed values from the form after the answer (Swift read `d.form`).
             self.answered_form = self.dialog.take().and_then(|d| d.form);
             self.layout_dirty = true;
+            self.request_frame();
         }
     }
 
@@ -1244,6 +1394,8 @@ impl ShellHost {
         }
         self.dialog = Some(d);
         self.layout_dirty = true;
+        // A task presents it (the update offer after a feed answer): no input event follows to draw it.
+        self.request_frame();
         ask
     }
 

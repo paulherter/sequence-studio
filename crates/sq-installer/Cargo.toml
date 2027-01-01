@@ -23,7 +23,6 @@ sq-os.workspace = true
 sq-platform.workspace = true
 winit.workspace = true
 softbuffer.workspace = true
-arboard.workspace = true
 rfd.workspace = true
 sq-core-time.workspace = true
 png.workspace = true

@@ -13,6 +13,8 @@ mod draw;
 mod drop;
 #[cfg(test)]
 mod drop_tests;
+#[cfg(test)]
+mod drop_track_tests;
 mod follow;
 mod geom;
 pub mod host;
@@ -23,6 +25,8 @@ mod interaction_tests;
 #[cfg(test)]
 mod key_tests;
 mod lane_cache;
+#[cfg(test)]
+mod live_feedback_tests;
 #[cfg(test)]
 mod mac_parity_tests;
 pub mod media;

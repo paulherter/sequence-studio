@@ -2,6 +2,17 @@
 // Windows; VA-API on Linux; then software: x264 / x265 where the build has them, else OpenH264 / Kvazaar) or ProRes
 // (prores_videotoolbox on the Mac, else prores_ks, 10-bit 4:2:2 / 4:4:4:4), and AAC or integer PCM audio, muxed into MP4/MOV by the file extension; audio-only
 // M4A / WAV / FLAC files; animated GIF (one palette per frame).
+#include <chrono>
+#ifdef _WIN32
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
+#include <map>
+#include <mutex>
+#include <set>
 #include "common.h"
 #include <cmath>
 #include <string.h>
@@ -235,6 +246,11 @@ static AVCodecContext *openVideo(const SQFFEncodeConfig *cfg, const char *name, 
             // libopenh264 defaults to its quality mode and would ignore the bitrate; ask for the bitrate mode (the VBV max below becomes its cap).
             if (strstr(name, "openh264")) av_opt_set(c->priv_data, "rc_mode", "bitrate", 0);
             if (!strcmp(name, "mpeg4")) {}   // MPEG-4 Part 2 (the LGPL fallback) refuses the VBV limits of a 20 Mbit/s H.264 export
+#if defined(__aarch64__)
+            // VideoToolbox takes a maximum as a hard cap and stays far below it (5.6 of 8 Mbit/s); its own constant mode
+            // holds the rate. An Intel Mac may not have that mode and would refuse the export, so it keeps the cap.
+            else if (cfg->cbr && vt) av_opt_set_int(c->priv_data, "constant_bit_rate", 1, 0);
+#endif
             else if (cfg->cbr) { c->rc_max_rate = cfg->bitrate; c->rc_min_rate = cfg->bitrate; c->rc_buffer_size = (int)std::min<int64_t>(INT32_MAX, cfg->bitrate); }
             else {
                 c->rc_max_rate = cfg->maxBitrate > 0 ? cfg->maxBitrate : cfg->bitrate * 3 / 2;
@@ -337,15 +353,63 @@ static bool probeEncoder(AVCodecContext *c) {
     return ok;
 }
 
+// Whether the driver library behind a hardware encoder family is on this machine. Without it every try of the encoder logs an
+// error ("Cannot load nvcuda.dll") and cannot work, so such an encoder is never a candidate. Checked once per process and family.
+static bool driverPresent(const char *name) {
+    const char *lib = nullptr;
+#ifdef _WIN32
+    if (strstr(name, "_nvenc")) lib = "nvcuda.dll";
+    else if (strstr(name, "_amf")) lib = "amfrt64.dll";
+#else
+    if (strstr(name, "_nvenc")) lib = "libcuda.so.1";
+    else if (strstr(name, "_amf")) lib = "libamfrt64.so.1";
+#endif
+    if (!lib) return true;
+    static std::mutex lock;
+    static std::map<std::string, bool> known;
+    std::lock_guard<std::mutex> g(lock);
+    auto it = known.find(lib);
+    if (it != known.end()) return it->second;
+#ifdef _WIN32
+    HMODULE h = LoadLibraryA(lib);
+    bool ok = h != nullptr;
+    if (h) FreeLibrary(h);
+#else
+    void *h = dlopen(lib, RTLD_LAZY | RTLD_LOCAL);
+    bool ok = h != nullptr;
+    if (h) dlclose(h);
+#endif
+    if (!ok) av_log(nullptr, AV_LOG_INFO, "encoder %s skipped: %s is not installed\n", name, lib);
+    known[lib] = ok;
+    return ok;
+}
+
 // The encoder `name` with the layouts, bit depths, B-frame counts and options worth trying, most ambitious first:
 // NV12 / P010 before planar; the wanted depth before 8-bit; the wanted B-frames before none; the Rust-chosen private
 // options before the encoder's defaults (an encoder that refuses one option still runs, with its own rate control).
 static AVCodecContext *openVideoAny(const SQFFEncodeConfig *cfg, const char *name, bool globalHeader, bool probe, const EncOptions &options) {
+    if (probe && !driverPresent(name)) return nullptr;
+    // An encoder that failed every try for this kind of video (a driver such as nvcuda.dll missing) is not tried again in this process:
+    // each try logs an error and an export asks several times. The key holds what can change the answer.
+    static std::mutex failedLock;
+    // The entry expires after 60 s: a transient failure (session limit, device busy) must not exclude the encoder for a later export.
+    static std::map<std::string, std::chrono::steady_clock::time_point> failed;
+    std::string failKey = std::string(name) + "|" + (cfg->tenBit ? "10" : "8") + "|" + std::to_string(cfg->width) + "x" + std::to_string(cfg->height)
+        + "|" + (cfg->hevc ? "hevc" : "h264") + "|p" + std::to_string(cfg->h264Profile);
+    {
+        std::lock_guard<std::mutex> g(failedLock);
+        auto it = failed.find(failKey);
+        if (it != failed.end()) {
+            if (std::chrono::steady_clock::now() - it->second < std::chrono::seconds(60)) return nullptr;
+            failed.erase(it);
+        }
+    }
     bool plain = cfg->prores == 0 && !cfg->gif;
     // shortcut: VideoToolbox gets no B-frames; its B-frame timestamps broke the MP4 muxer (pts < dts) in a 128x72 test.
     // Upgrade with a measurement against AVFoundation's file size.
     // Baseline has no B-frames by the standard: an encoder that was asked for B-frames would write a Main stream.
-    int bFrames = strstr(name, "videotoolbox") || (!cfg->hevc && cfg->h264Profile == 1) ? 0 : cfg->bFrames;
+    // Media Foundation (Windows): same fault, "pts < dts" ended the export at the first B-frame.
+    int bFrames = strstr(name, "videotoolbox") || strstr(name, "_mf") || (!cfg->hevc && cfg->h264Profile == 1) ? 0 : cfg->bFrames;
     bool vaapi = strstr(name, "_vaapi") != nullptr;   // surfaces only: no planar layout to fall back to
     // libx265 takes planar 4:2:0 only: start there instead of logging an error for NV12 first.
     // A 10-bit request opens 10-bit or fails: no silent 8-bit retry (the sheet shows Main 10 as not available instead).
@@ -363,6 +427,11 @@ static AVCodecContext *openVideoAny(const SQFFEncodeConfig *cfg, const char *nam
                 if (c) return c;
             }
         }
+    }
+    // Only hardware candidates (`probe`) are remembered: a software encoder's refusal belongs to its options, not to the machine.
+    if (probe) {
+        std::lock_guard<std::mutex> g(failedLock);
+        failed[failKey] = std::chrono::steady_clock::now();
     }
     return nullptr;
 }

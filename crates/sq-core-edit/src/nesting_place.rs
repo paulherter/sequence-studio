@@ -96,7 +96,11 @@ impl NestingPlaceExt for Project {
                 let has_video = clips.iter().any(|c| c.kind == TrackKind::Video);
                 let has_audio = clips.iter().any(|c| c.kind == TrackKind::Audio);
                 let mut targets: Vec<Id> = Vec::new();
-                let d = tl.drop_targets(pointer, has_video, has_audio);
+                let d = if mode == ThreePointMode::Overwrite {
+                    tl.drop_targets_in(pointer, has_video, has_audio, TimeRange::new(at, len))
+                } else {
+                    tl.drop_targets(pointer, has_video, has_audio)
+                };
                 targets.extend(d.video);
                 match (d.audio, d.new_audio_ordinal) {
                     (Some(a), _) => targets.push(a),

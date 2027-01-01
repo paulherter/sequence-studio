@@ -11,11 +11,18 @@ How to add text, style it, use title templates and motion graphics templates, an
 
 ### Add text
 
-1. Press Command-T (Windows and Linux: Ctrl+T) to add a title. It adds two title lines with a move-in and a fade, and you edit the words in the Controls panel.
+1. Press Command-T (Windows and Linux: Ctrl+T) to add a title. It adds one text at the playhead and opens it, so you can type right away. Return adds a line. Press it again for a second text. When a Graphic lies at the playhead, the new text becomes part of it.
 2. Or choose the Text tool (T) and click in the Program monitor.
-3. Select the text clip. Open the Controls panel (Shift-5) and find the Text section.
+3. To change the words later, double-click the text in the Program monitor or in the timeline.
+4. To style it, select the text, open the Controls panel (Shift-5) and find the Text section. This also works for one text inside a Graphic.
+
+A text you pick in the timeline is also picked in the monitor, in Controls and in the Graphics panel, and the other way round. Color emoji work in titles and captions.
 
 New text starts with the placeholder "Your text". Its length is set in Settings > General > New Text Length.
+
+### Several texts in one Graphic
+
+Select two or more text or shape clips, right-click one and choose **Make Graphic**. They become one Graphic with a layer each, and the picture stays the same. If that is not possible without changing the picture (for example because a clip has a mask or its own speed), nothing changes and a message says why.
 
 ### Text layout and style
 
@@ -65,10 +72,12 @@ Templates made with a video editor's own text and shape tools can be imported. R
 ### Make captions from speech
 
 1. Open the Captions panel (Shift-8) and choose the Transcript tab (Step 1 of 2: Transcribe writes down what is said). Step 2 is Create Captions…, which makes the captions from the transcript.
-2. Pick the language. The menu shows full language names in the language of the interface, some with a region, for example "English (United States)". The most common languages come first (English, German, Spanish, French, Italian, Portuguese, Dutch, Polish, Turkish, Russian, Japanese, Chinese, Korean, Arabic, Hindi), then a line, then every other language the speech model knows, in alphabetical order. Every language of the speech model has a name there, not a code.
+2. Pick the language. If you do not pick one and Auto Language is on, the language is recognized from the speech, and the panel then shows which one it was. The menu shows full language names in the language of the interface, some with a region, for example "English (United States)". The most common languages come first (English, German, Spanish, French, Italian, Portuguese, Dutch, Polish, Turkish, Russian, Japanese, Chinese, Korean, Arabic, Hindi), then a line, then every other language the speech model knows, in alphabetical order. Every language of the speech model has a name there, not a code.
 3. Click Transcribe. The button reads "Transcribing…" while it works. If it fails, it reads "Try Again". Afterwards it reads "Transcribe Again".
 4. Read the transcript. Words the engine is unsure about are marked. Click a word to edit it. Return or Esc keeps the edit; Undo reverts it.
 5. Click Create Captions…. Choose a Style, the number of Characters (8 to 100), Lines (One or Two), Min. Duration and Caption Gap. Click Create.
+
+Lines break where they fit the picture and where the sentence allows it, and a single word is not left alone on a line if that can be avoided. In an upright sequence the ready-made styles use shorter lines, no caption stands longer than three seconds while somebody speaks, and a caption ends with its sentence. Limits you type yourself are used as they are.
 
 The whole sequence is transcribed. Transcribing again replaces the transcript, including your edits. Your media does not change. If the timeline changed after transcribing, the panel tells you to transcribe again. You can also use Option-Command-C (Windows and Linux: Ctrl+Alt+C) for Transcribe and Create Captions.
 
@@ -125,7 +134,7 @@ Data flow for captions:
 
 1. `timeline_transcription.rs` transcribes the whole sequence: every audible audio clip is looked up by its media file, each file is transcribed once, and words inside a clip's used source range are mapped to sequence time through the clip's position and speed. The result is one list sorted by time. A fingerprint of the clip layout tells the panel when the stored words no longer match the timeline.
 2. The engine is `onnx_whisper.rs`: Whisper (tiny, base or small) as ONNX on ONNX Runtime through `sq-onnx`, with features and tokenizer in Rust. It plugs in as a `TranscriptionService`. With a `*_timestamped` model export the words get real times; older downloads keep working with estimated times. The model folder is `SQ_WHISPER_MODELS` or the app data folder (`whisper_model_store.rs`).
-3. `caption_segmenter.rs` splits the transcript into captions (characters, lines, minimum duration, gap, one-word mode).
+3. `caption_segmenter.rs` splits the transcript into captions (characters, lines, minimum duration, gap, one-word mode). For a sequence it also measures the drawn width of each line, and `UPRIGHT_CHARS` and `UPRIGHT_DURATION` limit captions in an upright picture.
 4. `sq-text/src/caption_layout.rs` is the one place that says how a caption looks and where it sits. The Program monitor and the export burn-in both use it.
 5. The Captions panel is in `crates/sq-inspector-ui/src/captions/` (tabs for captions, style and transcript).
 

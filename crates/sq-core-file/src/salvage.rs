@@ -57,7 +57,7 @@ impl ProjectFile<'_> {
         if !file.exists() {
             return Err(ProjectFileError::Missing);
         }
-        let data = fs::read(&file).map_err(|_| ProjectFileError::Corrupt)?;
+        let data = fs::read(&file)?;
         self.salvage(&data)
     }
 

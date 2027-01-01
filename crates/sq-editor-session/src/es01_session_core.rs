@@ -6,6 +6,7 @@
 
 #[cfg(test)]
 mod blade_default_tests;
+mod conform_graphics;
 #[cfg(test)]
 mod edge_case_tests;
 mod editing;
@@ -66,6 +67,10 @@ impl EditorSession {
     // Swift: EditorSession.swift:172
     pub fn add_auxiliary_engine(&mut self, engine: Box<dyn ProgramEngine>) {
         self.auxiliary_engines.retain(|e| e.is_alive());
+        let mut engine = engine;
+        // A monitor added later (Trim) starts with what the Program engine already knows.
+        engine.set_proxy_use(self.engine.proxy_use());
+        engine.set_proxy_playback_media(&self.proxy_playback_media);
         self.auxiliary_engines.push(engine);
     }
 
@@ -84,6 +89,11 @@ impl EditorSession {
                     self.engine.set_proxy_use(u);
                     self.auxiliary_engines.iter_mut().for_each(|e| e.set_proxy_use(u));
                 }
+                crate::ProxyEffect::PlaybackMediaChanged(ids) => {
+                    self.engine.set_proxy_playback_media(&ids);
+                    self.proxy_playback_media = ids.clone();
+                    self.auxiliary_engines.iter_mut().for_each(|e| e.set_proxy_playback_media(&ids));
+                }
                 crate::ProxyEffect::ProxiesChanged(ids) => {
                     self.engine.proxies_changed(&ids);
                     self.auxiliary_engines.iter_mut().for_each(|e| e.proxies_changed(&ids));
@@ -92,10 +102,17 @@ impl EditorSession {
         }
     }
 
+    /// True when no proxy service runs or none has a live decision or transcode.
+    pub fn proxies_settled(&self) -> bool {
+        self.auto_proxy.as_ref().is_none_or(|p| p.proxies_settled())
+    }
+
     /// One turn of the proxy service: worker results in, new work out, then the monitors hear what changed. Returns the
     /// transcodes still to do for the queue popover.
     pub fn pump_proxies(&mut self) -> Vec<crate::BackgroundProxyJob> {
+        let playhead = self.playhead;
         let Some(p) = self.auto_proxy.as_mut() else { return Vec::new() };
+        p.set_playhead(playhead);
         p.pump();
         let jobs = p.background_jobs();
         self.apply_proxy_effects();
@@ -116,6 +133,11 @@ impl EditorSession {
         if let Some(r) = self.render_cache.as_mut() {
             r.set_held(policy.pauses_background_jobs);
         }
+    }
+
+    /// The "no room for preview files" line, once per project open; the app shows it in the status bar.
+    pub fn take_proxy_disk_notice(&mut self) -> Option<String> {
+        self.auto_proxy.as_mut().and_then(|p| p.take_disk_notice())
     }
 
     /// Cancel on a background job's row of the queue popover.

@@ -1371,6 +1371,11 @@ impl Inner {
         c.ellipsized_path(&format!("{} ", SQL10n::string("to")), target, m::BODY, 0, width)
     }
 
+    /// The "Save to" folder cut to `width`: folders leave its middle, the disk (or `~`) and the last folder stay.
+    fn folder_text(c: &Canvas, folder: &str, width: f64) -> String {
+        c.ellipsized_path("", folder, m::BODY, 0, width)
+    }
+
     /// The Result card: the estimated size, the length, the format line and the target file.
     fn draw_result(&self, c: &mut Canvas, t: &DrawTheme) {
         let b = self.blocks.result;
@@ -1687,6 +1692,7 @@ impl Inner {
                 let mut f = TextFieldControl::new(s);
                 f.alignment = sq_draw::Alignment::Left;
                 f.font_size = m::BODY;
+                f.text = Self::folder_text(c, s, r.width - 2.0 * f.text_inset);
                 f.draw(c, r, t, false, cx);
             }
         }

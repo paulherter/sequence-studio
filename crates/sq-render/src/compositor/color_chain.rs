@@ -6,6 +6,7 @@
 //! background, same pixels); add them when grade cost shows up in profiles.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use sq_gpu::frames::GpuTexture;
@@ -44,6 +45,8 @@ pub struct GpuColorChain {
     dummy_3d: GpuTexture,
     dummy_2d: GpuTexture,
     luts: Mutex<LutCache>,
+    /// Grades recorded since the last `reset_count` (a counter for the tests and traces, no GPU cost).
+    grades: AtomicUsize,
 }
 
 impl GpuColorChain {
@@ -53,7 +56,22 @@ impl GpuColorChain {
         let zeros = [0u8; 2 * 2 * 2 * 16];
         gpu.upload_texture(&dummy_3d, &zeros, 2 * 16);
         gpu.upload_texture(&dummy_2d, &zeros[..32], 2 * 16);
-        GpuColorChain { gpu: Arc::clone(gpu), dummy_3d, dummy_2d, luts: Mutex::new(LutCache::default()) }
+        GpuColorChain {
+            gpu: Arc::clone(gpu),
+            dummy_3d,
+            dummy_2d,
+            luts: Mutex::new(LutCache::default()),
+            grades: AtomicUsize::new(0),
+        }
+    }
+
+    /// Grades recorded since the render began.
+    pub fn grades(&self) -> usize {
+        self.grades.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn reset_count(&self) {
+        self.grades.store(0, Ordering::Relaxed);
     }
 
     /// Grades `texture` (half float, source-encoded R'G'B' as the compositor's conversion writes it, or BT.709-encoded for
@@ -65,6 +83,7 @@ impl GpuColorChain {
         texture: &GpuTexture,
         quarter_turned: bool,
     ) -> Result<(), CompositorError> {
+        self.grades.fetch_add(1, Ordering::Relaxed);
         let kernel = self.gpu.compute_pipeline("ColorChainInPlace", "colorChainInPlace", PixelFormat::Rgba16Float)?;
         for pass in plan::passes(pipeline, true) {
             let (mut t3, mut t1) = (self.dummy_3d.clone(), self.dummy_2d.clone());
@@ -206,7 +225,7 @@ mod tests {
             }
             assert!((got[i * 4 + 3] - 0.75).abs() < 1e-3, "{name}: alpha not passed through");
         }
-        eprintln!("{name}: worst normalized error {worst}");
+        sq_os::errln!("{name}: worst normalized error {worst}");
         Some(worst)
     }
 

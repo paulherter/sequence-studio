@@ -34,6 +34,8 @@ impl ItemLaneMetrics {
     pub(crate) const CHEVRON_SIZE: f64 = 12.0;
     pub(crate) const DRAG_SLOP: f64 = 3.0;
     pub(crate) const OPENER_WIDTH: f64 = 34.0;
+    /// A narrower clip has no arrow.
+    pub(crate) const MIN_CLIP_WIDTH: f64 = 40.0;
 
     pub(crate) fn is_available(clip: &Clip) -> bool {
         !clip.graphics().is_none_or(|g| g.layers.is_empty())
@@ -54,11 +56,15 @@ impl ItemLaneMetrics {
 
     /// How far the clip name moves right for the arrow in front of it.
     pub(crate) fn chevron_reserve(clip_width: f64) -> f64 {
-        if clip_width >= 40.0 { Self::chevron_offset() + Self::opener_width(clip_width) - 2.0 } else { 0.0 }
+        if clip_width >= Self::MIN_CLIP_WIDTH {
+            Self::chevron_offset() + Self::opener_width(clip_width) - 2.0
+        } else {
+            0.0
+        }
     }
 
     pub(crate) fn chevron_rect(rect: CGRect, visible: CGRect) -> Option<CGRect> {
-        if rect.width < 40.0 {
+        if rect.width < Self::MIN_CLIP_WIDTH {
             return None;
         }
         let left = rect.min_x().max(visible.min_x()) + Self::chevron_offset();
@@ -161,6 +167,8 @@ pub(crate) struct ItemLaneState {
     pub pending_open: BTreeSet<Id>,
     pub selected_clip: Option<Id>,
     pub selected_items: BTreeSet<Id>,
+    /// The version of the session's text selection the lanes last showed.
+    pub shown_version: Option<u64>,
     pub drag: Option<ItemLaneBarDrag>,
     pub name_drag: Option<ItemLaneNameDrag>,
     /// The bar drag sent a change whose undo step is still open.
@@ -223,7 +231,40 @@ impl TimelinePanel {
         Vec::new()
     }
 
-    /// The items selected in the monitor and in Controls (the host calls this when that selection changes).
+    /// Opens the lanes of a Graphic (open ones stay); its item when it has only one.
+    pub fn show_item_lanes(&mut self, clip: Id) -> Option<Id> {
+        if !self.item_lanes.open.contains(&clip) {
+            self.toggle_item_lanes(clip);
+        }
+        let c = self.timeline.tracks.iter().flat_map(|t| t.clips()).find(|c| c.id == clip)?;
+        match c.graphics()?.layers.as_slice() {
+            [only] => Some(only.id),
+            _ => None,
+        }
+    }
+
+    /// Follows a new text selection of the session (monitor, Controls, Graphics panel). A Graphic of several items opens
+    /// its lanes for it when its clip is wide enough for the arrow, except under a running drag.
+    pub(crate) fn follow_item_selection(
+        &mut self,
+        version: u64,
+        picked: Option<&sq_editor_session::GraphicLayerSelection>,
+    ) {
+        if self.item_lanes.shown_version.replace(version) == Some(version) {
+            return;
+        }
+        self.set_item_selection(picked.map(|p| p.clip), picked.map(|p| p.layers.clone()).unwrap_or_default());
+        let Some(id) = picked.map(|p| p.clip).filter(|id| !self.item_lanes.open.contains(id)) else { return };
+        let wide = self.timeline.tracks.iter().flat_map(|t| t.clips()).find(|c| c.id == id).is_some_and(|c| {
+            c.graphics().is_some_and(|g| g.layers.len() > 1)
+                && self.geometry.width(c.timeline().duration) >= ItemLaneMetrics::MIN_CLIP_WIDTH
+        });
+        if wide && self.gesture.is_none() {
+            self.toggle_item_lanes(id);
+        }
+    }
+
+    /// The items selected in the lanes.
     pub fn set_item_selection(&mut self, clip: Option<Id>, items: BTreeSet<Id>) {
         self.item_lanes.selected_items = if clip.is_none() { BTreeSet::new() } else { items };
         self.item_lanes.selected_clip = clip;
@@ -232,6 +273,24 @@ impl TimelinePanel {
     /// The clip and items selected in the lanes.
     pub fn item_selection(&self) -> (Option<Id>, &BTreeSet<Id>) {
         (self.item_lanes.selected_clip, &self.item_lanes.selected_items)
+    }
+
+    /// Host pixels of the middle of an item's bar in its open lane (scripted input).
+    pub fn pixel_of_item_lane(&self, clip: Id, item: Id) -> Option<(f32, f32)> {
+        let row = self.rows().into_iter().find(|r| {
+            self.timeline.track(r.track).and_then(|t| self.open_item_lane_clip(t)).is_some_and(|c| c.id == clip)
+        })?;
+        let c = self.timeline.track(row.track)?.clips().iter().find(|c| c.id == clip)?;
+        let doc = c.graphics()?;
+        let index = doc.layers.iter().rev().position(|l| l.id == item)?;
+        let shown = doc.shown_range(doc.layer(item)?, c.timeline().duration);
+        let start = c.timeline().start;
+        let bar = ItemLaneMetrics::bar_rect(
+            self.geometry.x(start + shown.start),
+            self.geometry.x(start + shown.end()),
+            ItemLaneMetrics::lane_y(&row, index),
+        );
+        Some((self.frame.x + bar.mid_x() as f32 * self.scale, self.frame.y + bar.mid_y() as f32 * self.scale))
     }
 
     pub(crate) fn open_item_lane_clip<'a>(&self, track: &'a Track) -> Option<&'a Clip> {
@@ -356,9 +415,23 @@ impl TimelinePanel {
     // MARK: Mouse
 
     /// A press on a disclosure arrow, a lane name, a bar or lane space; `None` when the press is not the lanes'.
-    pub(crate) fn item_lane_down(&mut self, p: CGPoint, mods: InputModifiers) -> Option<Vec<TimelineAction>> {
+    pub(crate) fn item_lane_down(
+        &mut self,
+        p: CGPoint,
+        mods: InputModifiers,
+        clicks: i64,
+    ) -> Option<Vec<TimelineAction>> {
         let hit = self.item_lane_hit(p)?;
         self.gesture = Some(Gesture::ItemLane);
+        if clicks == 2
+            && mods == InputModifiers::NONE
+            && let ItemLaneHit::Header { clip, item } | ItemLaneHit::Bar { clip, item, .. } = &hit
+            && self.is_editable_text(clip, *item)
+        {
+            let mut out = self.select_item_lane(clip.id, *item, mods);
+            out.push(TimelineAction::EditGraphicText { clip: clip.id, item: *item });
+            return Some(out);
+        }
         match hit {
             ItemLaneHit::Space => Some(Vec::new()),
             ItemLaneHit::Chevron(id) => Some(self.toggle_item_lanes(id)),
@@ -411,6 +484,15 @@ impl TimelinePanel {
                 Some(out)
             }
         }
+    }
+
+    /// A text whose layer and track are both unlocked.
+    fn is_editable_text(&self, clip: &Clip, item: Id) -> bool {
+        let text = clip
+            .graphics()
+            .and_then(|d| d.layer(item))
+            .is_some_and(|l| !l.is_locked && matches!(l.content, GraphicsContent::Text { .. }));
+        text && !self.timeline.tracks.iter().any(|t| t.is_locked && t.clips().iter().any(|c| c.id == clip.id))
     }
 
     fn select_item_lane(&mut self, clip: Id, item: Id, mods: InputModifiers) -> Vec<TimelineAction> {
@@ -532,6 +614,42 @@ impl TimelinePanel {
             return;
         }
         self.timeline = t;
+        self.preview_edited();
+    }
+
+    /// The clip and the items a Delete means: picked in its open lanes, the clip being the only selected one.
+    pub fn picked_lane_items(&self) -> Option<(Id, BTreeSet<Id>)> {
+        let id = self.item_lanes.selected_clip.filter(|id| self.item_lanes.open.contains(id))?;
+        if self.selection.len() != 1 || !self.selection.contains(&id) || self.selected_transition.is_some() {
+            return None;
+        }
+        let clip = self.timeline.tracks.iter().flat_map(|t| t.clips()).find(|c| c.id == id)?;
+        let items: BTreeSet<Id> = clip
+            .graphics()?
+            .layers
+            .iter()
+            .map(|l| l.id)
+            .filter(|i| self.item_lanes.selected_items.contains(i))
+            .collect();
+        (!items.is_empty()).then_some((id, items))
+    }
+
+    /// Delete with items picked in an open lane; `None` when none are (Delete then means the clips). A locked track keeps
+    /// them.
+    pub(crate) fn delete_picked_items(&mut self) -> Option<Vec<TimelineAction>> {
+        let (clip, items) = self.picked_lane_items()?;
+        let locked = self.timeline.tracks.iter().any(|t| t.is_locked && t.clips().iter().any(|c| c.id == clip));
+        Some(if locked { Vec::new() } else { vec![TimelineAction::DeleteItems { clip, items }] })
+    }
+
+    /// A press on the clips themselves: an item picked in an open lane is let go, the press means the whole Graphic.
+    pub(crate) fn leave_item_lanes(&mut self) -> Option<TimelineAction> {
+        let clip = self.item_lanes.selected_clip.filter(|id| self.item_lanes.open.contains(id))?;
+        if self.item_lanes.selected_items.is_empty() {
+            return None;
+        }
+        self.set_item_selection(None, BTreeSet::new());
+        Some(TimelineAction::SelectItems { clip, items: BTreeSet::new() })
     }
 
     // MARK: Keys (Cmd+D duplicate, Cmd+C copy range, Cmd+V paste range)

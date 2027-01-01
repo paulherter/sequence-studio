@@ -1,10 +1,10 @@
 // Swift: EffectSearchTerms.swift
-//! Other names an effect is searched by in the Effects panel (lowercase). The shown title stays the one name; these only
+//! Other names an effect is searched by in the Effects panel and in Quick Apply (lowercase). The shown title stays the one name; these only
 //! widen the search, so someone who types what the effect does ("steady", "shake") or the other spelling finds it.
 
+use crate::EffectDragPayload;
 use sq_core_model::ClipEffect;
 use sq_core_model::TransitionKind;
-use sq_editor_session::EffectDragPayload;
 
 /// The extra search names of effect kinds.
 pub enum EffectSearchTerms {}

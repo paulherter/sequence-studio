@@ -136,6 +136,8 @@ impl ShellCommands {
             C::Insert | C::Overwrite => p.panels_loaded && p.can_place_source,
             C::EnableClip | C::Duplicate | C::MoveSelectionUp | C::MoveSelectionDown | C::Group => !selection_empty,
             C::Ungroup => !session.selected_group_clips().is_empty(),
+            C::Combine => !selection_empty,
+            C::Unnest => !session.selected_nested_clips().is_empty(),
             C::Bundle => session.bundle_menu_state().can_bundle,
             C::Unbundle => session.bundle_menu_state().can_unbundle,
             C::MakeSubclip => p.source_media_loaded || p.project_selected_media == 1,
@@ -307,8 +309,10 @@ impl ShellCommands {
             C::PlayPause => session.play_pause(),
             C::StepBackward => session.step_frames(-1),
             C::StepForward => session.step_frames(1),
-            C::StepBackward5 | C::StepBackward10 => session.step_frames(-10),
-            C::StepForward5 | C::StepForward10 => session.step_frames(10),
+            C::StepBackward5 => session.step_frames(-sq_core_time::step_status::LARGE),
+            C::StepForward5 => session.step_frames(sq_core_time::step_status::LARGE),
+            C::StepBackward10 => session.step_frames(-10), // Final Cut's own jump
+            C::StepForward10 => session.step_frames(10),
             C::PlayToOut => {
                 if !session.play_to_out() {
                     return Some("Move the playhead before the Out point first.".to_string());

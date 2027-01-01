@@ -47,8 +47,9 @@ pub struct MediaPolicyDefaults {
 }
 
 impl Default for MediaPolicyDefaults {
+    /// Files are used where they lie, as in Premiere: a shoot is never copied unless the user chose it.
     fn default() -> MediaPolicyDefaults {
-        MediaPolicyDefaults { outside: OutsideMediaMode::Ask, copy_library_items: true, watch_folder: true }
+        MediaPolicyDefaults { outside: OutsideMediaMode::Leave, copy_library_items: true, watch_folder: true }
     }
 }
 
@@ -59,9 +60,9 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn defaults_ask_copy_and_watch() {
+    fn defaults_leave_files_in_place_copy_library_items_and_watch() {
         let d = MediaPolicyDefaults::default();
-        assert_eq!((d.outside, d.copy_library_items, d.watch_folder), (OutsideMediaMode::Ask, true, true));
+        assert_eq!((d.outside, d.copy_library_items, d.watch_folder), (OutsideMediaMode::Leave, true, true));
     }
 
     #[test]

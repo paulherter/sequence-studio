@@ -51,3 +51,4 @@ pub mod text_template;
 pub mod text_template_resize;
 pub mod text_units_layout;
 pub mod text_word_rects;
+pub mod typewriter_cursor;

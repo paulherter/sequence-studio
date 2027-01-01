@@ -1,0 +1,7 @@
+# sha256 of the five EdgeTAM ONNX parts (FP32, Tools/SubjectMaskSpike/python/export_onnx.py from Meta's edgetam.pt, sha256
+# ed2d4850b8792c239689b043c47046ec239b6e808a3d9b6ae676c803fd8780df). Same values as packaging/windows/build-installer.ps1.
+9c3607434154f86589df0cd625496e064867bfbf0f1b6102e7a8a289b9afe6a4  edgetam_encoder.onnx
+97ec09e63dde9dd43f7fa99de571ecd9dbf0ff5449eee06e613d731a81af285a  edgetam_decoder.onnx
+f505728919400e3822d853439d2883357605b7bfd0ad67cdc94a13ef5f810374  edgetam_decoder_box.onnx
+aa12fd604a7439b07d1b18a08d95fc938cbd652435988c07d9983042640d1add  edgetam_mem_encoder.onnx
+e87fd2364bb8be889cfd20b9a2a4a35058cbd6570852560b6900f3a62d2b870c  edgetam_mem_attention.onnx

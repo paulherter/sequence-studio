@@ -524,7 +524,9 @@ mod tests {
         assert!(std::fs::write(&path, &data).is_ok());
         let reader = MxfFileReader::open(&path).map(Arc::new);
         assert!(reader.is_some());
-        let Some(reader) = reader else { return };
+        let Some(reader) = reader else {
+            sq_os::skip_test!("not checked: let Some(reader) = reader");
+        };
         let (file, memory) = (MxfBytes::from_reader(reader), MxfBytes::new(data.clone()));
         let offsets =
             (4088..4101).chain(8185..8196).chain([0, data.len() - 8, data.len() - 7, data.len() - 1, data.len()]);

@@ -51,6 +51,12 @@ Panels are tabs you can dock, resize, maximize or pull out into their own window
 
 The full tour of the panels, their focus keys, the monitors, the Library and the timeline header is in [Getting started](getting-started.md#a-tour-of-the-window). Keys can be changed in [Shortcuts](shortcuts.md).
 
+### Menus and keys
+
+- A menu that is longer than the window shows scroll arrows at the edge that hides rows. A menu that fits the window slides up instead of being cut off at the bottom.
+- The cutting keys work whichever panel has the focus. While you type in a field or in a text on the picture, letters go into the text and never run a command.
+- Tab moves through the fields and buttons of a dialog.
+
 ### Not sure yet
 
 - The factory position of each panel in each built-in workspace.
@@ -60,7 +66,7 @@ The full tour of the panels, their focus keys, the monitors, the Library and the
 - **Panel identity**: `PanelID` in `crates/sq-uikit/src/panel_id.rs` (16 panels, `PanelID::ALL`). Tools is the column left of the timeline. Steps and the Sources panel are dock tabs of the Color layouts only.
 - **Dock**: `crates/sq-draw-shell/src/shell_dock.rs` draws the dockable layout (one card per tab group, tab strips, divider drags, tab drag onto a group edge). `shell_dock_shell.rs` holds the Window menu's workspace and panel rows and the panel commands (Show panel, Maximize, Reset to Saved Layout, next or previous panel). `shell_floating.rs` handles floating panels; Reset to Saved Layout puts every floating panel back.
 - **Workspaces**: `WorkspaceStore` in `crates/sq-editor-session/src/es10_workspace/store.rs` knows which workspaces exist, which one shows (`WorkspacePage`: Edit or Color), the workspace each project opens in and the floating windows. Layout types are in `layout.rs`, docking in `docking.rs`.
-- **Panel hosts**: `crates/sq-app-hosts/src/root.rs` owns every panel host in one `AppHost`; the dock gives a host its content frame, and panels without a host draw a placeholder card. Input goes to the dialog, then the menu, then the dock, then the hosts top-most first. Window chrome (title row, status bar, error line) is in `crates/sq-app-hosts/src/chrome/`.
+- **Panel hosts**: `crates/sq-app-hosts/src/root.rs` owns every panel host in one `AppHost`; the dock gives a host its content frame, and panels without a host draw a placeholder card. Input goes to the dialog, then the menu, then the dock, then the hosts top-most first. `AppRoot` holds back edits that come through the edit API while a mouse button is down (`pointer_held`) and sends the Program picture's size in pixels to the playback engine (`view_px`), so playback draws no more pixels than the monitor shows. Window chrome (title row, status bar, error line) is in `crates/sq-app-hosts/src/chrome/`.
 - **Menus**: `shell_menu_bar.rs`, `menu_bar.rs`, `menu_controller.rs`. Command names are in `crates/sq-uikit/src/editor_command.rs`.
 - **Tests**: `crates/sq-draw-shell/src/tests*.rs`, `crates/sq-app-hosts/src/chrome/tests.rs`, `crates/sq-editor-session/src/es10_workspace/tests/workspace.rs` and `store.rs`.
 - **Extension points**: a new panel is a `PanelID` case plus a host in `sq-app-hosts` and a Window menu row.

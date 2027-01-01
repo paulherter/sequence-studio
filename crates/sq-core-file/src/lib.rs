@@ -139,6 +139,11 @@ impl<'a> ProjectFile<'a> {
         let v84 = if seen.tilt { base.max(V84) } else { base };
         let format_version = if seen.follow_edge_padding { v84.max(V85) } else { v84 };
         let mut encoded = encoded?;
+        // JSON has no NaN or infinity: one such number out of a calculation is written as `null` and the file would not
+        // open again. The value goes, so it reads back as its default; the clip and the rest of the project stay.
+        if holds_null(&encoded) && self.decode_project(&encoded).is_none() {
+            drop_nulls(&mut encoded);
+        }
         whole_numbers_as_integers(&mut encoded);
         // Keys the file had at any level that the model has no field for go back where they were.
         if let Some(extras) = p.file_extras.0.as_deref() {
@@ -192,6 +197,27 @@ impl<'a> ProjectFile<'a> {
         Self::plain_paths(&mut project);
         Self::adopt_file_keys(&mut project, &obj, &file_project);
         Ok(project)
+    }
+}
+
+fn holds_null(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::Array(a) => a.iter().any(holds_null),
+        Value::Object(o) => o.values().any(holds_null),
+        _ => false,
+    }
+}
+
+/// Removes keys whose value is `null`; in a list, where the places count, it becomes 0.
+fn drop_nulls(v: &mut Value) {
+    match v {
+        Value::Array(a) => a.iter_mut().for_each(|e| if e.is_null() { *e = Value::from(0) } else { drop_nulls(e) }),
+        Value::Object(o) => {
+            o.retain(|_, e| !e.is_null());
+            o.values_mut().for_each(drop_nulls);
+        }
+        _ => {}
     }
 }
 

@@ -27,6 +27,8 @@ mod tests_flow_temporal;
 #[cfg(test)]
 mod tests_scope_look;
 #[cfg(test)]
+mod tests_shutter;
+#[cfg(test)]
 mod tests_tree;
 
 pub use hooks::ClipEffectHooks;

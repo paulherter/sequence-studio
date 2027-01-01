@@ -45,8 +45,40 @@ pub fn set_provider(p: Provider) {
     let _ = PROVIDER.set(p);
 }
 
+thread_local! {
+    static RECENT: std::cell::RefCell<Option<(std::time::Instant, Option<Arc<ActiveKeyboard>>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The answer of `ask`, asked again when the last one of this thread is older than half a second: a frame full of labels
+/// asks once, and a layout the user switches to counts almost at once.
+pub fn recent(ask: impl FnOnce() -> Option<ActiveKeyboard>) -> Option<Arc<ActiveKeyboard>> {
+    let kept = RECENT.with(|r| r.borrow().clone());
+    if let Some((_, k)) = kept.filter(|(at, _)| at.elapsed() < std::time::Duration::from_millis(500)) {
+        return k;
+    }
+    let k = ask().map(Arc::new);
+    RECENT.with(|r| *r.borrow_mut() = Some((std::time::Instant::now(), k.clone())));
+    k
+}
+
+thread_local! {
+    static OVERRIDE: std::cell::RefCell<Option<Arc<ActiveKeyboard>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` with [`active`] answering `k` on this thread (tests that type on another keyboard than the one plugged in).
+pub fn with_override<R>(k: ActiveKeyboard, f: impl FnOnce() -> R) -> R {
+    let before = OVERRIDE.with(|o| o.replace(Some(Arc::new(k))));
+    let out = f();
+    OVERRIDE.with(|o| o.replace(before));
+    out
+}
+
 /// The active layout, `None` when no backend is registered or the system does not say.
 pub fn active() -> Option<Arc<ActiveKeyboard>> {
+    if let Some(k) = OVERRIDE.with(|o| o.borrow().clone()) {
+        return Some(k);
+    }
     PROVIDER.get().and_then(|p| p())
 }
 
@@ -165,6 +197,23 @@ pub fn builtin_probes(id: &str) -> Option<Vec<KeyProbe>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frame_of_labels_asks_the_system_once() {
+        let asked = std::cell::Cell::new(0);
+        let ask = || {
+            recent(|| {
+                asked.set(asked.get() + 1);
+                Some(ActiveKeyboard::from_id("de"))
+            })
+        };
+        assert!(ask().is_some_and(|k| k.is_german()));
+        assert!(ask().is_some());
+        assert_eq!(asked.get(), 1);
+        std::thread::sleep(std::time::Duration::from_millis(550));
+        assert!(ask().is_some());
+        assert_eq!(asked.get(), 2, "a layout switched to counts");
+    }
 
     #[test]
     fn layout_names_of_every_system_become_one_id() {

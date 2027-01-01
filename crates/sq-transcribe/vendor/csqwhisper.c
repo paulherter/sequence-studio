@@ -108,6 +108,10 @@ typedef whisper_token (*FnTokenId)(struct whisper_context *, int, int);
 typedef whisper_token (*FnEot)(struct whisper_context *);
 
 static HMODULE module = NULL;
+/* Set only when every function is bound and the CPU backends are loaded. One lock covers the one-time load and the read of
+   `loaded`: a thread that asked "is it there?" while another was still binding used to see a half-filled table. */
+static int loaded = 0;
+static SRWLOCK init_lock = SRWLOCK_INIT;
 static FnInit f_init; static FnCtxParams f_ctx_params; static FnFullParams f_full_params; static FnFree f_free;
 static FnFreeParams f_free_params, f_free_ctx_params; static FnFull f_full; static FnCount f_nseg; static FnCount2 f_ntok;
 static FnText f_text; static FnT f_t0, f_t1; static FnP f_p; static FnTokenId f_id; static FnEot f_eot;
@@ -163,8 +167,8 @@ static HMODULE find_module(const char *dir) {
 
 #define BIND(var, type, name) do { var = (type)GetProcAddress(module, name); if (!var) { say(err, cap, "whisper.dll has no ", name); module = NULL; return 1; } } while (0)
 
-int sqwh_load(const char *dir, char *err, int cap) {
-    if (module && f_full) return 0;
+static int load_locked(const char *dir, char *err, int cap) {
+    if (loaded) return 0;
     module = find_module(dir);
     if (!module) { say(err, cap, "whisper.dll not found", NULL); return 1; }
     BIND(f_init, FnInit, "whisper_init_from_file_with_params");
@@ -189,10 +193,23 @@ int sqwh_load(const char *dir, char *err, int cap) {
     FnLoadAll load_all = ggml ? (FnLoadAll)GetProcAddress(ggml, "ggml_backend_load_all_from_path") : NULL;
     if (!load_all) { say(err, cap, "ggml.dll has no ", "ggml_backend_load_all_from_path"); module = NULL; return 1; }
     load_all(module_dir);
+    loaded = 1;
     return 0;
 }
 
-int sqwh_available(void) { return module && f_full ? 1 : 0; }
+int sqwh_load(const char *dir, char *err, int cap) {
+    AcquireSRWLockExclusive(&init_lock);
+    int rc = load_locked(dir, err, cap);
+    ReleaseSRWLockExclusive(&init_lock);
+    return rc;
+}
+
+int sqwh_available(void) {
+    AcquireSRWLockExclusive(&init_lock);
+    int ready = loaded;
+    ReleaseSRWLockExclusive(&init_lock);
+    return ready;
+}
 
 sqwh_context *sqwh_open(const char *model, int threads, char *err, int cap) {
     (void)threads;

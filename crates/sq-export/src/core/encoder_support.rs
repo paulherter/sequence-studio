@@ -3,10 +3,11 @@
 //! into the options asked for and the missing ones into plain words. Pure: tests feed a fake probe.
 
 use super::delivery::DeliveryCheck;
+use super::preset::ExportPreset;
 use super::settings::{ExportSettings, VideoCodec, VideoProfile};
 use sq_media_ffmpeg::encode::{Wish, cached, missing};
 // Re-exported for `ExportDialogModel::set_probe_state`, which lets a test play a computer with other encoders.
-pub use sq_media_ffmpeg::encode::{Probe, ProbeKind, ProbeState, caps_of};
+pub use sq_media_ffmpeg::encode::{Probe, ProbeKind, ProbeState, answered, caps_of};
 
 /// The options an encoder can lack (re-exported for the sheet).
 pub use sq_media_ffmpeg::encode::Missing;
@@ -66,12 +67,39 @@ pub fn wish_of(s: &ExportSettings) -> Wish {
     }
 }
 
+/// This computer has no software encoder for the codec and depth of `s` (the Mac's FFmpeg has none for H.264 and HEVC).
+/// Then hardware encoding is not a choice: the sheet does not ask, and a stored "off" means nothing.
+pub fn software_encoder_missing(s: &ExportSettings, state: impl Fn(ProbeKind) -> ProbeState) -> bool {
+    let video = s.audio_only.is_none() && s.frame_output.is_none() && !s.video.codec.is_pro_res();
+    video && state(ProbeKind { hardware: false, ..probe_kind_of(s) }) == ProbeState::NoEncoder
+}
+
+/// The one decision about "hardware encoding off", for the sheet, the presets, the command line and the export: it holds
+/// only where a software encoder exists. Returns whether `s` was changed to hardware.
+pub fn settle_encoder(s: &mut ExportSettings, state: impl Fn(ProbeKind) -> ProbeState) -> bool {
+    let changed = !s.video.hardware_encoding && software_encoder_missing(s, state);
+    s.video.hardware_encoding |= changed;
+    changed
+}
+
+/// The preset this computer exports `p` with: one that lives from the software encoder ("Best quality at size") falls to
+/// Match Source H.264 where there is none, which has the same size, frame rate and bitrate in one pass.
+pub fn preset_here(p: ExportPreset, state: impl Fn(ProbeKind) -> ProbeState) -> ExportPreset {
+    if settle_encoder(&mut p.settings(), state) { ExportPreset::MATCH_SOURCE } else { p }
+}
+
 /// What the refused export says when no encoder of the chosen codec (or depth) opens: what is missing, what to pick.
 pub fn no_encoder_message(s: &ExportSettings) -> String {
+    let limit = DeliveryCheck::hardware_size_limit(s.video.codec);
+    if s.video.width.max(s.video.height) > limit {
+        let codec = if s.video.codec == VideoCodec::Hevc { "HEVC" } else { "H.264" };
+        return format!(
+            "This computer has no {codec} encoder for pictures above {limit} px, so this file cannot be exported. \
+             Choose a smaller size, or another format."
+        );
+    }
     let (what, instead) = match (s.video.codec, wish_of(s).ten_bit) {
-        (VideoCodec::Hevc, true) => {
-            ("10-bit HEVC (Main 10 or HDR)", "Turn on hardware encoding, or choose HEVC Main, H.264 or ProRes instead.")
-        }
+        (VideoCodec::Hevc, true) => ("10-bit HEVC (Main 10 or HDR)", "Choose HEVC Main, H.264 or ProRes instead."),
         (VideoCodec::Hevc, false) => ("HEVC", "Choose H.264 or ProRes instead."),
         _ => ("H.264", "Choose HEVC or ProRes instead."),
     };
@@ -96,11 +124,18 @@ impl EncoderSupport {
     }
 
     /// `of` with the probe's answers supplied by `state` (the sheet model injects them, so a test can play any computer).
-    pub fn of_with(s: &ExportSettings, state: impl FnOnce(ProbeKind) -> ProbeState) -> Option<EncoderSupport> {
+    pub fn of_with(s: &ExportSettings, state: impl Fn(ProbeKind) -> ProbeState) -> Option<EncoderSupport> {
         if s.audio_only.is_some() || s.frame_output.is_some() || s.video.codec.is_pro_res() {
             return None;
         }
-        match state(probe_kind_of(s)) {
+        let mut s = s.clone();
+        settle_encoder(&mut s, &state);
+        let s = &s;
+        let mut kind = probe_kind_of(s);
+        // The HEVC size limit is a rule of thumb (VideoToolbox writes 8640 px): with no software encoder to turn to, the
+        // hardware is asked anyway and the export says so if it refuses. The H.264 limit is hard.
+        kind.hardware |= kind.hevc && software_encoder_missing(s, &state);
+        match state(kind) {
             ProbeState::Pending => None,
             ProbeState::NoEncoder => Some(EncoderSupport::none(s)),
             ProbeState::Found(p) => Some(EncoderSupport::from_probe(s, &p)),
@@ -243,7 +278,9 @@ mod tests {
         assert!(!none.has_encoder() && !none.can(Missing::TenBit) && none.can(Missing::Encoder));
         assert!(none.note().contains("no 10-bit HEVC encoder"));
         let msg = no_encoder_message(&s);
-        assert!(msg.contains("10-bit HEVC") && msg.contains("hardware encoding") && msg.contains("H.264"), "{msg}");
+        assert!(msg.contains("10-bit HEVC") && msg.contains("H.264"), "{msg}");
+        // Refused means hardware has none either: the message names no switch the sheet does not show.
+        assert!(!msg.contains("hardware encoding"), "{msg}");
         // Plain H.264 / HEVC: the whole format is missing; the message never offers MPEG-4.
         let mut h = ExportPreset::MATCH_SOURCE.settings();
         h.video.codec = VideoCodec::H264;
@@ -295,7 +332,7 @@ mod tests {
     }
 
     #[test]
-    fn main_10_without_hardware_finds_no_encoder_but_with_hardware_it_does() {
+    fn main_10_without_hardware_takes_the_hardware_when_there_is_no_software_encoder() {
         let mut s = hevc10();
         s.video.hardware_encoding = false;
         // The Windows VM: the probe of 10-bit HEVC with hardware off found nothing.
@@ -304,11 +341,65 @@ mod tests {
             _ => ProbeState::Found(probe("hevc_mf")),
         };
         let off = EncoderSupport::of_with(&s, vm).expect("the probe answered");
-        assert!(!off.has_encoder() && !off.can(Missing::TenBit));
+        assert!(off.has_encoder() && off.can(Missing::TenBit), "the export runs, in hardware");
+        // Nothing at all for 10-bit: refused, whatever the switch says.
+        assert!(!EncoderSupport::of_with(&s, |_| ProbeState::NoEncoder).expect("answered").has_encoder());
         s.video.hardware_encoding = true;
         let on = EncoderSupport::of_with(&s, vm).expect("the probe answered");
         assert!(on.has_encoder() && on.can(Missing::TenBit));
         // Before the probe ran nothing is restricted.
         assert!(EncoderSupport::of_with(&s, |_| ProbeState::Pending).is_none());
+    }
+
+    /// The Mac: H.264 and HEVC only in hardware.
+    fn mac(k: ProbeKind) -> ProbeState {
+        if k.hardware { ProbeState::Found(probe("h264_videotoolbox")) } else { ProbeState::NoEncoder }
+    }
+
+    /// A computer with both kinds of encoder.
+    fn both(k: ProbeKind) -> ProbeState {
+        ProbeState::Found(probe(if k.hardware { "h264_nvenc" } else { "libopenh264" }))
+    }
+
+    #[test]
+    fn hardware_off_holds_only_where_a_software_encoder_exists() {
+        let mut off = ExportPreset::MATCH_SOURCE.settings();
+        off.video.hardware_encoding = false;
+        let mut s = off.clone();
+        assert!(!settle_encoder(&mut s, both) && !s.video.hardware_encoding);
+        assert!(!settle_encoder(&mut s, |_| ProbeState::Pending) && !s.video.hardware_encoding);
+        assert!(settle_encoder(&mut s, mac) && s.video.hardware_encoding);
+        assert!(EncoderSupport::of_with(&off, mac).expect("answered").has_encoder(), "the sheet lets it run");
+        // ProRes has its own software encoder everywhere.
+        off.video.codec = VideoCodec::ProRes422;
+        assert!(!settle_encoder(&mut off, mac));
+    }
+
+    #[test]
+    fn a_preset_of_the_software_encoder_falls_to_the_one_pass_preset_of_the_same_size_and_rate() {
+        let best = ExportPreset::BEST_AT_SIZE;
+        assert_eq!(preset_here(best, both), best);
+        let stand_in = preset_here(best, mac);
+        assert_eq!(stand_in, ExportPreset::MATCH_SOURCE);
+        let (a, b) = (best.settings().video, stand_in.settings().video);
+        assert_eq!(
+            (a.width, a.height, a.frame_duration, &a.bitrate),
+            (b.width, b.height, b.frame_duration, &b.bitrate)
+        );
+        for p in ExportPreset::all().into_iter().filter(|p| *p != best) {
+            assert_eq!(preset_here(p, mac), p);
+        }
+    }
+
+    #[test]
+    fn a_picture_too_large_for_the_hardware_says_so() {
+        let mut s = ExportPreset::MATCH_SOURCE.settings();
+        (s.video.width, s.video.height) = (7680, 4320);
+        assert!(!EncoderSupport::of_with(&s, mac).expect("answered").has_encoder());
+        assert!(no_encoder_message(&s).contains("above 4096 px"), "{}", no_encoder_message(&s));
+        // HEVC above the assumed limit is tried.
+        s.video.codec = VideoCodec::Hevc;
+        (s.video.width, s.video.height) = (8640, 4320);
+        assert!(EncoderSupport::of_with(&s, mac).expect("answered").has_encoder());
     }
 }

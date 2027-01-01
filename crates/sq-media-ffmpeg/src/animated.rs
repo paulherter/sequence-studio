@@ -553,7 +553,7 @@ mod tests {
     #[test]
     fn gif_becomes_a_prores_strip_with_the_gif_timing() {
         if !crate::shim::AVAILABLE {
-            return;
+            sq_os::skip_test!("not checked: the FFmpeg shim is not linked");
         }
         let dir = temp("gif-strip");
         let gif = dir.join("a.gif");
@@ -565,7 +565,7 @@ mod tests {
     #[test]
     fn apng_becomes_a_prores_strip_with_the_apng_timing() {
         if !crate::shim::AVAILABLE {
-            return;
+            sq_os::skip_test!("not checked: the FFmpeg shim is not linked");
         }
         let dir = temp("apng-strip");
         let file = dir.join("a.png");
@@ -693,7 +693,7 @@ mod tests {
     #[test]
     fn animated_webp_becomes_a_strip_with_its_timing() {
         if !crate::shim::AVAILABLE {
-            return;
+            sq_os::skip_test!("not checked: the FFmpeg shim is not linked");
         }
         let dir = temp("webp-strip");
         let file = dir.join("a.webp");
@@ -718,13 +718,13 @@ mod tests {
     #[test]
     fn stills_of_every_sequence_format_decode_to_rgba() {
         if !crate::shim::AVAILABLE {
-            return;
+            sq_os::skip_test!("not checked: the FFmpeg shim is not linked");
         }
         let dir = temp("still-formats");
         for ext in ["png", "tif", "dpx", "tga", "exr"] {
             let file = dir.join(format!("r.{ext}"));
             if !make(&["-f", "lavfi", "-i", "color=c=0xFF0000:s=16x12", "-frames:v", "1"], &file) {
-                eprintln!("skipped {ext}: ffmpeg cannot write it");
+                sq_os::errln!("skipped {ext}: ffmpeg cannot write it");
                 continue;
             }
             let (w, h) = crate::shim::image_size(&file).expect("size");
@@ -739,7 +739,7 @@ mod tests {
     #[test]
     fn numbered_stills_become_one_strip_at_the_sequence_rate() {
         if !crate::shim::AVAILABLE {
-            return;
+            sq_os::skip_test!("not checked: the FFmpeg shim is not linked");
         }
         let dir = temp("sequence");
         let mut frames = Vec::new();
@@ -748,7 +748,9 @@ mod tests {
             // The last frame is smaller: it is fitted into the first one's size.
             let size = if i == 5 { "8x6" } else { "16x12" };
             if !make(&["-f", "lavfi", "-i", &format!("color=c=0x{:02X}0000:s={size}", i * 40), "-frames:v", "1"], &f) {
-                return;
+                sq_os::skip_test!(
+                    "not checked: if !make(&[-f, lavfi, -i, &format!(color=c=0x:02X0000:s=size, i * 40),"
+                );
             }
             frames.push(f);
         }

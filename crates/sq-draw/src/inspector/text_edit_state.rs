@@ -246,6 +246,9 @@ impl TextEditState {
                 if modifiers.contains(InputModifiers::COMMAND) {
                     return self.command(c, shift, cx);
                 }
+                if c.is_control() {
+                    return Outcome::Ignored; // Tab moves on, it is never text
+                }
                 self.insert(&c.to_string());
                 Outcome::Edited
             }
@@ -673,6 +676,15 @@ mod tests {
         let mut e = TextEditState::with_select_all("", false);
         assert_eq!(e.handle(InputKey::Character('y'), InputModifiers::NONE, &mut cx), Outcome::Edited);
         assert_eq!(e.string(), "z");
+    }
+
+    #[test]
+    fn tab_is_never_typed_into_a_field() {
+        let mut e = TextEditState::with_select_all("ab", false);
+        for m in [InputModifiers::NONE, InputModifiers::SHIFT] {
+            assert_eq!(e.handle(InputKey::Character('\t'), m, &mut UiCx::new()), Outcome::Ignored);
+        }
+        assert_eq!(e.string(), "ab");
     }
 
     #[test]

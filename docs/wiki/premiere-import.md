@@ -30,6 +30,10 @@ You can open the report again later with File > Project > Import Checklist…. T
 | Position, scale, rotation and opacity, with keyframes | Partly |
 | Basic color corrections (temperature, tint, exposure, contrast, saturation and more) | Partly |
 | Cross dissolves and fades | Yes |
+| Masks under Opacity or on an effect | Yes; a mask without points is left out |
+| Track Matte Key | Yes, as a Picture mask of the matte track; left out when the matte track is missing |
+| Basic 3D | Partly: Swivel and Tilt become the clip's tilt |
+| Warp Stabilizer, Gyroflow | Partly: they become the Stabilizer. Analyze the clip again; not every setting comes over |
 | Text and graphics clips | Partly |
 | Audio gain, track volume, pan, mute | Yes |
 | Noise Reduction, Multiband Compressor, Parametric EQ | Yes |
@@ -38,7 +42,7 @@ You can open the report again later with File > Project > Import Checklist…. T
 
 ### What does not come over
 
-Warp Stabilizer, 3D effects and Track Matte are not imported yet. Masks, some shapes and graphic groups are only approximated, and a Mirror that follows a scaled Transform is dropped (the import report says so). Adjustment layers, Mosaic and other Mirror effects do come over. Effects Sequence Studio does not have are left out.
+3D effects other than Basic 3D are not imported. Some shapes and graphic groups are only approximated, and a Mirror that follows a scaled Transform is dropped (the import report says so). Adjustment layers, Mosaic and other Mirror effects do come over. Effects Sequence Studio does not have are left out.
 
 ### The import report
 

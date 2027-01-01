@@ -31,6 +31,7 @@ struct Options {
     notarize: bool,
     dmg: bool,
     no_smoke: bool,
+    release: bool,
 }
 
 fn parse(args: &[String]) -> Result<Options, String> {
@@ -41,9 +42,10 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--notarize" => o.notarize = true,
             "--dmg" => o.dmg = true,
             "--no-smoke" => o.no_smoke = true,
+            "--release" => o.release = true,
             other => {
                 return Err(format!(
-                    "unknown option {other}; usage: cargo xtask package [--sign] [--notarize] [--dmg] [--no-smoke]"
+                    "unknown option {other}; usage: cargo xtask package [--sign] [--notarize] [--dmg] [--no-smoke] [--release]"
                 ));
             }
         }
@@ -221,11 +223,21 @@ fn smoke(app: &Path, fonts: &Path, out_dir: &Path) -> Result<(), String> {
     let _ = std::fs::remove_file(&shot);
     let exe = app.join("Contents/MacOS").join(APP_NAME);
     // shortcut: the binary finds the fonts through SQ_FONTS or its build-time path; see packaging/macos/README.md.
-    run(Command::new(exe).env("SQ_FONTS", fonts).arg("--ui-shot").arg(&shot).args(["--size", "800x500"]))?;
+    // The app refuses an automated run on the real support folder: the smoke gets its own new one.
+    let support = out_dir.join("smoke-support");
+    let _ = std::fs::remove_dir_all(&support);
+    std::fs::create_dir_all(&support).map_err(|e| e.to_string())?;
+    run(Command::new(exe)
+        .env("SQ_FONTS", fonts)
+        .env("SQ_SUPPORT_DIR", &support)
+        .arg("--ui-shot")
+        .arg(&shot)
+        .args(["--size", "800x500"]))?;
     let len = std::fs::metadata(&shot).map(|m| m.len()).map_err(|e| format!("no shot written: {e}"))?;
     if len < 1000 {
         return Err(format!("{} is only {len} bytes", shot.display()));
     }
+    let _ = std::fs::remove_dir_all(&support);
     println!("smoke ok: {} ({len} bytes)", shot.display());
     Ok(())
 }
@@ -268,15 +280,16 @@ pub fn run_package(args: &[String]) -> Result<(), String> {
         cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
             .arg(script)
             .args(channel.windows_script_args(&workspace_version(&root), &date));
+        // The installer's file names carry `<branch>-<sha>` instead of the build minute (a release has none).
+        let release = args.iter().any(|a| a == "--release");
+        if let Some(l) = crate::buildid::build_label(&root, &workspace_version(&root), release) {
+            cmd.args(["-Stamp", &l]);
+        }
         cmd.args(args.iter().filter(|a| *a == "--sign").map(|_| "-Sign"));
         // The exe must delay-load the FFmpeg DLLs (sq-media-ffmpeg/build.rs): a missing tool fails the build.
         cmd.env("SQ_REQUIRE_DELAYLOAD", "1");
-        // shortcut: the new setup program (sq-setup-engine) has the Stable names built in (plan.rs consts), so a Nightly
-        // installer is the Inno one until the engine reads the channel; upgrade when the Windows installer takes a channel.
+        // The setup program takes the channel at build time (SQ_CHANNEL, below): Nightly gets its own names and records.
         cmd.args(args.iter().filter(|a| *a == "--inno").map(|_| "-Inno"));
-        if channel != Channel::Stable && !args.iter().any(|a| a == "--inno") {
-            cmd.arg("-Inno");
-        }
         cmd.env("SQ_CHANNEL", channel.id()).env("SQ_BUILD_VERSION", channel.version(&workspace_version(&root), &date));
         // `--release`: file names without the build stamp (SequenceStudio-Setup-<version>.exe).
         cmd.args(args.iter().filter(|a| *a == "--release").map(|_| "-Release"));
@@ -326,7 +339,7 @@ pub fn run_package(args: &[String]) -> Result<(), String> {
         .replace("@VERSION@", &channel.version(&workspace_version(&root), &date))
         .replace("@BUNDLE_ID@", channel.bundle_id())
         .replace("@NAME@", channel.display_name())
-        .replace("@BUILD@", "1");
+        .replace("@BUILD@", &channel.bundle_build(&workspace_version(&root), &date));
     std::fs::write(app.join("Contents/Info.plist"), plist).map_err(|e| e.to_string())?;
     std::fs::copy(pk.join(channel.mac_icon()), resources.join("AppIcon.icns")).map_err(|e| e.to_string())?;
     std::fs::write(app.join("Contents/PkgInfo"), "APPL????").map_err(|e| e.to_string())?;
@@ -373,20 +386,7 @@ pub fn run_package(args: &[String]) -> Result<(), String> {
     let models = std::env::var_os("SQ_SUBJECT_MASK_MODELS")
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join("Tools/SubjectMaskSpike/work/models-onnx"));
-    let names = ["encoder", "decoder", "decoder_box", "mem_encoder", "mem_attention"];
-    if names.iter().all(|n| models.join(format!("edgetam_{n}.onnx")).exists()) {
-        let dest = resources.join("SubjectMask");
-        std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
-        for n in names {
-            let f = format!("edgetam_{n}.onnx");
-            std::fs::copy(models.join(&f), dest.join(&f)).map_err(|e| format!("{f}: {e}"))?;
-        }
-    } else {
-        println!(
-            "== models: no EdgeTAM ONNX parts in {} (set SQ_SUBJECT_MASK_MODELS); Magic Mask will report them missing",
-            models.display()
-        );
-    }
+    crate::required::bundle_subject_mask(&models, &resources.join("SubjectMask"))?;
 
     let mut extra = Vec::new();
     if let Some(f) = std::env::var_os("SQ_FFMPEG") {
@@ -428,7 +428,7 @@ pub fn run_package(args: &[String]) -> Result<(), String> {
         notarize(&app, &out)?;
     }
     if opts.dmg {
-        make_dmg(&root, &app, &out, opts.sign.then_some(id.as_str()), opts.notarize, channel, &date)?;
+        make_dmg(&root, &app, &out, &id, channel, &date, &opts)?;
     }
     println!("package ok: {}", app.display());
     Ok(())
@@ -439,14 +439,24 @@ fn make_dmg(
     root: &Path,
     app: &Path,
     out: &Path,
-    sign_id: Option<&str>,
-    notarize: bool,
+    id: &str,
     channel: Channel,
     date: &str,
+    opts: &Options,
 ) -> Result<(), String> {
-    // Every DMG gets its own name (version + local date and time), so a stale copy in Downloads is never mistaken for it.
-    let stamp = run(Command::new("date").arg("+%Y%m%d-%H%M"))?.trim().to_string();
-    let dmg = out.join(format!("{} {} {stamp}.dmg", channel.display_name(), channel.version(&workspace_version(root), date)));
+    let (sign_id, notarize, release) = (opts.sign.then_some(id), opts.notarize, opts.release);
+    // Every DMG gets its own name (version + `<branch>-<sha>`), so a stale copy in Downloads is never mistaken for it;
+    // a release (`--release` or HEAD on the tag) has the clean version-only name; no git and no label: the build minute.
+    let version = channel.version(&workspace_version(root), date);
+    let stamp = match crate::buildid::build_label(root, &version, release) {
+        Some(l) => Some(l),
+        None if release => None,
+        None => Some(run(Command::new("date").arg("+%Y%m%d-%H%M"))?.trim().to_string()),
+    };
+    let dmg = out.join(match stamp {
+        Some(st) => format!("{} {version} {st}.dmg", channel.display_name()),
+        None => format!("{} {version}.dmg", channel.display_name()),
+    });
     let stage = out.join("dmg");
     let _ = std::fs::remove_dir_all(&stage);
     std::fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
@@ -491,10 +501,10 @@ fn make_dmg(
     _root: &Path,
     _app: &Path,
     _out: &Path,
-    _sign_id: Option<&str>,
-    _notarize: bool,
+    _id: &str,
     _channel: Channel,
     _date: &str,
+    _opts: &Options,
 ) -> Result<(), String> {
     Err("--dmg needs macOS".into())
 }

@@ -29,6 +29,7 @@ mod shell_clip_dialogs;
 mod shell_collect;
 mod shell_outside_media;
 pub use shell_outside_media::OutsideMediaState;
+mod shell_api_export;
 mod shell_commands;
 mod shell_defaults;
 mod shell_dialog;
@@ -94,6 +95,7 @@ mod shell_templates;
 mod shell_text_input;
 mod shell_timeline_ops;
 mod shell_trim;
+mod shell_update;
 mod shell_view_commands;
 mod shell_welcome;
 mod shell_whats_new;
@@ -114,6 +116,7 @@ pub use project_list_view::{
 pub use shared_command_coverage::{Route, SharedCommandCoverage};
 pub use shell_about::{AboutPage, ShellAboutContent};
 pub use shell_access::{DialogFacts, StartSpot};
+pub use shell_api_export::{ApiExportRange, ApiExportRequest};
 pub use shell_app_icon::ShellAppIcon;
 pub use shell_audio_tools::ShellSyncFacts;
 pub use shell_background_offers::ShellRelinkOffer;
@@ -146,7 +149,8 @@ pub use shell_form::{
 };
 pub use shell_format::{ChangeFormatAnswer, ShellChangeFormat};
 pub use shell_host::{
-    NoHooks, SettingValue, ShellCx, ShellEvent, ShellFlow, ShellHooks, ShellHost, StartSettings, WindowOp,
+    ApiImported, FlowReply, NoHooks, SettingValue, ShellCx, ShellEvent, ShellFlow, ShellHooks, ShellHost,
+    StartSettings, WindowOp,
 };
 pub use shell_import::ShellImportKind;
 pub use shell_import_report_content::{ReportRow, ReportTone, ShellImportReportContent};
@@ -166,7 +170,9 @@ pub use shell_preferences::{
 pub use shell_quick_apply::{QuickApplyEvent, QuickApplyPopup};
 pub use shell_settings::{BytesView, MemoryDefaults, NumbersView, SharedDefaults, SharedView};
 pub use shell_shortcuts::{ShellShortcutsEditor, ShortcutsFlow, TemplateChoice};
-pub use shell_start::{START_BAR_EDGE, LocalCalendar, ShellStartScreen, StartAction, StartEnv, StartHit, StartSort, StartTab};
+pub use shell_start::{
+    LocalCalendar, START_BAR_EDGE, ShellStartScreen, StartAction, StartEnv, StartHit, StartSort, StartTab,
+};
 pub use shell_start_windows::{ShellStartWindows, StartWindowState, StartWindowStep};
 pub use shell_text_input::{ShellTextInput, TextOutput};
 

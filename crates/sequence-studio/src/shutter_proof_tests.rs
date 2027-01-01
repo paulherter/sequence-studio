@@ -73,7 +73,9 @@ fn shot(file: &Path, out: &Path, steps: &[String], playhead_ms: i64) {
 
 #[test]
 fn the_shutter_proof_shots() {
-    let Some(dir) = std::env::var_os("SQ_PROOF_DIR").map(PathBuf::from) else { return };
+    let Some(dir) = std::env::var_os("SQ_PROOF_DIR").map(PathBuf::from) else {
+        return; // skip-ok: opt-in proof screenshot dump, not a check
+    };
     std::fs::create_dir_all(&dir).expect("dir");
     let steps: Vec<String> = std::env::var("SQ_PROOF_STEPS")
         .map(|s| s.split(';').filter(|p| !p.is_empty()).map(String::from).collect())

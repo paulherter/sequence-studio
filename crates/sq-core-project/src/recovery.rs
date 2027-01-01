@@ -11,8 +11,10 @@ use serde::{Deserialize, Serialize};
 use sq_core_file::{FILE_EXTENSION, ProjectFileError, document_file, is_project_path};
 use sq_core_model::Project;
 use sq_core_time::{Id, IdSource, Timestamp};
-use std::fs;
+use std::collections::HashMap;
+use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// When and how many autosave copies are made (Premiere defaults: every 5 min, 10 versions).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -72,9 +74,23 @@ pub struct AutosaveStore {
     /// Interval, count and age limits.
     pub policy: AutosavePolicy,
     writer: Writer,
+    /// The lock files of the markers this store wrote, held open as long as the marker stands. The system lets go of them
+    /// when the process ends, however it ends.
+    held: Arc<Mutex<HashMap<PathBuf, File>>>,
 }
 
 const NAME_SEPARATOR: char = '~';
+/// The file in a project's folder that names the project file it belongs to.
+const ORIGIN: &str = ".origin";
+
+/// Tells this run of the app from an earlier one with the same pid.
+fn run_id() -> u64 {
+    static RUN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *RUN.get_or_init(|| {
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        since.as_micros() as u64
+    })
+}
 
 impl AutosaveStore {
     /// A store writing with `ProjectFile::write`.
@@ -88,7 +104,7 @@ impl AutosaveStore {
 
     /// A store writing with `writer`.
     pub fn with_writer(base: PathBuf, policy: AutosavePolicy, writer: Writer) -> AutosaveStore {
-        AutosaveStore { base, policy, writer }
+        AutosaveStore { base, policy, writer, held: Arc::default() }
     }
 
     /// The folder of one project.
@@ -182,6 +198,25 @@ impl AutosaveStore {
         Ok(())
     }
 
+    /// The newest version that reads of the project last open at `path`, for a project file that cannot be read any more.
+    pub fn newest_backup_of(&self, path: &Path) -> Option<(AutosaveVersion, Project)> {
+        let id = list_dir(&self.base).into_iter().find_map(|dir| {
+            let origin = fs::read_to_string(dir.join(ORIGIN)).ok()?;
+            (Path::new(&origin) == path).then(|| Id::parse(&last_component(&dir)))?
+        })?;
+        self.versions(id).into_iter().find_map(|v| self.read(&v).ok().map(|p| (v, p)))
+    }
+
+    /// Removes the project's folder when it holds no version and no marker any more (`remove_dir` only removes an empty
+    /// folder, so a marker or autosave written meanwhile keeps it).
+    fn remove_unused_folder(&self, project_id: Id) {
+        let dir = self.folder(project_id);
+        if list_dir(&dir).iter().all(|u| last_component(u) == ORIGIN) {
+            let _ = fs::remove_file(dir.join(ORIGIN));
+        }
+        let _ = fs::remove_dir(dir);
+    }
+
     /// Reads a version back.
     pub fn read(&self, version: &AutosaveVersion) -> Result<Project, ProjectFileError> {
         crate::project_file::project_file().read(&version.path)
@@ -214,6 +249,11 @@ pub struct MarkerInfo {
     /// Set once a crash report was written for this marker, so a marker kept for recovery reports only once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reported: Option<bool>,
+    /// The run (`run_id`), when it holds the lock file beside the marker as long as it lives. After a restart of the
+    /// computer another program can have the same pid, and without this the crash would never be offered. `None` in old
+    /// markers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<u64>,
 }
 
 impl<'a> SessionMarker<'a> {
@@ -230,6 +270,41 @@ impl<'a> SessionMarker<'a> {
         self.store.folder(id).join(Self::file_name(pid))
     }
 
+    fn lock_file(dir: &Path, pid: i32) -> PathBuf {
+        dir.join(format!(".alive-{pid}"))
+    }
+
+    /// Takes the lock of this marker, or keeps the one it has. False on a volume without locks.
+    fn hold(&self, dir: &Path, pid: i32) -> bool {
+        let path = Self::lock_file(dir, pid);
+        let mut held = self.store.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if held.contains_key(&path) && path.exists() {
+            return true;
+        }
+        let Ok(file) = File::options().write(true).create(true).truncate(false).open(&path) else { return false };
+        if file.try_lock().is_err() {
+            let _ = fs::remove_file(&path);
+            return false;
+        }
+        held.insert(path, file);
+        true
+    }
+
+    fn let_go(&self, dir: &Path, pid: i32) {
+        let path = Self::lock_file(dir, pid);
+        drop(self.store.held.lock().unwrap_or_else(PoisonError::into_inner).remove(&path)); // before the removal: Windows removes no open file
+        let _ = fs::remove_file(path);
+    }
+
+    /// Whether the run that wrote the marker still holds its lock.
+    fn is_held(dir: &Path, pid: i32) -> bool {
+        match File::options().write(true).open(Self::lock_file(dir, pid)).map(|f| f.try_lock()) {
+            Ok(Ok(())) => false,
+            Ok(Err(TryLockError::WouldBlock | TryLockError::Error(_))) => true,
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        }
+    }
+
     /// Writes this process's marker (`process_start` is the kernel start time of the process, if known).
     pub fn begin(
         &self,
@@ -240,7 +315,11 @@ impl<'a> SessionMarker<'a> {
         date: Timestamp,
         process_start: Option<Timestamp>,
     ) -> Result<(), ProjectFileError> {
-        fs::create_dir_all(self.store.folder(project_id))?;
+        let dir = self.store.folder(project_id);
+        fs::create_dir_all(&dir)?;
+        if let Some(path) = project_path.and_then(Path::to_str) {
+            let _ = write_atomic(&dir.join(ORIGIN), path.as_bytes()); // only the way back from a file that cannot be read
+        }
         let info = MarkerInfo {
             pid,
             started: date,
@@ -248,17 +327,18 @@ impl<'a> SessionMarker<'a> {
             project_path: project_path.map(|p| p.to_string_lossy().into_owned()),
             process_start,
             reported: None,
+            run: self.hold(&dir, pid).then(run_id),
         };
         let data = serde_json::to_vec(&info).map_err(|e| ProjectFileError::Encode(e.to_string()))?;
         write_atomic(&self.file(project_id, pid), &data)?;
         Ok(())
     }
 
-    /// Removes only this process's marker, and the project folder when nothing else is left in it (`remove_dir` only
-    /// removes an empty folder, so a marker or autosave written meanwhile keeps it).
+    /// Removes only this process's marker, and the project folder when nothing else is left in it.
     pub fn end(&self, project_id: Id, pid: i32) {
         let _ = remove_item(&self.file(project_id, pid));
-        let _ = fs::remove_dir(self.store.folder(project_id));
+        self.let_go(&self.store.folder(project_id), pid);
+        self.store.remove_unused_folder(project_id);
     }
 
     /// All markers of a project, one per process.
@@ -326,9 +406,11 @@ impl<'a> RecoveryScanner<'a> {
         RecoveryScanner { store, is_process_alive: Box::new(is_process_alive), process_start: Box::new(process_start) }
     }
 
-    /// Alive = the pid exists and, when recorded, the process start time still matches (pid reuse is not alive).
-    fn is_alive(&self, info: &MarkerInfo) -> bool {
-        if !(self.is_process_alive)(info.pid) {
+    /// Alive = the pid exists, the run still holds its lock and, when recorded, the process start time still matches (pid
+    /// reuse is not alive). `dir` is the project's folder.
+    fn is_alive(&self, dir: &Path, info: &MarkerInfo) -> bool {
+        let gone = |run: u64| run != run_id() && !SessionMarker::is_held(dir, info.pid);
+        if !(self.is_process_alive)(info.pid) || info.run.is_some_and(gone) {
             return false;
         }
         let (Some(recorded), Some(current)) = (info.process_start, (self.process_start)(info.pid)) else {
@@ -338,8 +420,8 @@ impl<'a> RecoveryScanner<'a> {
     }
 
     /// This run's own marker: it says nothing about a crash or about another live session.
-    fn is_own_live(&self, info: &MarkerInfo) -> bool {
-        info.pid == std::process::id() as i32 && self.is_alive(info)
+    fn is_own_live(&self, dir: &Path, info: &MarkerInfo) -> bool {
+        info.pid == std::process::id() as i32 && self.is_alive(dir, info)
     }
 
     /// Projects with a dead session's marker and no live session, whose newest autosave is newer than the saved file.
@@ -369,15 +451,15 @@ impl<'a> RecoveryScanner<'a> {
             }
             let markers = SessionMarker::markers(&items);
             // This run's own marker (relaunch with the project path) is neither a crash nor another live session.
-            let infos: Vec<&MarkerInfo> = markers.iter().map(|(_, i)| i).filter(|i| !self.is_own_live(i)).collect();
+            let infos: Vec<&MarkerInfo> =
+                markers.iter().map(|(_, i)| i).filter(|i| !self.is_own_live(&dir, i)).collect();
             let newest_version = self.store.versions(id).into_iter().next();
-            let any_alive = infos.iter().any(|i| self.is_alive(i));
+            let any_alive = infos.iter().any(|i| self.is_alive(&dir, i));
             if let Some(latest) = latest_started(&infos).filter(|l| !any_alive && l.reported != Some(true)) {
                 crashed.push(CrashedSession { project_id: id, info: latest.clone(), autosave: newest_version.clone() });
             }
             let Some(newest) = newest_version else {
-                self.remove_dead(&markers);
-                let _ = fs::remove_dir(&dir); // only when nothing else is left
+                self.remove_dead(id, &markers);
                 continue;
             };
             let Some(info) = latest_started(&infos).filter(|_| !any_alive) else { continue };
@@ -386,8 +468,7 @@ impl<'a> RecoveryScanner<'a> {
             if saved_after {
                 // Saved after the last autosave: nothing to recover, and a dead marker left here would be reported at
                 // every launch as a crash (the session is reported once, in this scan's `crashed`).
-                self.remove_dead(&markers);
-                let _ = fs::remove_dir(&dir);
+                self.remove_dead(id, &markers);
                 continue;
             }
             out.push(RecoveryCandidate {
@@ -402,10 +483,13 @@ impl<'a> RecoveryScanner<'a> {
         (out, crashed)
     }
 
-    fn remove_dead(&self, markers: &[(PathBuf, MarkerInfo)]) {
-        for (url, _) in markers.iter().filter(|(_, i)| !self.is_alive(i)) {
+    fn remove_dead(&self, project_id: Id, markers: &[(PathBuf, MarkerInfo)]) {
+        let dir = self.store.folder(project_id);
+        for (url, info) in markers.iter().filter(|(_, i)| !self.is_alive(&dir, i)) {
             let _ = fs::remove_file(url);
+            SessionMarker::new(self.store).let_go(&dir, info.pid);
         }
+        self.store.remove_unused_folder(project_id); // only when nothing else is left
     }
 
     /// Marks the sessions as reported: a marker kept for the recovery offer no longer raises a crash report.
@@ -425,15 +509,19 @@ impl<'a> RecoveryScanner<'a> {
     }
 
     /// The autosave as the project it was: same id and name, so it carries on as that project (the session decides
-    /// where it saves).
+    /// where it saves). When that version does not read, the newest older one that does.
     pub fn recover(&self, candidate: &RecoveryCandidate) -> Result<Project, ProjectFileError> {
-        self.store.read(&candidate.autosave)
+        self.store.read(&candidate.autosave).or_else(|e| {
+            let versions = self.store.versions(candidate.project_id);
+            versions.iter().filter(|v| v.path != candidate.autosave.path).find_map(|v| self.store.read(v).ok()).ok_or(e)
+        })
     }
 
     /// Discards the stale markers (user declined recovery or finished it).
     pub fn dismiss(&self, candidate: &RecoveryCandidate) {
         let marker = SessionMarker::new(self.store);
-        for info in marker.infos(candidate.project_id).iter().filter(|i| !self.is_alive(i)) {
+        let dir = self.store.folder(candidate.project_id);
+        for info in marker.infos(candidate.project_id).iter().filter(|i| !self.is_alive(&dir, i)) {
             marker.end(candidate.project_id, info.pid);
         }
     }

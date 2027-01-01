@@ -498,8 +498,8 @@ impl OnnxModel {
         let provider = session.provider();
         let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
         match session.fallback_reason() {
-            why if why.is_empty() => eprintln!("onnx: {name} runs on {provider}"),
-            why => eprintln!("onnx: {name} runs on {provider} ({asked:?} refused it: {why})"),
+            why if why.is_empty() => sq_os::errln!("onnx: {name} runs on {provider}"),
+            why => sq_os::errln!("onnx: {name} runs on {provider} ({asked:?} refused it: {why})"),
         }
         let input_names = session.input_names();
         let output_names = session.output_names();
@@ -608,9 +608,35 @@ mod tests {
         Provider::force(None);
     }
 
+    /// The runtime is process-global and `load_runtime(None)` finds it through `SQ_ONNXRUNTIME`, `PATH` and the library path, so
+    /// "no runtime" can only be checked in a fresh process with none of that set. The parent re-runs this test as that child.
     #[cfg(not(windows))]
     #[test]
     fn a_missing_runtime_is_unavailable_not_a_crash() {
+        if std::env::var_os("SQ_TEST_NO_RUNTIME_CHILD").is_none() {
+            let exe = std::env::current_exe().unwrap_or_else(|e| panic!("{e}"));
+            let out = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "onnx_model::tests::a_missing_runtime_is_unavailable_not_a_crash",
+                    "--test-threads=1",
+                ])
+                .env("SQ_TEST_NO_RUNTIME_CHILD", "1")
+                .env_remove("SQ_ONNXRUNTIME")
+                .env_remove("SQ_ONNXRUNTIME_LIB")
+                .env_remove("LD_LIBRARY_PATH")
+                .env_remove("DYLD_LIBRARY_PATH")
+                .env_remove("DYLD_FALLBACK_LIBRARY_PATH")
+                .output()
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert!(
+                out.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
         assert!(matches!(OnnxModel::load_runtime(None), Err(OnnxError::Unavailable(_))));
         assert!(!OnnxModel::is_available());
         assert!(OnnxModel::new("/nope.onnx", false, None, 0).is_err());
@@ -626,7 +652,9 @@ mod tests {
     /// With `SQ_ONNXRUNTIME_LIB` set to a runtime library the real loader must accept it (the Mac dlopen path, the PC LoadLibrary).
     #[test]
     fn a_real_runtime_library_loads_when_given() {
-        let Ok(lib) = std::env::var("SQ_ONNXRUNTIME_LIB") else { return };
+        let Ok(lib) = std::env::var("SQ_ONNXRUNTIME_LIB") else {
+            sq_os::skip_test!("not checked: let Ok(lib) = std::env::var(SQ_ONNXRUNTIME_LIB)");
+        };
         assert!(OnnxModel::load_runtime(Some(&lib)).is_ok(), "cannot load {lib}");
         assert!(OnnxModel::is_available());
     }
@@ -640,7 +668,7 @@ mod tests {
             std::env::var("SQ_ONNX_TEST_SHAPE"),
             std::env::var("SQ_ONNXRUNTIME_LIB"),
         ) else {
-            return;
+            sq_os::skip_test!("not checked: ) else");
         };
         assert!(OnnxModel::load_runtime(Some(&lib)).is_ok());
         let dims: Vec<i64> = shape.split(',').filter_map(|d| d.trim().parse().ok()).collect();
@@ -656,13 +684,17 @@ mod tests {
             for _ in 0..5 {
                 out = m.run(&input).expect("run");
             }
-            eprintln!("{provider:?} (ran on {}): {:.1} ms per run", m.provider, start.elapsed().as_secs_f64() * 200.0);
+            sq_os::errln!(
+                "{provider:?} (ran on {}): {:.1} ms per run",
+                m.provider,
+                start.elapsed().as_secs_f64() * 200.0
+            );
             results.push(out);
         }
         for (c, a) in results[0].iter().zip(&results[1]) {
             let scale = c.data.iter().fold(1.0_f32, |m, v| m.max(v.abs()));
             let worst = c.data.iter().zip(&a.data).fold(0.0_f32, |m, (x, y)| m.max((x - y).abs()));
-            eprintln!("output {}: worst difference {:.5} of {scale:.3}", c.data.len(), worst);
+            sq_os::errln!("output {}: worst difference {:.5} of {scale:.3}", c.data.len(), worst);
             assert!(worst <= 1e-2 * scale, "outputs differ: {worst} of {scale}");
         }
     }

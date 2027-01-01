@@ -118,6 +118,8 @@ impl WhatsNew {
             "tool:draw" => EditorCommand::Tool(EditorTool::Draw),
             "tool:mask" => EditorCommand::Tool(EditorTool::Mask),
             "panel:project" => EditorCommand::FocusPanel(PanelID::Project),
+            "panel:text" => EditorCommand::FocusPanel(PanelID::Text),
+            "panel:library" => EditorCommand::FocusPanel(PanelID::Library),
             "panel:steps" => EditorCommand::FocusPanel(PanelID::Steps),
             _ => return None,
         })
@@ -146,11 +148,11 @@ mod tests {
     #[test]
     fn the_shipped_file_parses_into_tests_and_three_groups() {
         let w = WhatsNew::parse(BUNDLED).expect("the shipped changelog is valid");
-        assert_eq!(w.version, "0.1.2");
+        assert_eq!(w.version, env!("CARGO_PKG_VERSION"), "the changelog is the one of this version");
         assert_eq!(w.tests.len(), 2);
         assert_eq!(w.help_rows().len(), 2 + Feature::ALL.len());
         assert_eq!(w.changes.iter().map(|g| g.title.as_str()).collect::<Vec<_>>(), ["New", "Improved", "Fixed"]);
-        assert_eq!(w.changes.iter().map(|g| g.items.len()).sum::<usize>(), 11);
+        assert_eq!(w.changes.iter().map(|g| g.items.len()).sum::<usize>(), 12);
         assert!(w.tests.iter().all(|t| t.command.is_some()), "every Try button has a target");
         assert_eq!(w.help_rows().iter().filter(|t| t.experimental).count(), Feature::ALL.len());
         assert!(w.help_rows().iter().all(|t| t.command.is_some()), "every help row has a Try target");

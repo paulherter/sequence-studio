@@ -402,7 +402,9 @@ mod tests {
     #[test]
     fn the_step_menu_disables_what_does_not_apply() {
         let (m, menus) = pro();
-        let Some(id) = m.selected_step() else { return };
+        let Some(id) = m.selected_step() else {
+            return;
+        }; // skip-ok: unreachable, asserted by the fixture just before
         let items = menus.step_menu_items(&m, id);
         let by = |t: &str| items.iter().find(|i| i.title == t);
         assert_eq!(by("Rename…").map(|i| i.is_enabled), Some(false));
@@ -420,7 +422,9 @@ mod tests {
     #[test]
     fn host_only_rows_come_back_as_requests() {
         let (mut m, mut menus) = pro();
-        let Some(id) = m.selected_step() else { return };
+        let Some(id) = m.selected_step() else {
+            return;
+        }; // skip-ok: unreachable, asserted by the fixture just before
         assert_eq!(menus.apply(&mut m, GraphMenuCommand::Rename(id)), Some(GraphMenuHostRequest::Rename(id)));
         assert_eq!(
             menus.apply(&mut m, GraphMenuCommand::ChooseLutFile(LUTTarget::Step)),

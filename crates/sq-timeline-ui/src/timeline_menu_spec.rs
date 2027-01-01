@@ -9,7 +9,7 @@ use sq_core_edit::timeline_magnetic_ops::MagneticOpsExt;
 use sq_core_edit::timeline_title_block::TitleBlockExt;
 use sq_core_effects::adjustment_clip::ClipAdjustmentExt;
 use sq_core_effects::speed_ramp_preset::SpeedRampPreset;
-use sq_core_graphics::graphics_make_graphic::TimelineMakeGraphicExt;
+use sq_core_graphics::graphics_make_graphic::{ClipMakeGraphicExt as _, TimelineMakeGraphicExt};
 use sq_core_model::{Clip, LabelColor, Timeline, TrackKind};
 use sq_core_project::sequence_format_presets::TimelinePrimaryClipExt;
 use sq_core_time::{Id, Time};
@@ -78,6 +78,8 @@ pub enum TimelineMenuAction {
     MakeGraphic,
     /// New Color Matte… at the playhead (the dialog is the host's).
     NewColorMatte,
+    /// New Adjustment Layer at the playhead, 5 s, on the track above the top clip there.
+    NewAdjustmentLayer,
     /// Save the selected title layers as a template, and the zones toggle (check mark).
     SaveTemplate,
     ToggleZones,
@@ -240,8 +242,8 @@ impl TimelineContextMenu {
             cmd(A::Ungroup, "Ungroup", has_groups, EditorCommand::Ungroup),
             cmd(A::Bundle, "Bundle", can_bundle, EditorCommand::Bundle),
             cmd(A::Unbundle, "Unbundle", clips.iter().any(|c| c.bundle.is_some()), EditorCommand::Unbundle),
-            TimelineMenuItem::new(A::Nest, "Combine…", has_clips),
-            TimelineMenuItem::new(A::Unnest, "Unnest", has_nested),
+            cmd(A::Nest, "Combine…", has_clips, EditorCommand::Combine),
+            cmd(A::Unnest, "Unnest", has_nested, EditorCommand::Unnest),
             cmd(A::ExtendToSequenceEnd, "Extend to Sequence End", only_adjustments, EditorCommand::ExtendToSequenceEnd)
                 .checked(only_adjustments && clips.iter().all(|c| c.extends_to_end_store == Some(true))),
             cmd(A::Speed, "Speed…", can_retime, EditorCommand::SpeedDuration),
@@ -277,7 +279,9 @@ impl TimelineContextMenu {
             TimelineMenuItem::new(
                 A::MakeGraphic,
                 "Make Graphic",
-                single && timeline.make_graphic_blocker(clips[0]).is_none(),
+                // Several texts and shapes: always offered, a refusal then says why.
+                single && timeline.make_graphic_blocker(clips[0]).is_none()
+                    || clips.len() > 1 && clips.iter().all(|c| c.is_text_or_shape()),
             )
             .separator_before(true),
             TimelineMenuItem::new(
@@ -418,6 +422,7 @@ impl TimelineContextMenu {
                 &EditorCommand::PasteInsert,
                 map,
             ),
+            TimelineMenuItem::new(A::NewAdjustmentLayer, "New Adjustment Layer", true).separator_before(true),
             TimelineMenuItem::keyed(
                 A::TogglePlaceSequencesAsClips,
                 "Place Sequences as Clips",
@@ -578,6 +583,21 @@ mod tests {
     use crate::test_support::{FD, mk, mkv, timeline, track};
     use sq_core_time::TimeRange;
 
+    #[test]
+    fn combine_shows_option_g_from_the_key_map() {
+        let map = CommandMap::premiere_default();
+        let item = TimelineMenuItem::with_command(
+            TimelineMenuAction::Nest,
+            "Combine…",
+            true,
+            false,
+            &EditorCommand::Combine,
+            &map,
+        );
+        assert_eq!(item.key, "g");
+        assert_eq!(item.key_modifiers, KeyModifiers::OPTION);
+    }
+
     fn item(items: &[TimelineMenuItem], a: TimelineMenuAction) -> Option<&TimelineMenuItem> {
         items.iter().find(|i| i.action == a)
     }
@@ -684,7 +704,11 @@ mod tests {
             ["Paste", "Paste Insert", "Ripple Delete"]
         );
         let empty = TimelineContextMenu::empty_items(false, true, &map);
-        assert!(empty[2].is_checked && empty[2].separator_before && !empty[0].is_enabled);
+        assert_eq!(
+            empty.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(),
+            ["Paste", "Paste Insert", "New Adjustment Layer", "Place Sequences as Clips"]
+        );
+        assert!(empty[3].is_checked && empty[3].separator_before && !empty[0].is_enabled && empty[2].is_enabled);
     }
 
     #[test]

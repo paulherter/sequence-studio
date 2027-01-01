@@ -77,7 +77,9 @@ mod tests {
 
     #[test]
     fn blocks_are_aligned_and_chunks_roll_over() -> Result<(), GpuError> {
-        let Some(gpu) = crate::gpu::tests::test_gpu() else { return Ok(()) };
+        let Some(gpu) = crate::gpu::tests::test_gpu() else {
+            sq_os::skip_test_ok!("no GPU adapter");
+        };
         let mut arena = UniformArena::new();
         let (a, first) = arena.push(&gpu, &[1; 20])?;
         let (b, second) = arena.push(&gpu, &[2; 3104])?;

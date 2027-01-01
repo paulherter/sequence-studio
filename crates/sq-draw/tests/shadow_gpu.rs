@@ -28,8 +28,7 @@ fn column(img: &RgbaImage, x: usize, y0: usize, n: usize) -> Vec<u8> {
 #[test]
 fn the_gpu_draws_the_button_shadow_like_the_model_at_every_scale() {
     let Ok(gpu) = Gpu::new() else {
-        eprintln!("skipped: no GPU adapter");
-        return;
+        sq_os::skip_test!("skipped: no GPU adapter");
     };
     let mut renderer = WgpuRenderer::new(std::sync::Arc::clone(&gpu), PixelFormat::Rgba8Unorm).expect("renderer");
     for scale in [1.0f32, 1.5, 2.0] {

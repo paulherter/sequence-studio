@@ -63,6 +63,12 @@ fn disk_cache() -> Option<sq_media::waveform_disk_cache::WaveformDiskCache> {
     )
 }
 
+/// One waveform at a time. Quit drops it: the waveforms still waiting are made at the next start, and the one being read is
+/// left (the disk cache writes a file of its own and renames it, so a cut-off write is never read).
+fn waveform_pool() -> WorkerPool {
+    WorkerPool::threads(1).letting_go_after(sq_runtime::pool::QUIT_PATIENCE)
+}
+
 /// The timeline's [`TimelineMediaSource`]: `pump` each frame, then the panel reads through the trait.
 pub struct TimelineMedia {
     posters: RefCell<PosterPump>,
@@ -107,11 +113,11 @@ impl TimelineMedia {
         TimelineMedia::with_sources(
             Arc::new(FfmpegPosters),
             Arc::new(ffmpeg_waveform),
-            Arc::new(WorkerPool::threads(POSTER_THREADS)),
-            Arc::new(WorkerPool::threads(1)),
+            Arc::new(crate::project_services::poster_pool(POSTER_THREADS)),
+            Arc::new(waveform_pool()),
             atlas,
         )
-        .with_frame_pool(Arc::new(WorkerPool::threads(FRAME_JOBS)))
+        .with_frame_pool(Arc::new(crate::project_services::poster_pool(FRAME_JOBS)))
     }
 
     fn with_frame_pool(self, pool: Arc<WorkerPool>) -> TimelineMedia {
@@ -373,6 +379,23 @@ mod tests {
     use super::*;
     use sq_core_model::MediaFingerprint;
 
+    /// Quit in a project with long recordings: the waveform being read and the ones behind it must not keep the app alive.
+    #[test]
+    fn waveforms_still_being_made_do_not_hold_the_quit() {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (started_tx, started) = std::sync::mpsc::channel::<()>();
+        let pool = waveform_pool();
+        pool.execute(move || {
+            let _ = started_tx.send(());
+            let _ = held.recv_timeout(std::time::Duration::from_secs(20));
+        });
+        started.recv().expect("the long file is being read");
+        let from = std::time::Instant::now();
+        drop(pool);
+        assert!(from.elapsed() < std::time::Duration::from_secs(5), "waited {:?}", from.elapsed());
+        drop(release);
+    }
+
     struct NoThumbs;
     impl ThumbnailSource for NoThumbs {
         fn run(&self, _: &sq_editor_session::ThumbnailJob) -> Vec<Option<sq_editor_session::Thumbnail>> {
@@ -530,7 +553,7 @@ mod tests {
             t.pump(all.iter());
         }
         let per_frame = start.elapsed().as_secs_f64() * 1000.0 / 60.0;
-        eprintln!("perf host pump 1500 media: {per_frame:.3} ms per frame");
+        sq_os::errln!("perf host pump 1500 media: {per_frame:.3} ms per frame");
         assert!(per_frame < 16.0, "a steady-state pump must not take a frame");
     }
 }

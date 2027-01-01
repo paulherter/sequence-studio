@@ -112,8 +112,8 @@ fn known_gaps(id: &str) -> &'static [&'static str] {
     match id {
         "de" => &[
             "Global /",
-            "Timeline ]",
-            "Timeline Shift+]",
+            "Global ]",
+            "Global Shift+]",
             "Timeline Alt+]",
             "Program Alt+]",
             "Timeline Ctrl+Alt+]",

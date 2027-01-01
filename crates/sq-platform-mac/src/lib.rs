@@ -1,11 +1,14 @@
 //! macOS-only services of the app (see the README). Empty on other systems.
 #![cfg(target_os = "macos")]
 
+mod clipboard;
 mod color_space;
+mod content_link;
 mod display;
 mod dock;
 mod emoji_shaping;
 mod fault;
+mod glass;
 mod keyboard;
 mod model;
 mod notify;
@@ -16,11 +19,14 @@ mod system_watch;
 mod title_bar_setting;
 mod window_drag;
 
+pub use clipboard::{clipboard_facts, clipboard_picture, clipboard_token};
 pub use color_space::{layer_report, tag_surface_display_p3, tag_surface_srgb};
+pub use content_link::ContentLink;
 pub use display::{edr_values, max_edr_component_value};
 pub use dock::DockProgress;
 pub use emoji_shaping::install_emoji_sequence_shaper;
 pub use fault::install_fault_report;
+pub use glass::{install_glass_clock, set_present_at, set_present_not_before};
 pub use keyboard::active_keyboard;
 pub use notify::{UserNotifier, app_is_active};
 pub use open_file::{add_recent_document, install_open_handler, path_of_file_url};
@@ -80,7 +86,7 @@ impl MenuBar {
                 self.shown = native;
                 self.stale = false;
             }
-            Err(e) => eprintln!("menu bar: {e}"),
+            Err(e) => sq_os::errln!("menu bar: {e}"),
         }
     }
 

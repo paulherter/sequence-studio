@@ -112,6 +112,12 @@ impl PlayStats {
     }
 
     pub fn add(&self, stage: Stage, ms: f64, count: usize) {
+        // `SQ_FRAME_CSV`: the decode and compose columns of the per-frame trace (one funnel for every call site).
+        match stage {
+            Stage::Decode => sq_core_time::frame_trace::add(sq_core_time::frame_trace::TraceStage::Decode, ms),
+            Stage::Compose => sq_core_time::frame_trace::add(sq_core_time::frame_trace::TraceStage::Compose, ms),
+            _ => {}
+        }
         let mut s = self.lock();
         *s.ms.entry(stage).or_default() += ms;
         *s.count.entry(stage).or_default() += count;

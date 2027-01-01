@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use sq_core_effects::effects_evaluation::ClipEffects;
 use sq_core_effects::transition::TransitionRender;
 use sq_core_model::{BlendMode, ClipTransform, SequenceFormat};
 use sq_core_time::{Id, Time};
@@ -22,6 +23,7 @@ use sq_gpu::layout::PixelFormat;
 use sq_gpu::pipelines::{Blend, Primitive, RenderKey};
 
 use super::color_chain::GpuColorChain;
+use super::kept_grades::{KeptGrades, PictureIdentity};
 use super::layer::{
     AdjustmentNode, CompositorError, Content, OpticalFlowRequest, PlaceholderKind, RenderLayer, RenderNode,
     TemporalFrames,
@@ -29,11 +31,13 @@ use super::layer::{
 use super::pixel_formats;
 use super::plan::shader_index;
 use super::resolver::LayerColorResolver;
+use super::shared_copies::SharedCopies;
 use super::uniforms::{
     ConvertUniforms, PreBlurUniforms, TransitionUniforms, Uniforms, lin, long_blur_target, placeholder_linear,
     radius_factor,
 };
-use crate::color::pipeline::ColorPipeline;
+use super::work_size::{MARGIN, part_pays, work_size};
+use crate::color::pipeline::{ColorOp, ColorPipeline};
 use crate::effects::blend_modes;
 
 const F16: PixelFormat = PixelFormat::Rgba16Float;
@@ -139,6 +143,22 @@ pub trait EffectHooks: Send + Sync {
         Ok(())
     }
 
+    /// `finish_layer` for one copy of a shutter: `shared` keeps the passes that do not depend on the copy's placement.
+    /// Default: every copy runs its own.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_copy(
+        &self,
+        c: &mut GpuCompositor,
+        draw: Draw,
+        layer: &RenderLayer,
+        format: &SequenceFormat,
+        cmds: &mut GpuCommands,
+        _shared: &mut SharedCopies,
+        draws: &mut Vec<Draw>,
+    ) -> Result<(), CompositorError> {
+        self.finish_layer(c, draw, layer, format, cmds, draws)
+    }
+
     /// Renders the Picture mattes of this level; returns whether a matte scope was pushed (it is popped after the level).
     /// Default: none.
     fn encode_picture_mattes(
@@ -207,6 +227,10 @@ pub struct GpuCompositor {
     /// Intermediates and buffers of the running render; they go back to the pool at the next `render`.
     scratch: Vec<PooledTexture>,
     scratch_buffers: Vec<wgpu::Buffer>,
+    /// Full-frame intermediates taken by the last `render` (a counter for the tests and traces, no GPU cost).
+    offscreens: usize,
+    /// Nested images composited by the last `render` (a counter like `offscreens`).
+    group_images: usize,
     solid_textures: HashMap<[u8; 3], GpuTexture>,
     /// C6: the Picture matte images of the current level, innermost last.
     pub picture_scopes: Vec<HashMap<Id, GpuTexture>>,
@@ -214,6 +238,9 @@ pub struct GpuCompositor {
     pub unsupported_frame_count: usize,
     /// A layer shown at half size or less runs its effect passes at half size.
     pub limits_color_work: bool,
+    /// Playback preview (a canvas smaller than the sequence): graded layers convert and grade at the size they are shown at.
+    pub preview_reduce: bool,
+    kept_grades: KeptGrades,
     /// Loads the LUTs of masked Color effects; `None` = masked grades without LUTs.
     pub color_resolver: Option<Arc<LayerColorResolver>>,
     /// Masked grades wait for their LUTs (export) instead of drawing the last served grade.
@@ -235,6 +262,20 @@ impl GpuCompositor {
         ] {
             gpu.render_pipeline(key)?;
         }
+        // Build the other pipelines a cut, a dissolve or a title stack needs now, not at their first draw during playback: the
+        // first dissolve of the real project cost a 50 ms draw (GPU pipeline compile) at its start. Errors surface at the draw.
+        for blend in [Blend::PremultipliedOver, Blend::Additive] {
+            let _ = gpu.render_pipeline(layer_key("compositeFragment", blend));
+            let _ = gpu.render_pipeline(RenderKey {
+                module: "LayerTransition",
+                vertex: "compositeVertex",
+                fragment: "compositeFragmentTransition",
+                format: F16,
+                blend,
+                primitive: Primitive::TriangleStrip,
+            });
+        }
+        let _ = gpu.compute_pipeline("TransitionPreBlur", "transitionPreBlur", F16);
         let dummy = gpu.texture(1, 1, F16);
         gpu.upload_texture(&dummy, &[0u8; 8], 8);
         let dummy_buffer = gpu.storage_buffer(16);
@@ -250,10 +291,14 @@ impl GpuCompositor {
             cover_neutral,
             scratch: Vec::new(),
             scratch_buffers: Vec::new(),
+            offscreens: 0,
+            group_images: 0,
             solid_textures: HashMap::new(),
             picture_scopes: vec![HashMap::new()],
             unsupported_frame_count: 0,
             limits_color_work: true,
+            preview_reduce: false,
+            kept_grades: KeptGrades::default(),
             color_resolver: None,
             color_resolver_blocks: false,
         })
@@ -293,11 +338,26 @@ impl GpuCompositor {
                 format.height
             )));
         }
+        let _encode = sq_os::trace::span_args("render", "compositor encode", || format!("nodes={}", nodes.len()));
         self.scratch.clear();
         self.scratch_buffers.clear();
+        self.offscreens = 0;
+        self.group_images = 0;
+        self.chain.reset_count();
         self.hooks.begin_render();
         self.picture_scopes = vec![HashMap::new()];
         self.encode(nodes, format, target, cmds, [0.0, 0.0, 0.0, if transparent { 0.0 } else { 1.0 }], false, pictures)
+    }
+
+    /// Hands the render's intermediates back to the texture pool. Call right after the commands of the last `render` were
+    /// submitted: the queue runs in order, so a reused texture is safe, and the pool's byte cap then frees what does not fit.
+    /// Without it every intermediate (a 4K half-float one is 63 MB) stayed borrowed until the next render, which on a machine
+    /// that shares RAM with the GPU held ~60 textures (3-6 GB) at Play.
+    pub fn release_scratch(&mut self) {
+        self.scratch.clear();
+        self.scratch_buffers.clear();
+        self.kept_grades.end_frame();
+        self.hooks.begin_render();
     }
 
     /// A half-float picture stretched to `target`'s size, alpha kept: an image-sequence frame at another size than the
@@ -314,11 +374,28 @@ impl GpuCompositor {
     }
 
     /// A pooled half-float texture that stays reserved until the next `render`.
+    #[track_caller]
     pub fn acquire(&mut self, w: i64, h: i64) -> GpuTexture {
         let t = self.gpu.acquire(w.max(1) as u32, h.max(1) as u32, F16);
         let tex = GpuTexture::clone(&t);
+        self.offscreens += 1;
         self.scratch.push(t);
         tex
+    }
+
+    /// How many intermediates the last `render` acquired.
+    pub fn offscreens(&self) -> usize {
+        self.offscreens
+    }
+
+    /// How many nested images (a group's children composited once) the last `render` made.
+    pub fn group_images(&self) -> usize {
+        self.group_images
+    }
+
+    /// How many grades the last `render` ran.
+    pub fn grades(&self) -> usize {
+        self.chain.grades()
     }
 
     /// A zeroed data buffer that stays reserved until the next `render`.
@@ -382,14 +459,14 @@ impl GpuCompositor {
                 self.queue(&stencil, format, cmds, draws, pictures)
             }
             RenderNode::Layer(layer) => {
-                if let Some(d) = self.prepare_layer(layer, format, cmds, pictures)? {
+                if let Some(d) = self.prepare_layer(layer, format, cmds, pictures, None)? {
                     let hooks = Arc::clone(&self.hooks);
                     hooks.finish_layer(self, d, layer, format, cmds, draws)?;
                 }
                 Ok(())
             }
             RenderNode::Group { format: gf, transform, opacity, corner_radius, children } => {
-                self.group(gf, transform, *opacity, *corner_radius, children, None, format, cmds, pictures, draws)
+                self.group(gf, transform, *opacity, *corner_radius, children, None, format, cmds, pictures, None, draws)
             }
             RenderNode::StyledGroup {
                 format: gf,
@@ -409,12 +486,30 @@ impl GpuCompositor {
                 format,
                 cmds,
                 pictures,
+                None,
                 draws,
             ),
             RenderNode::Pair { format: pf, first, second } => {
                 let tex = self.acquire(pf.width, pf.height);
                 self.encode(first, pf, &tex, cmds, transparent, false, pictures)?;
                 self.encode(second, pf, &tex, cmds, transparent, true, pictures)?;
+                draws.push(self.plain(&tex, &format.stored_pixels(), [pf.width as f32, pf.height as f32]));
+                Ok(())
+            }
+            RenderNode::Shutter { format: pf, picture, samples } => {
+                let tex = self.acquire(pf.width, pf.height);
+                let mut shared = SharedCopies::new(samples);
+                let mut rest = Vec::new();
+                for (k, t) in samples.iter().enumerate() {
+                    let mut copy = Vec::new();
+                    self.queue_copy(picture, t, pf, cmds, pictures, &mut shared, &mut copy)?;
+                    if k == 0 {
+                        self.draw_all(cmds, &copy, &tex, Some(transparent), false)?;
+                    } else {
+                        rest.append(&mut copy);
+                    }
+                }
+                self.draw_all(cmds, &rest, &tex, None, true)?;
                 draws.push(self.plain(&tex, &format.stored_pixels(), [pf.width as f32, pf.height as f32]));
                 Ok(())
             }
@@ -476,6 +571,38 @@ impl GpuCompositor {
         }
     }
 
+    /// One copy of a shutter's `picture`, placed as `t` (its opacity: the copy's share).
+    #[allow(clippy::too_many_arguments)]
+    fn queue_copy(
+        &mut self,
+        picture: &RenderNode,
+        t: &ClipTransform,
+        format: &SequenceFormat,
+        cmds: &mut GpuCommands,
+        pictures: PictureSource,
+        shared: &mut SharedCopies,
+        draws: &mut Vec<Draw>,
+    ) -> Result<(), CompositorError> {
+        let (gf, radius, children, styled) = match picture {
+            RenderNode::Layer(layer) => {
+                let mut l = layer.clone();
+                l.transform = *t;
+                if let Some(d) = self.prepare_layer(&l, format, cmds, pictures, Some(shared))? {
+                    let hooks = Arc::clone(&self.hooks);
+                    hooks.finish_copy(self, d, &l, format, cmds, shared, draws)?;
+                }
+                return Ok(());
+            }
+            RenderNode::Group { format: gf, corner_radius, children, .. } => (gf, *corner_radius, children, None),
+            RenderNode::StyledGroup { format: gf, corner_radius, children, effects, blend_mode, .. } => {
+                (gf, *corner_radius, children, Some((effects, *blend_mode)))
+            }
+            // The tree builds shutters of layers and groups only.
+            other => return self.queue(other, format, cmds, draws, pictures),
+        };
+        self.group(gf, t, 1.0, radius, children, styled, format, cmds, pictures, Some(shared), draws)
+    }
+
     /// A nested sequence's children composited offscreen, queued as one layer with the nested clip's effects.
     #[allow(clippy::too_many_arguments)]
     fn group(
@@ -485,23 +612,31 @@ impl GpuCompositor {
         opacity: f64,
         radius: f64,
         children: &[RenderNode],
-        styled: Option<(&sq_core_effects::effects_evaluation::ClipEffects, BlendMode)>,
+        styled: Option<(&ClipEffects, BlendMode)>,
         format: &SequenceFormat,
         cmds: &mut GpuCommands,
         pictures: PictureSource,
+        shared: Option<&mut SharedCopies>,
         draws: &mut Vec<Draw>,
     ) -> Result<(), CompositorError> {
-        let tex = self.acquire(gf.width, gf.height);
-        // A nested level: its Picture masks read only its own mattes.
-        self.picture_scopes.push(HashMap::new());
-        let inner = self.encode(children, gf, &tex, cmds, [0.0; 4], false, pictures);
-        self.picture_scopes.pop();
-        inner?;
+        let tex = match shared.as_ref().and_then(|s| s.group.clone()) {
+            Some(tex) => tex,
+            None => {
+                let tex = self.acquire(gf.width, gf.height);
+                self.group_images += 1;
+                // A nested level: its Picture masks read only its own mattes.
+                self.picture_scopes.push(HashMap::new());
+                let inner = self.encode(children, gf, &tex, cmds, [0.0; 4], false, pictures);
+                self.picture_scopes.pop();
+                inner?;
+                tex
+            }
+        };
         let mut u = Uniforms { mode: 3, ..Uniforms::default() };
         let factor = radius_factor(gf.display_width(), gf.height, format);
         u.layer_geometry(transform, format, [gf.display_width() as f32, gf.height as f32], radius * factor);
         u.opacity = (transform.opacity * opacity).clamp(0.0, 1.0) as f32;
-        let mut d = Draw::new(u, Some(tex), None);
+        let mut d = Draw::new(u, Some(tex.clone()), None);
         d.radius_factor = factor;
         let mut layer = RenderLayer::new(Content::Placeholder(PlaceholderKind::Loading));
         layer.corner_radius = radius;
@@ -510,7 +645,13 @@ impl GpuCompositor {
             layer.blend_mode = blend;
         }
         let hooks = Arc::clone(&self.hooks);
-        hooks.finish_layer(self, d, &layer, format, cmds, draws)
+        match shared {
+            Some(s) => {
+                s.group = Some(tex);
+                hooks.finish_copy(self, d, &layer, format, cmds, s, draws)
+            }
+            None => hooks.finish_layer(self, d, &layer, format, cmds, draws),
+        }
     }
 
     /// An Adjustment Layer: `below` composited into one image, drawn plainly (`draws_base`) and again graded, with the
@@ -588,9 +729,10 @@ impl GpuCompositor {
         let mut normal = styled;
         normal.blend_mode = BlendMode::Normal;
         let n = a.motion_samples.len() as f64;
+        let mut shared = SharedCopies::new(&a.motion_samples);
         for (k, t) in a.motion_samples.iter().enumerate() {
             let mut copy = Vec::new();
-            hooks.finish_layer(self, adjusted(t, 1.0 / n), &normal, format, cmds, &mut copy)?;
+            hooks.finish_copy(self, adjusted(t, 1.0 / n), &normal, format, cmds, &mut shared, &mut copy)?;
             self.draw_all(cmds, &copy, &sum, if k > 0 { None } else { Some([0.0; 4]) }, k > 0)?;
         }
         let mut p = self.plain(&sum, format, size);
@@ -673,6 +815,7 @@ impl GpuCompositor {
         format: &SequenceFormat,
         cmds: &mut GpuCommands,
         pictures: PictureSource,
+        shared: Option<&mut SharedCopies>,
     ) -> Result<Option<Draw>, CompositorError> {
         let canvas_size = [format.display_width() as f32, format.height as f32];
         let fill = |color: [f32; 4]| -> Draw {
@@ -693,7 +836,15 @@ impl GpuCompositor {
                     framed.native_size = Some((format.display_width(), format.height));
                     framed.temporal = None;
                     framed.blend = None;
-                    return self.frame_draw(&Picture::rgba(t, 0), &solid_hint(), &framed, format, cmds, pictures);
+                    return self.frame_draw(
+                        &Picture::rgba(t, 0),
+                        &solid_hint(),
+                        &framed,
+                        format,
+                        cmds,
+                        pictures,
+                        shared,
+                    );
                 }
                 Ok(Some(fill([lin(*red), lin(*green), lin(*blue), 1.0])))
             }
@@ -719,7 +870,7 @@ impl GpuCompositor {
                     self.unsupported_frame_count += 1;
                     return Ok(Some(fill(placeholder_linear(PlaceholderKind::Damaged))));
                 };
-                self.frame_draw(&pic, color_hint, layer, format, cmds, pictures)
+                self.frame_draw(&pic, color_hint, layer, format, cmds, pictures, shared)
             }
         }
     }
@@ -741,7 +892,9 @@ impl GpuCompositor {
         t
     }
 
-    /// The draw of a decoded picture (`Frame` content, also a graded solid's flat frame).
+    /// The draw of a decoded picture (`Frame` content, also a graded solid's flat frame). `shared`: a copy of a shutter; the
+    /// converted and graded picture of the first one serves all.
+    #[allow(clippy::too_many_arguments)]
     fn frame_draw(
         &mut self,
         pic: &Picture,
@@ -750,6 +903,7 @@ impl GpuCompositor {
         format: &SequenceFormat,
         cmds: &mut GpuCommands,
         pictures: PictureSource,
+        mut shared: Option<&mut SharedCopies>,
     ) -> Result<Option<Draw>, CompositorError> {
         let mut u = Uniforms::default();
         let (w, h) = (i64::from(pic.planes.0.width()), i64::from(pic.planes.0.height()));
@@ -784,15 +938,27 @@ impl GpuCompositor {
         let factor = radius_factor(dw, dh, format);
         u.layer_geometry(&layer.transform, format, [dw as f32, dh as f32], layer.corner_radius * factor);
         let hooks = Arc::clone(&self.hooks);
-        let pipeline = layer.color_pipeline.as_deref();
+        let pipeline = layer.color_pipeline.as_ref();
         let intermediate_alpha = |u: &mut Uniforms| {
             u.mode = 1;
             u.linearize = 0;
             u.alpha_mode = if u.alpha_mode == 0 { 0 } else { 1 };
         };
+        if let Some(mid) = shared.as_ref().and_then(|s| s.mid.clone()) {
+            intermediate_alpha(&mut u);
+            let mut d = Draw::new(u, Some(mid), None);
+            d.radius_factor = factor;
+            return Ok(Some(d));
+        }
+        let keep = |shared: &mut Option<&mut SharedCopies>, mid: &GpuTexture| {
+            if let Some(s) = shared {
+                s.mid = Some(mid.clone());
+            }
+        };
         if let Some(tf) = layer.temporal.as_ref().filter(|tf| !tf.filter.is_identity()) {
             // Deflicker, Video Denoise, Trails: already working-linear.
-            if let Some(mid) = hooks.temporal_intermediate(self, pic, tf, &u, pipeline, cmds, pictures)? {
+            if let Some(mid) = hooks.temporal_intermediate(self, pic, tf, &u, pipeline.map(|p| &**p), cmds, pictures)? {
+                keep(&mut shared, &mid);
                 intermediate_alpha(&mut u);
                 let mut d = Draw::new(u, Some(mid), None);
                 d.radius_factor = factor;
@@ -803,7 +969,10 @@ impl GpuCompositor {
             && let Some(next) = pictures(&b.next)
         {
             // Frame blending: both frames converted (and graded), mixed light-linear.
-            if let Some(mid) = hooks.blend_intermediate(self, pic, &next, b.weight, b.flow, &u, pipeline, cmds)? {
+            if let Some(mid) =
+                hooks.blend_intermediate(self, pic, &next, b.weight, b.flow, &u, pipeline.map(|p| &**p), cmds)?
+            {
+                keep(&mut shared, &mid);
                 intermediate_alpha(&mut u);
                 let mut d = Draw::new(u, Some(mid), None);
                 d.radius_factor = factor;
@@ -813,9 +982,47 @@ impl GpuCompositor {
         if let Some(pipeline) = pipeline {
             // The grade: conversion to source-encoded R'G'B' at the texture size, the chain in place, then drawn as
             // working-linear straight (premultiplied sources stay premultiplied).
-            let mid = self.acquire(w, h);
-            self.convert(cmds, pic, &u, shader_index(pipeline.source()), &mid)?;
+            let transfer = shader_index(pipeline.source());
+            if shared.is_none()
+                && !layer.grade_kept
+                && let Some(d) = self.shown_part(pic, layer, pipeline, &u, format, cmds)?
+            {
+                return Ok(Some(Draw { radius_factor: factor, ..d }));
+            }
+            let size = match (&shared, layer.work_size) {
+                (_, Some(size)) => Some(size),
+                // A layer that names its picture had its size decided with it (`ProgramCompositor`): `None` is the full one.
+                _ if !self.preview_reduce || layer.picture.is_some() => None,
+                (Some(s), _) => s.shown_size((w, h), (nw, nh)),
+                (None, _) => work_size([&layer.transform], (w, h), (nw, nh), MARGIN, false),
+            };
+            let (gw, gh) = size.unwrap_or((w, h));
+            if let Some(mid) = layer.picture.as_ref().and_then(|p| self.kept_grades.find(p, pipeline, &u, (gw, gh))) {
+                keep(&mut shared, &mid);
+                intermediate_alpha(&mut u);
+                let mut d = Draw::new(u, Some(mid), None);
+                d.radius_factor = factor;
+                return Ok(Some(d));
+            }
+            let mid = self.grade_target(layer.picture.as_ref(), pipeline, &u, (gw, gh));
+            if size.is_some_and(|s| s != (w, h)) {
+                // Preview: convert and grade at the size the layer is shown at.
+                if gw * 2 > w && u.mode == 0 {
+                    // Up to twice as many texels as pixels: read as the final draw reads them. An average is softer.
+                    self.read_onto(
+                        cmds,
+                        pic,
+                        &Uniforms { size: [gw as f32, gh as f32], quarter: 0, ..flat(&u) },
+                        &mid,
+                    )?;
+                } else {
+                    self.convert_scaled(cmds, pic, &u, transfer, &mid)?;
+                }
+            } else {
+                self.convert(cmds, pic, &u, transfer, &mid)?;
+            }
             self.chain.encode(cmds, pipeline, &mid, quarter & 1 == 1)?;
+            keep(&mut shared, &mid);
             intermediate_alpha(&mut u);
             let mut d = Draw::new(u, Some(mid), None);
             d.radius_factor = factor;
@@ -824,6 +1031,154 @@ impl GpuCompositor {
         let mut d = Draw::new(u, Some(pic.planes.0.clone()), pic.planes.1.clone());
         d.radius_factor = factor;
         Ok(Some(d))
+    }
+
+    /// The graded picture of the last frame that `frame_draw` will find again for this layer.
+    pub fn keeps_grade(&self, picture: &PictureIdentity, pipeline: &Arc<ColorPipeline>, size: (i64, i64)) -> bool {
+        self.kept_grades.has(picture, pipeline, size)
+    }
+
+    /// A frame begins (it may `render` more than once): graded pictures of a frame that was never submitted are dropped.
+    pub fn begin_frame(&mut self) {
+        self.kept_grades.begin_frame();
+    }
+
+    /// Forgets the graded pictures of the last frame.
+    pub fn drop_kept_grades(&mut self) {
+        self.kept_grades.clear();
+    }
+
+    /// Preview only: a graded camera picture without effects, shown at more than half its size, neither turned nor tilted. What the canvas shows
+    /// of it is read straight onto the canvas pixels (the reads the final draw would do), graded there and drawn one to
+    /// one: the sharpness of the full size at the cost of the visible pixels. `None`: another kind of layer.
+    fn shown_part(
+        &mut self,
+        pic: &Picture,
+        layer: &RenderLayer,
+        pipeline: &Arc<ColorPipeline>,
+        u: &Uniforms,
+        format: &SequenceFormat,
+        cmds: &mut GpuCommands,
+    ) -> Result<Option<Draw>, CompositorError> {
+        let (w, h) = (pic.planes.0.width() as f32, pic.planes.0.height() as f32);
+        let turned = u.quarter & 1 == 1;
+        let shown = [u.size[0] * u.scale[0], u.size[1] * u.scale[1]];
+        let texels = if turned { [h, w] } else { [w, h] };
+        if !self.preview_reduce
+            || u.mode != 0
+            || u.rot_sin != 0.0
+            || u.rot_cos != 1.0
+            || u.tilt[2] > 0.0
+            || format.display_width() != format.width
+            || shown[0] * 2.0 <= texels[0]
+            || shown[1] * 2.0 <= texels[1]
+            || u.corner_radius > 0.0
+            || layer.effects != (ClipEffects { temporal: layer.effects.temporal, ..ClipEffects::default() })
+            || reads_position(pipeline)
+        {
+            return Ok(None);
+        }
+        // The layer's rectangle and the canvas pixels it touches, in steps so that a moving layer reuses its textures.
+        const STEP: f32 = 64.0;
+        let mut at = [0.0f32; 2];
+        let mut from = [0.0f32; 2];
+        let mut size = [0.0f32; 2];
+        for k in 0..2 {
+            at[k] = u.canvas[k] * 0.5 + u.position[k] - (0.5 * u.size[k] + u.anchor[k]) * u.scale[k];
+            from[k] = at[k].max(0.0).floor();
+            let to = (at[k] + shown[k]).min(u.canvas[k]).ceil();
+            if to <= from[k] {
+                return Ok(None);
+            }
+            size[k] = ((to - from[k]) / STEP).ceil() * STEP;
+        }
+        if !part_pays((size[0] as i64, size[1] as i64), (w as i64, h as i64)) {
+            return Ok(None);
+        }
+        let mut placed = flat(u);
+        placed.canvas = size;
+        placed.scale = u.scale;
+        placed.anchor = u.anchor;
+        for k in 0..2 {
+            placed.position[k] = u.position[k] + u.canvas[k] * 0.5 - from[k] - size[k] * 0.5;
+        }
+        let d = Uniforms {
+            size,
+            position: [0, 1].map(|k| from[k] + size[k] * 0.5 - u.canvas[k] * 0.5),
+            canvas: u.canvas,
+            opacity: u.opacity,
+            mode: 1,
+            linearize: 0,
+            ..Uniforms::default()
+        };
+        let pixels = (size[0] as i64, size[1] as i64);
+        let kept = layer.picture.as_ref().and_then(|p| self.kept_grades.find(p, pipeline, &placed, pixels));
+        let mid = match kept {
+            Some(mid) => mid,
+            None => {
+                let mid = self.grade_target(layer.picture.as_ref(), pipeline, &placed, pixels);
+                self.read_onto(cmds, pic, &placed, &mid)?;
+                self.chain.encode(cmds, pipeline, &mid, false)?;
+                mid
+            }
+        };
+        Ok(Some(Draw::new(d, Some(mid), None)))
+    }
+
+    /// The texture a layer is graded in: one that stays for the next frame when the picture is known.
+    fn grade_target(
+        &mut self,
+        picture: Option<&PictureIdentity>,
+        pipeline: &Arc<ColorPipeline>,
+        u: &Uniforms,
+        size: (i64, i64),
+    ) -> GpuTexture {
+        match picture.filter(|_| self.kept_grades.has_room()) {
+            Some(p) => {
+                let t = self.gpu.acquire(size.0.max(1) as u32, size.1.max(1) as u32, F16);
+                let mid = GpuTexture::clone(&t);
+                self.kept_grades.keep(p, pipeline, u, t);
+                mid
+            }
+            None => self.acquire(size.0, size.1),
+        }
+    }
+
+    /// The source-encoded R'G'B' of a Y'CbCr picture drawn with the placement `u` onto `out` (one bilinear read per pixel).
+    fn read_onto(
+        &mut self,
+        cmds: &mut GpuCommands,
+        pic: &Picture,
+        u: &Uniforms,
+        out: &GpuTexture,
+    ) -> Result<(), CompositorError> {
+        let mut u = u.clone();
+        if u.canvas == [0.0; 2] {
+            u.canvas = u.size;
+        }
+        let d = Draw::new(u, Some(pic.planes.0.clone()), pic.planes.1.clone());
+        self.draw_all(cmds, &[d], out, Some([0.0; 4]), false)
+    }
+
+    /// `convert` at the size of `out` (any ratio; `convertToRGBScaled`).
+    pub fn convert_scaled(
+        &self,
+        cmds: &mut GpuCommands,
+        pic: &Picture,
+        u: &Uniforms,
+        transfer: u32,
+        out: &GpuTexture,
+    ) -> Result<(), CompositorError> {
+        let kernel = self.gpu.compute_pipeline("SourceConvert", "convertToRGBScaled", F16)?;
+        let mut enc = cmds.compute();
+        enc.set_pipeline(&kernel);
+        enc.set_input(&pic.planes.0, 0)?;
+        enc.set_input(pic.planes.1.as_ref().unwrap_or(&self.dummy), 1)?;
+        enc.set_constants(&u.to_bytes(), 0)?;
+        enc.set_constants(&ConvertUniforms { origin: [0, 0], transfer }.to_bytes(), 1)?;
+        enc.set_output(out);
+        enc.dispatch(out.width(), out.height())?;
+        Ok(())
     }
 
     /// Source planes to R'G'B' (source-encoded) at the texture size, into `out` (the `convertToRGB` kernel).
@@ -943,6 +1298,30 @@ impl GpuCompositor {
         pass.draw(4, 1)?;
         Ok(())
     }
+}
+
+/// `u` as a bare picture in the middle of a canvas its own size: how the planes are read, no placement, no opacity, no edges;
+/// source-encoded.
+fn flat(u: &Uniforms) -> Uniforms {
+    Uniforms {
+        m: u.m,
+        range: u.range,
+        mode: u.mode,
+        quarter: u.quarter,
+        size: u.size,
+        canvas: [0.0; 2],
+        linearize: 0,
+        ..Uniforms::default()
+    }
+}
+
+/// A grade that depends on where in the picture a pixel lies (vignette, windows) needs the whole picture.
+fn reads_position(p: &ColorPipeline) -> bool {
+    p.ops().iter().any(|o| match o {
+        ColorOp::Vignette(_) => true,
+        ColorOp::StepEnd { window, .. } | ColorOp::BranchEnd { window, .. } => window.is_some(),
+        _ => false,
+    })
 }
 
 fn layer_key(fragment: &'static str, blend: Blend) -> RenderKey {

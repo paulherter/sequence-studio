@@ -13,7 +13,7 @@ Everything that is still planned, in one list sorted by priority. The list is ge
 
 ## For developers
 
-`ROADMAP.md` is the only source. Rules for the table are enforced by `scripts/check-roadmap.py`: one table with the columns ID, Priority, Area, Item and Status; IDs `SQ-nnn` are unique, ascending and never reused; priority 1 to 7; sorted by priority with finished items last in their group; no links or line breaks inside cells. The branch that starts or finishes an item changes its status.
+`ROADMAP.md` is the only source. Rules for the table are enforced by `scripts/check-roadmap.py`: one table with the columns ID, Priority, Area, Item and Status; IDs `SQ-nnn` are unique and never reused, and need not ascend; priority 1 to 7; sorted by priority; finished items leave the list and appear in the release notes; no links or line breaks inside cells. The branch that starts or finishes an item changes its status.
 
 ## For AI agents
 

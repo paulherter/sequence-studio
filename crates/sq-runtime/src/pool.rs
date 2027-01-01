@@ -8,11 +8,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::thread;
+use std::time::{Duration, Instant};
 
 type Job = Box<dyn FnOnce() + Send>;
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
+
+/// The patience of the app's own reading pools: enough for a picture being decoded, too short to notice at Quit.
+pub const QUIT_PATIENCE: Duration = Duration::from_millis(250);
 
 struct PoolInner {
     queue: Mutex<VecDeque<Job>>,
@@ -23,6 +27,8 @@ struct PoolInner {
 pub struct WorkerPool {
     inner: Arc<PoolInner>,
     threads: Vec<thread::JoinHandle<()>>,
+    /// How long a drop waits for running jobs; `None` waits for all work, queued jobs included.
+    patience: Option<Duration>,
 }
 /// Passed to a job: cooperative cancellation (the awaiting future was dropped).
 #[derive(Clone)]
@@ -63,6 +69,11 @@ impl<T> Drop for WorkFuture<T> {
 
 impl WorkerPool {
     pub fn threads(n: usize) -> Self {
+        WorkerPool::threads_with_init(n, None)
+    }
+
+    /// As `threads`; `init` runs once at the top of every worker thread (a scheduling class for a pool of background work).
+    pub fn threads_with_init(n: usize, init: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
         let inner = Arc::new(PoolInner {
             queue: Mutex::default(),
             cv: Condvar::new(),
@@ -73,9 +84,13 @@ impl WorkerPool {
             // shortcut: a thread the OS refuses to start is skipped (fewer workers); upgrade to an error return if that must be visible.
             .filter_map(|i| {
                 let inner = Arc::clone(&inner);
+                let init = init.clone();
                 thread::Builder::new()
                     .name(format!("sq-worker-{i}"))
                     .spawn(move || {
+                        if let Some(init) = init {
+                            init();
+                        }
                         loop {
                             let job = {
                                 let mut q = lock(&inner.queue);
@@ -98,7 +113,15 @@ impl WorkerPool {
                     .ok()
             })
             .collect();
-        WorkerPool { inner, threads }
+        WorkerPool { inner, threads, patience: None }
+    }
+
+    /// For work that only reads files and whose result nobody needs once the owner is gone: a drop throws queued jobs away
+    /// and waits at most `patience` for the running ones, so a hanging disk never holds the owner. Never for work that writes.
+    #[must_use]
+    pub fn letting_go_after(mut self, patience: Duration) -> Self {
+        self.patience = Some(patience);
+        self
     }
     /// Deterministic mode for tests: nothing runs until `step()`.
     pub fn manual() -> Self {
@@ -110,6 +133,7 @@ impl WorkerPool {
                 shutdown: AtomicBool::new(false),
             }),
             threads: vec![],
+            patience: None,
         }
     }
     pub fn pending(&self) -> usize {
@@ -163,11 +187,20 @@ impl Drop for WorkerPool {
     fn drop(&mut self) {
         // Set under the queue lock: a worker between its shutdown check and `wait` holds the lock, so it either sees the flag
         // or is already waiting when the notify comes (a flag set without the lock could be missed and hang the join).
-        {
-            let _q = lock(&self.inner.queue);
+        let unwanted = {
+            let mut q = lock(&self.inner.queue);
             self.inner.shutdown.store(true, Ordering::SeqCst);
-        }
+            if self.patience.is_some() { std::mem::take(&mut *q) } else { VecDeque::new() }
+        };
         self.inner.cv.notify_all();
+        drop(unwanted); // outside the lock: a job's captures may do anything when they go
+        if let Some(patience) = self.patience {
+            let until = Instant::now() + patience;
+            while Instant::now() < until && !self.threads.iter().all(thread::JoinHandle::is_finished) {
+                thread::sleep(Duration::from_millis(2));
+            }
+            self.threads.retain(thread::JoinHandle::is_finished); // the others run on by themselves
+        }
         for t in self.threads.drain(..) {
             let _ = t.join();
         }

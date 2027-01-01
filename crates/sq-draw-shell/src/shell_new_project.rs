@@ -17,7 +17,7 @@ use crate::shell_form::{Chip, NumberField, PopupStyle, Row, ShapeCard, ShellForm
 use crate::shell_host::{ShellEvent, ShellHost};
 use crate::shell_live::Live;
 use sq_core_file::FILE_EXTENSION;
-use sq_core_model::{MediaPolicy, OutsideMediaMode, TimelineEditMode};
+use sq_core_model::{MediaPolicy, MediaPolicyDefaults, OutsideMediaMode, TimelineEditMode};
 use sq_core_project::project_template::ProjectTemplate;
 use sq_core_project::sequence_format_presets::{NewProjectInput, SequenceFormatPresets};
 use sq_editor_session::{EditorSession, StorageLocations};
@@ -56,6 +56,11 @@ impl ShellNewProject {
         (OutsideMediaMode::Move, "Move into project"),
         (OutsideMediaMode::Leave, "Leave in place"),
     ];
+    /// The row of `mode` in the Outside files popup.
+    fn outside_index(mode: OutsideMediaMode) -> usize {
+        Self::OUTSIDE_CHOICES.iter().position(|c| c.0 == mode).unwrap_or(0)
+    }
+
     /// `NewProjectSheet.baseAudioRates`.
     const AUDIO_RATES: [i64; 3] = [48_000, 44_100, 96_000];
     /// The "Start from" cards of the redesigned sheet: aspect, size and what it is for. The last card is Custom.
@@ -168,7 +173,12 @@ impl ShellNewProject {
             Row::segmented("timeline", "Timeline", &["Normal", "Fast Cut"], i64::from(fast_cut), 84.0),
             Row::buttons("location", "Location", &Self::tilde_path(location), &["Choose\u{2026}"]),
             Row::check("more", "More options", false),
-            popup("outside", "Outside files", Self::OUTSIDE_CHOICES.iter().map(|c| SQL10n::string(c.1)).collect(), 0),
+            popup(
+                "outside",
+                "Outside files",
+                Self::OUTSIDE_CHOICES.iter().map(|c| SQL10n::string(c.1)).collect(),
+                Self::outside_index(MediaPolicyDefaults::default().outside),
+            ),
         ]);
         form.shape_cards = [(
             "shape".to_string(),
@@ -297,7 +307,8 @@ impl ShellNewProject {
         Some(ShellNewProjectAnswer {
             name: NewProjectInput::name(&form.text("name").unwrap_or_default()),
             template,
-            mode: Some(Self::OUTSIDE_CHOICES[outside].0),
+            // Never unfolded: no choice of this project, it follows Preferences > Media.
+            mode: form.bool("more").unwrap_or(false).then_some(Self::OUTSIDE_CHOICES[outside].0),
             location: PathBuf::from(path),
             edit_mode: Some(if form.index("timeline") == Some(1) {
                 TimelineEditMode::Magnetic
@@ -412,11 +423,17 @@ impl ShellHost {
             return;
         }
         let Some((d, templates)) = h.with(|r| {
-            let shell = &mut *r.shell_parts().shell;
+            let p = r.shell_parts();
+            let outside = ShellNewProject::outside_index(p.session.media_policy_defaults().outside);
+            let shell = &mut *p.shell;
             let templates = shell.all_templates();
             let fast_cut = sq_editor_session::AppSettings::load(&*shell.defaults).new_sequence_edit_mode
                 == TimelineEditMode::Magnetic;
-            (ShellNewProject::dialog(&templates, &shell.new_project_start_folder(), fast_cut), templates)
+            let mut d = ShellNewProject::dialog(&templates, &shell.new_project_start_folder(), fast_cut);
+            if let Some(form) = d.form.as_mut() {
+                form.set_value("outside", FormValue::Index(outside as i64));
+            }
+            (d, templates)
         }) else {
             return;
         };
@@ -554,6 +571,7 @@ mod tests {
         form.set("audio", FormValue::Index(1)); // 44.1 kHz
         form.set("timeline", FormValue::Index(1)); // Fast Cut
         form.set("outside", FormValue::Index(3)); // Leave in place
+        form.set("more", FormValue::Bool(true));
         let a = ShellNewProject::answer(&form, &templates).expect("answer");
         assert_eq!(a.name, "Trip");
         assert_eq!((a.template.format.width, a.template.format.height), (1920, 1080));
@@ -632,11 +650,14 @@ mod tests {
     }
 
     #[test]
-    fn a_folded_row_still_answers_with_its_default() {
+    fn a_folded_row_is_no_choice_and_an_unfolded_one_answers_what_it_shows() {
         let templates = ProjectTemplate::built_in();
-        let form = ShellNewProject::form(&templates, 0, &dir("np6"), false);
+        let mut form = ShellNewProject::form(&templates, 0, &dir("np6"), false);
         let a = ShellNewProject::answer(&form, &templates).expect("answer");
-        assert_eq!(a.mode, Some(OutsideMediaMode::Ask));
+        assert_eq!(a.mode, None, "the project follows Preferences > Media");
+        form.set("more", FormValue::Bool(true));
+        let shown = ShellNewProject::answer(&form, &templates).expect("answer");
+        assert_eq!(shown.mode, Some(OutsideMediaMode::Leave));
         assert_eq!(a.template.id, templates[0].id);
     }
 

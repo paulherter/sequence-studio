@@ -8,11 +8,14 @@ pub mod color_chain;
 pub mod gpu_compositor;
 #[cfg(test)]
 pub(crate) mod gpu_test_support;
+mod kept_grades;
 pub mod layer;
 pub mod pixel_formats;
 pub mod plan;
 pub mod resolver;
+pub mod shared_copies;
 pub mod uniforms;
+pub(crate) mod work_size;
 
 #[cfg(test)]
 mod tests_gpu;
@@ -25,4 +28,6 @@ pub use uniforms::{ConvertUniforms, PreBlurUniforms, TransitionSideUniforms, Tra
 
 pub use color_chain::GpuColorChain;
 pub use gpu_compositor::{Draw, EffectHooks, GpuCompositor, Picture, PictureKind, PictureSource};
+pub use kept_grades::PictureIdentity;
 pub use resolver::LayerColorResolver;
+pub use shared_copies::{ChainKey, SharedChain, SharedCopies};

@@ -362,7 +362,7 @@ mod tests {
             INSTALLED.iter().filter(|i| i.path.to_string_lossy().contains(".tt")).collect();
         let faces: Vec<&&InstalledFont> = faces.iter().filter(|i| i.path.to_string_lossy().contains('#')).collect();
         if faces.is_empty() {
-            return;
+            sq_os::skip_test!("not checked: no installed font collection");
         }
         assert!(
             faces.iter().any(
@@ -412,7 +412,9 @@ mod tests {
         use crate::text_style::{BoxPadding, FontWeight, RGBAColor, TextBackground, TextStyle};
         let root = crate::bundled_fonts::test_fonts_root();
         crate::portable_font_match::set_fonts_root(&root);
-        let Some(file) = find("OnAir-Bold").into_iter().next() else { return };
+        let Some(file) = find("OnAir-Bold").into_iter().next() else {
+            sq_os::skip_test!("not checked: let Some(file) = find(OnAir-Bold).into_iter().next()");
+        };
         let face = crate::sfnt_face::SfntFace::from_path(&file).expect("face");
         let size = 60.0;
         let text = "Unlimited M Flex";

@@ -164,6 +164,7 @@ impl TimelinePanel {
         let mut ids = self.fresh_ids();
         let preview = k.clone();
         let _ = self.timeline.magnetic_edit_speed_keys(clip, keeping_keys, false, move |_| Some(preview), &mut ids); // the preview
+        self.preview_edited();
         vec![TimelineAction::SpeedEdit { clip, keys: k, phase: SpeedEditPhase::Changed, keeping_keys }]
     }
 

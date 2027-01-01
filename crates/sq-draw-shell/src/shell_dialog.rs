@@ -457,12 +457,7 @@ impl ShellDialog {
     fn label_column(title: &str) -> Option<f64> {
         Some(match title {
             "Rename Workspace" | "Save as New Workspace" | "Track Volume and Pan" | "Sequence Volume" => 56.0,
-            "Marker"
-            | "Clip Marker"
-            | "Go to Timecode"
-            | "New Color Matte"
-            | "Punch In Cuts"
-            | "Anonymize" => 64.0,
+            "Marker" | "Clip Marker" | "Go to Timecode" | "New Color Matte" | "Punch In Cuts" | "Anonymize" => 64.0,
             "Tone Settings" | "Speed" => 72.0,
             "Change Format" | "Duplicate as Format" | "Create Captions" | "Remove Silences" | "New Sequence" => 96.0,
             "Create Angles Clip" | "Check Cuts" => 80.0,
@@ -911,7 +906,8 @@ impl ShellDialog {
             Some(Tone::Info) => return SlotIcon::Info,
             None => {}
         }
-        let asks = self.model.buttons.iter().any(|b| matches!(b.role, SQDialogRole::Destructive | SQDialogRole::Cancel));
+        let asks =
+            self.model.buttons.iter().any(|b| matches!(b.role, SQDialogRole::Destructive | SQDialogRole::Cancel));
         if asks { SlotIcon::Warn } else { SlotIcon::App }
     }
 
@@ -1319,9 +1315,12 @@ impl ShellDialog {
 
     fn button_width_padded(&self, i: usize, tm: &TextMeasure, pad: f64) -> f64 {
         // The Mac SQButton has no minimum width (`OK` is 46 pt). A set width is a minimum: a longer (German) title grows it.
-        let icon = if self.button_icons.contains_key(&i) || self.button_busy.contains(&i) { m::BUTTON_ICON + m::BUTTON_ICON_GAP } else { 0.0 };
-        let measured =
-            tm.width(&self.button_title(i), m::BUTTON_FONT, tm.medium()).ceil() + icon + 2.0 * pad;
+        let icon = if self.button_icons.contains_key(&i) || self.button_busy.contains(&i) {
+            m::BUTTON_ICON + m::BUTTON_ICON_GAP
+        } else {
+            0.0
+        };
+        let measured = tm.width(&self.button_title(i), m::BUTTON_FONT, tm.medium()).ceil() + icon + 2.0 * pad;
         self.button_widths.get(&i).map_or(measured, |w| w.max(measured))
     }
 
@@ -1334,8 +1333,8 @@ impl ShellDialog {
         }
     }
 
-    /// Tab / Shift-Tab over the footer buttons and then the close X (wrapping). From nothing, Tab lands on the main
-    /// button as before and Shift-Tab on the last stop.
+    /// Tab / Shift-Tab over the footer buttons and then the close X (wrapping). Coming from the form, Tab lands on the main
+    /// button and Shift-Tab on the stop before it, the last one of the round.
     fn tab_focus(&mut self, back: bool) {
         let order = self.model.display_order();
         let x = self.close_frame.width > 0.0;
@@ -1349,13 +1348,40 @@ impl ShellDialog {
             self.focused.and_then(|f| order.iter().position(|&i| i == f))
         };
         let to = match (at, back) {
-            (None, false) => self.model.primary_index().and_then(|p| order.iter().position(|&i| i == p)).unwrap_or(0),
-            (None, true) => stops - 1,
+            (None, false) => self.main_stop(),
+            (None, true) => (self.main_stop() + stops - 1) % stops,
             (Some(a), false) => (a + 1) % stops,
             (Some(a), true) => (a + stops - 1) % stops,
         };
         self.close_focused = x && to == order.len();
         self.focused = order.get(to).copied().filter(|_| !self.close_focused);
+    }
+
+    /// Where the round of the buttons starts: the main button's place in the display order.
+    fn main_stop(&self) -> usize {
+        let order = self.model.display_order();
+        self.model.primary_index().and_then(|p| order.iter().position(|&i| i == p)).unwrap_or(0)
+    }
+
+    /// Tab while no field has the keyboard: with nothing focused yet, Return stands for its button, so Tab goes on from
+    /// there. Landing on that button first looked as if Tab did nothing, and Space or Return then pressed it.
+    fn tab_from_buttons(&mut self, back: bool) {
+        if self.focused.is_none() && !self.close_focused {
+            self.focused = self.model.return_index();
+        }
+        self.tab_focus(back);
+    }
+
+    /// Whether Tab leaves the buttons for the form: the round from the main button is over.
+    fn round_ends(&self, back: bool) -> bool {
+        let order = self.model.display_order();
+        let stops = order.len() + usize::from(self.close_frame.width > 0.0);
+        let at = match self.focused {
+            Some(f) => order.iter().position(|&i| i == f).unwrap_or(0),
+            None => order.len(),
+        };
+        let main = self.main_stop();
+        if back { at == main } else { (at + 1) % stops.max(1) == main }
     }
 
     // MARK: Responses
@@ -1544,21 +1570,31 @@ impl ShellDialog {
             match *e {
                 InputEvent::KeyDown { key, modifiers } => {
                     let tab = InputKey::Character('\t');
-                    if let Some(form) = self.form.as_mut() {
-                        if key == tab && form.focused().is_none() && !modifiers.contains(InputModifiers::SHIFT) {
+                    let back = modifiers.contains(InputModifiers::SHIFT);
+                    let in_form = self.form.as_ref().is_some_and(|f| f.focused().is_some() || f.sidebar_focused());
+                    let on_button = !in_form && (self.focused.is_some() || self.close_focused);
+                    if key == tab && on_button && !self.round_ends(back) {
+                        self.tab_focus(back);
+                        return;
+                    }
+                    if let Some(form) = self.form.as_mut()
+                        && form.key(key, modifiers, cx)
+                    {
+                        if form.focused().is_some() || form.sidebar_focused() {
                             self.focused = None;
+                            self.close_focused = false;
+                            self.reveal_focused_row(tm);
                         }
-                        if form.key(key, modifiers, cx) {
-                            if form.focused().is_some() || form.sidebar_focused() {
-                                self.focused = None;
-                                self.close_focused = false;
-                                self.reveal_focused_row(tm);
-                            }
-                            return;
-                        }
+                        return;
                     }
                     if key == tab {
-                        self.tab_focus(modifiers.contains(InputModifiers::SHIFT));
+                        if in_form {
+                            self.focused = None;
+                            self.close_focused = false;
+                            self.tab_focus(back);
+                        } else {
+                            self.tab_from_buttons(back); // a form without a row to focus
+                        }
                         return;
                     }
                     // A key no row used scrolls a long form (Windows: Down, Up, Page and Home / End did nothing).
@@ -1635,7 +1671,7 @@ impl ShellDialog {
         match *e {
             InputEvent::KeyDown { key, modifiers } => {
                 if key == InputKey::Character('\t') {
-                    self.tab_focus(modifiers.contains(InputModifiers::SHIFT));
+                    self.tab_from_buttons(modifiers.contains(InputModifiers::SHIFT));
                     return;
                 }
                 if key == InputKey::Left || key == InputKey::Right {
@@ -1869,7 +1905,11 @@ impl ShellDialog {
         self.draw_buttons(c, t);
         if self.close_frame.width > 0.0 {
             // The kit's close X (`Form/IconButton/Close`): a hairline X, the 28 pt frame is the pointer target.
-            let state = sq_draw::close_x::CloseXState { hovered: self.close_hovered, pressed: self.close_pressed, focused: self.close_focused };
+            let state = sq_draw::close_x::CloseXState {
+                hovered: self.close_hovered,
+                pressed: self.close_pressed,
+                focused: self.close_focused,
+            };
             c.close_x(self.close_frame, state, t);
         }
         self.menu.draw(c, t);
@@ -1945,8 +1985,12 @@ impl ShellDialog {
             // Busy: the spinner takes the icon's slot (or the lead of a button without one), so the width never changes.
             let icon = if busy { Some(SQIcon::LoaderCircle) } else { self.button_icons.get(&i).copied() };
             let lead = icon.map_or(0.0, |_| m::BUTTON_ICON + m::BUTTON_ICON_GAP);
-            let title =
-                c.ellipsized(&self.button_title(i), m::BUTTON_FONT, medium, r.width - 2.0 * m::BUTTON_PADDING_MIN - lead);
+            let title = c.ellipsized(
+                &self.button_title(i),
+                m::BUTTON_FONT,
+                medium,
+                r.width - 2.0 * m::BUTTON_PADDING_MIN - lead,
+            );
             let mut label = CGRect::new(body.x, body.y + 1.0, body.width, body.height);
             if let Some(icon) = icon {
                 // Icon and title sit together, centered in the button.
@@ -2225,6 +2269,52 @@ mod escape_tests {
         assert!(d.close_focused, "Shift-Tab goes back to the X");
     }
 
+    fn tab_to(d: &mut ShellDialog, back: bool) -> Option<String> {
+        let m = if back { InputModifiers::SHIFT } else { InputModifiers::NONE };
+        let e = InputEvent::KeyDown { key: InputKey::Character('\t'), modifiers: m };
+        d.handle(&e, 1.0, &crate::tests::measure(), &mut UiCx::new());
+        d.focused.map(|i| d.model.buttons[i].title.clone())
+    }
+
+    /// F19: the first Tab leaves the button Return already presses, so it is seen and Space presses another one.
+    #[test]
+    fn the_first_tab_moves_off_the_button_return_presses() {
+        for back in [false, true] {
+            let mut d = ShellHost::recovery_dialog("Trip", "today");
+            d.layout(CGRect::new(0.0, 0.0, 900.0, 600.0), &crate::tests::measure());
+            assert_eq!(d.response(InputKey::Enter, InputModifiers::NONE), Some(SQDialogResponse::FIRST));
+            assert_eq!(tab_to(&mut d, back).as_deref(), Some("Discard"));
+            for key in [InputKey::Space, InputKey::Enter] {
+                assert_eq!(d.response(key, InputModifiers::NONE), Some(SQDialogResponse::SECOND));
+            }
+            assert_eq!(tab_to(&mut d, back).as_deref(), Some("Recover"), "and round again");
+        }
+    }
+
+    /// The same in a dialog with fields: Tab reaches every button before it goes back to the fields, and Shift-Tab too.
+    #[test]
+    fn tab_reaches_every_button_of_a_dialog_with_fields() {
+        use crate::shell_form::{Row, ShellForm};
+        for back in [false, true] {
+            let mut d = ShellDialog::new("Name", "");
+            d.form = Some(Box::new(ShellForm::new(vec![Row::field("a", "A", ""), Row::field("b", "B", "")])));
+            d.add_button("Save", SQDialogRole::Default, false);
+            d.add_button("Cancel", SQDialogRole::Cancel, false);
+            d.add_button("Other", SQDialogRole::Normal, false);
+            d.layout(CGRect::new(0.0, 0.0, 900.0, 600.0), &crate::tests::measure());
+            let mut seen = Vec::new();
+            for _ in 0..5 {
+                let button = tab_to(&mut d, back);
+                let row = d.form.as_ref().and_then(|f| f.focused());
+                assert!(button.is_some() != row.is_some(), "one focus: {button:?} {row:?}");
+                seen.push(button.unwrap_or_else(|| format!("row {}", row.unwrap_or_default())));
+            }
+            let mut all = seen.clone();
+            all.sort();
+            assert_eq!(all, ["Cancel", "Other", "Save", "row 0", "row 1"], "back {back}: {seen:?}");
+        }
+    }
+
     /// WP13b: in a narrow window the buttons give up padding before a title is cut ("Don't Save" stays whole).
     #[test]
     fn a_narrow_window_shrinks_button_padding_before_cutting_titles() {
@@ -2233,7 +2323,12 @@ mod escape_tests {
         d.layout(CGRect::new(0.0, 0.0, 300.0, 400.0), &tm);
         for (&i, f) in &d.button_frames {
             let text = tm.width(&d.button_title(i), m::BUTTON_FONT, tm.medium()).ceil();
-            assert!(f.width + 0.5 >= text + 2.0 * m::BUTTON_PADDING_MIN, "{} is cut: {} for {text}", d.button_title(i), f.width);
+            assert!(
+                f.width + 0.5 >= text + 2.0 * m::BUTTON_PADDING_MIN,
+                "{} is cut: {} for {text}",
+                d.button_title(i),
+                f.width
+            );
             assert!(f.min_x() >= d.card.min_x() && f.max_x() <= d.card.max_x(), "button {i} leaves the card");
         }
     }

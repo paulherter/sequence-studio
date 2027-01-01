@@ -240,3 +240,35 @@ mod tests {
         );
     }
 }
+
+/// The class of a hardware decode error for the shared fallback policy (`sq_media::hw_fallback`): `OSStatus` codes of
+/// VideoToolbox. A truncated or unreadable file is no hardware failure.
+pub fn error_class(e: &sq_media::media_error::MediaError) -> Option<sq_media::hw_fallback::HwErrorClass> {
+    use sq_media::hw_fallback::HwErrorClass;
+    use sq_media::media_error::MediaError;
+    match e {
+        // kVTInvalidSessionErr, kVTVideoDecoderMalfunctionErr, kVTVideoDecoderRemovedErr, kVTVideoDecoderNotAvailableNowErr
+        MediaError::DecodeFailed(-12903 | -12911 | -17690 | -12913) => Some(HwErrorClass::DeviceLost),
+        // kVTVideoDecoderUnsupportedDataFormatErr, kVTCouldNotFindVideoDecoderErr
+        MediaError::DecodeFailed(-12910 | -12906) => Some(HwErrorClass::Unsupported),
+        MediaError::UnsupportedCodec(_) => Some(HwErrorClass::Unsupported),
+        // kVTVideoDecoderBadDataErr (-12909) and every other status of a sample: the samples it failed on go to software.
+        MediaError::DecodeFailed(_) => Some(HwErrorClass::BadData),
+        MediaError::Truncated | MediaError::Unreadable => None,
+    }
+}
+
+#[cfg(test)]
+mod error_class_tests {
+    use super::error_class;
+    use sq_media::hw_fallback::HwErrorClass;
+    use sq_media::media_error::MediaError;
+
+    #[test]
+    fn videotoolbox_statuses_map_to_their_class() {
+        assert_eq!(error_class(&MediaError::DecodeFailed(-12909)), Some(HwErrorClass::BadData));
+        assert_eq!(error_class(&MediaError::DecodeFailed(-12911)), Some(HwErrorClass::DeviceLost));
+        assert_eq!(error_class(&MediaError::DecodeFailed(-12910)), Some(HwErrorClass::Unsupported));
+        assert_eq!(error_class(&MediaError::Truncated), None);
+    }
+}

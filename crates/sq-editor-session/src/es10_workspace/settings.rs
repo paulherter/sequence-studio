@@ -473,10 +473,12 @@ impl AppSettings {
     /// Transcription language of one project: its override when set, else the default from Settings.
     // Swift: AppSettings.swift:255
     pub fn caption_language_for_project(id: Id, d: &dyn UiDefaults) -> String {
-        match d.string(&format!("{}{id}", AppSettingsKey::PROJECT_LANGUAGE_PREFIX)) {
-            Some(l) if Self::is_valid_language(&l) => l,
-            _ => Self::load(d).caption_language,
-        }
+        Self::chosen_caption_language(id, d).unwrap_or_else(|| Self::load(d).caption_language)
+    }
+
+    /// The language the user chose for this project, `None` when the project follows the Settings.
+    pub fn chosen_caption_language(id: Id, d: &dyn UiDefaults) -> Option<String> {
+        d.string(&format!("{}{id}", AppSettingsKey::PROJECT_LANGUAGE_PREFIX)).filter(|l| Self::is_valid_language(l))
     }
 
     /// Stores (or with `None` removes) the per-project override.
@@ -525,7 +527,7 @@ impl MediaSettings {
                     .into_iter()
                     .find(|m| Self::outside_raw(*m) == s)
             })
-            .unwrap_or(OutsideMediaMode::Ask);
+            .unwrap_or(MediaPolicyDefaults::default().outside);
         MediaPolicyDefaults {
             outside,
             copy_library_items: d.bool_or(Self::LIBRARY_KEY, true),

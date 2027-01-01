@@ -137,6 +137,7 @@ impl TimelinePanel {
         if preview.set_attach_point(id, t).is_ok() {
             self.gesture = Some(Gesture::Attach { clip: id, original, time: t });
             self.timeline = preview;
+            self.preview_edited();
         }
     }
 

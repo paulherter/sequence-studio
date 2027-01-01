@@ -90,7 +90,7 @@ fn analyze_of_a_clip_with_a_gcsv_sidecar_becomes_ready() {
         .status()
         .is_ok_and(|s| s.success());
     if !made {
-        return;
+        sq_os::skip_test!("not checked: ffmpeg could not make the test clip");
     }
     let mut csv = String::from(
         "GYROFLOW IMU LOG\nversion,1.1\nid,sqtest\ntscale,0.001\ngscale,0.001\nascale,0.001\nt,gx,gy,gz,ax,ay,az\n",
@@ -133,4 +133,32 @@ fn cancel_and_analyze_of_a_clip_without_gyroflow_do_nothing() {
 fn the_shared_engine_is_one_for_every_caller() {
     assert!(Arc::ptr_eq(&shared_engine(), &shared_engine()));
     assert!(hook(true).wait && !hook(false).wait);
+}
+
+/// The engine is told about every sequence, not the shown one, each (file, options) pair once.
+#[test]
+fn the_project_pairs_are_those_of_all_sequences() {
+    let (_, _, clip) = model_with_gyro_clip();
+    let sequence = |n: u128, smoothness: f64| {
+        let mut c = clip.clone();
+        c.id = Id::from_u128(n + 100);
+        c.effects[0]
+            .parameters
+            .insert(ClipEffect::GYRO_SMOOTHNESS_KEY.to_string(), sq_core_model::AnimatedProperty::new(smoothness));
+        let mut t = Track::new(Id::from_u128(n + 200), TrackKind::Video);
+        t.set_clips(vec![c]);
+        Timeline::new(Id::from_u128(n), "s", SequenceFormat::new(Time::new(1, 25)), vec![t])
+    };
+    let mut project =
+        Project::new(Id::from_u128(2), "p", Vec::new(), vec![sequence(1, 50.0), sequence(2, 50.0), sequence(3, 80.0)]);
+    let p = paths(Some("/no/such/clip.mp4"));
+    let pairs = project_pairs(&project, &p);
+    assert_eq!(pairs.iter().map(|(_, o)| o.smoothness).collect::<Vec<_>>(), vec![50.0, 80.0]);
+    let engine = Arc::new(GyroEngine::new());
+    let mut link = GyroflowLink::new(Arc::clone(&engine));
+    link.keep_project(&project, &p);
+    assert_eq!(engine.analyses().len(), 2, "both sequences' settings are analysed without being shown");
+    project.timelines = vec![sequence(1, 50.0), sequence(4, 30.0)].into();
+    link.keep_project(&project, &p);
+    assert_ne!(engine.analyses().state("/no/such/clip.mp4", &pairs[0].1), GyroState::Idle);
 }

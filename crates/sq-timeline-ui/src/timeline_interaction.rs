@@ -341,6 +341,11 @@ impl TimelineInteraction {
         self.released_rejection.as_deref()
     }
 
+    /// The clip the button went down on, while its gesture runs.
+    pub fn pressed_clip(&self) -> Option<Id> {
+        self.gesture.as_ref().and_then(|g| g.clip)
+    }
+
     /// No gesture in flight (the view may start a track resize).
     pub fn is_idle(&self) -> bool {
         self.gesture.is_none()
@@ -1175,17 +1180,7 @@ impl TimelineInteraction {
 
     /// Row the pointer drags `kind` onto, (index, is_new). Above the first row adds a video track, below the last an audio
     /// track. `sticky` (the row chosen last) is kept while the pointer stays within `ROW_HYSTERESIS` of it.
-    /// `on_video_ghost`: the pointer is on the "V+" ghost strip under the last track; a video clip dropped there gets a new top track.
-    fn drop_row(
-        kind: TrackKind,
-        y: f64,
-        rows: &[TrackRow],
-        sticky: Option<usize>,
-        on_video_ghost: bool,
-    ) -> (i64, bool) {
-        if kind == TrackKind::Video && on_video_ghost {
-            return (-1, true);
-        }
+    fn drop_row(kind: TrackKind, y: f64, rows: &[TrackRow], sticky: Option<usize>) -> (i64, bool) {
         if let Some(s) = sticky
             && let Some(r) = rows.get(s)
             && r.kind == kind
@@ -1298,9 +1293,7 @@ impl TimelineInteraction {
         } else {
             p.y
         };
-        let on_video_ghost =
-            lock != Some(LockAxis::Horizontal) && self.geometry.ghost_kind(p, &self.timeline) == Some(TrackKind::Video);
-        let drop = Self::drop_row(anchor.kind, drop_y, &rows, g.sticky_row, on_video_ghost);
+        let drop = Self::drop_row(anchor.kind, drop_y, &rows, g.sticky_row);
         if !drop.1 {
             g.sticky_row = Some(drop.0 as usize);
         }
@@ -1392,8 +1385,8 @@ impl TimelineInteraction {
             return;
         }
 
-        // Track lanes per kind, bottom-up (index 0 = V1 / A1). A track change of k lanes applies to every moved clip of
-        // either kind: video up k = audio down k, because both indices grow away from the center (Premiere mirrors).
+        // Track lanes per kind, bottom-up (index 0 = V1 / A1). A track change of k lanes applies to the moved clips of the
+        // held clip's kind; linked clips of the other kind keep their track (Premiere) and follow in time.
         let mut lists: HashMap<TrackKind, Vec<Id>> =
             HashMap::from([(TrackKind::Video, vec![]), (TrackKind::Audio, vec![])]);
         for t in self.timeline.tracks.iter() {
@@ -1434,7 +1427,7 @@ impl TimelineInteraction {
                        dest_track: &mut dyn FnMut(TrackKind, usize, &mut dyn IdSource) -> Id,
                        ids: &mut dyn IdSource|
          -> Option<Id> {
-            let l = lane_of(id)?;
+            let l = lane_of(id).filter(|l| l.0 == anchor.kind)?;
             let target = if id == anchor_id { target_lane } else { (l.1 as i64 + k).max(0) as usize };
             let t = dest_track(l.0, target, ids);
             if Some(t) == self.index.track_id(id) { None } else { Some(t) }
@@ -1469,6 +1462,12 @@ impl TimelineInteraction {
             let grp = self.group_within(c.id, &scope);
             done.extend(grp.iter().copied());
             group_count += 1;
+            // The part of the group that is aimed: the held clip, else one of its kind (the rest makes room for others).
+            let c = if grp.contains(&anchor_id) {
+                &anchor
+            } else {
+                ordered.iter().find(|x| grp.contains(&x.id) && x.kind == anchor.kind).unwrap_or(c)
+            };
             let own = dest_of(c.id, &mut dest_track, &mut self.ids);
             let mut partners: std::collections::BTreeMap<Id, Id> = Default::default();
             for other in &grp {
@@ -1539,9 +1538,42 @@ impl TimelineInteraction {
         if moves.is_empty() {
             self.publish(Vec::new(), name);
         } else {
+            // Where the rest of the held group is expected; a full track sends it to a free one, which the hint names.
+            let follow: Vec<(Id, Id)> = if copying {
+                Vec::new()
+            } else {
+                self.group_within(anchor_id, &scope)
+                    .into_iter()
+                    .filter(|i| *i != anchor_id)
+                    .filter_map(|i| {
+                        let t = moves.iter().find_map(|m| match m {
+                            TimelineEdit::MoveGroup { partners, .. } => partners.get(&i).copied(),
+                            _ => None,
+                        });
+                        Some((i, t.or(self.index.track_id(i))?))
+                    })
+                    .collect()
+            };
             edits.extend(moves);
             self.publish(edits, name);
+            if !self.is_rejected && !self.timeline.is_fast_cut() {
+                self.move_hint =
+                    follow.iter().find_map(|(clip, wanted)| self.made_room(*clip, *wanted)).or(self.move_hint.take());
+            }
         }
+    }
+
+    /// "Audio goes to A3, A1 is in use" when the preview puts a linked clip on another track than `wanted`.
+    fn made_room(&self, clip: Id, wanted: Id) -> Option<String> {
+        let tracks = &self.preview.tracks;
+        let at = tracks.iter().find(|t| t.clip(clip).is_some()).filter(|t| t.id != wanted)?;
+        let label = |id: Id| -> Option<String> {
+            let kind = tracks.iter().find(|t| t.id == id)?.kind;
+            let n = tracks.iter().filter(|t| t.kind == kind).position(|t| t.id == id)? + 1;
+            Some(format!("{}{n}", if kind == TrackKind::Video { "V" } else { "A" }))
+        };
+        let part = if at.kind == TrackKind::Video { "Video" } else { "Audio" };
+        Some(format!("{part} goes to {}, {} is in use", label(at.id)?, label(wanted)?))
     }
 
     // MARK: Captions

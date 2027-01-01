@@ -191,8 +191,8 @@ pub fn answer(support: &Path, report: &Path, response: SQDialogResponse, reveal:
     match response {
         SQDialogResponse::FIRST => reveal(report),
         SQDialogResponse::SECOND => {
-            if let (Ok(text), Ok(mut clipboard)) = (fs::read_to_string(report), arboard::Clipboard::new()) {
-                let _ = clipboard.set_text(text);
+            if let Ok(text) = fs::read_to_string(report) {
+                let _ = sq_platform::clipboard::write_text(text);
             }
         }
         _ => {}

@@ -8,7 +8,7 @@ fn no_trait_hook_is_dead() {
     // A machine without python3 (a bare Windows PC) skips it; the Linux and Mac runs carry the check.
     let Ok(out) = Command::new("python3").args(["-I", "scripts/check-dead-hooks.py"]).current_dir(&root).output()
     else {
-        return;
+        sq_os::skip_test!("not checked: let Ok(out) = Command::new(python3).args([-I, scripts/check-dead-hooks");
     };
     assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
 }

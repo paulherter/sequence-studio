@@ -41,20 +41,14 @@ const SUBTITLE_EXTENSIONS: [&str; 4] = ["srt", "vtt", "ass", "ssa"];
 
 /// An HTTPS GET with the system `curl` (Windows 10+ and macOS ship it; the app has no HTTP library, as the model download).
 /// `None` on any failure; the answer is capped at 1 MB (a release feed is a few KB).
-fn http_get(url: &str) -> Option<Vec<u8>> {
+pub(crate) fn http_get(url: &str) -> Option<Vec<u8>> {
     let mut cmd = std::process::Command::new("curl");
-    cmd.args([
-        "-fsSL",
-        "--max-time",
-        "15",
-        "--max-filesize",
-        "1000000",
-        "-H",
-        "Accept: application/vnd.github+json",
-        url,
-    ])
-    .stdin(std::process::Stdio::null())
-    .stderr(std::process::Stdio::null());
+    cmd.args(["-fsS", "--max-time", "15", "--max-filesize", "1000000", "-H", "Accept: application/vnd.github+json"])
+        .args(curl_protocol_args(url)?)
+        .arg("--")
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -62,6 +56,64 @@ fn http_get(url: &str) -> Option<Vec<u8>> {
     }
     let out = cmd.output().ok()?;
     out.status.success().then_some(out.stdout)
+}
+
+/// The curl switches that pin the protocol of an allowed address (`UpdateCheck::url_allowed`): https with https-only
+/// redirects, or, for the local test feed, plain http without following redirects. `None` for any other address.
+fn curl_protocol_args(url: &str) -> Option<[&'static str; 5]> {
+    if !sq_editor_session::UpdateCheck::url_allowed(url) {
+        return None;
+    }
+    Some(if url.starts_with("https://") {
+        ["-L", "--proto", "=https", "--proto-redir", "=https"]
+    } else {
+        ["--max-redirs", "0", "--proto", "=http", "--no-keepalive"]
+    })
+}
+
+/// Streams `url` into `file` with the system `curl`, reporting the size on disk; a cancel stops curl and removes the file.
+pub(crate) fn curl_download(
+    url: &str,
+    file: &Path,
+    progress: &sq_editor_session::DownloadProgress,
+) -> Result<(), String> {
+    let mut cmd = std::process::Command::new("curl");
+    let Some(protocol) = curl_protocol_args(url) else { return Err("the address is not allowed".into()) };
+    cmd.args(["-fsS", "--retry", "2", "--connect-timeout", "20", "--speed-limit", "1024", "--speed-time", "60", "-o"])
+        .arg(file)
+        .args(protocol)
+        .arg("--")
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("cannot start curl: {e}"))?;
+    let total = progress.snapshot().1;
+    loop {
+        if progress.is_canceled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(file);
+            return Err("canceled".into());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => {
+                let _ = std::fs::remove_file(file);
+                return Err(format!("curl ended with {status}"));
+            }
+            Ok(None) => {
+                progress.report(std::fs::metadata(file).map_or(0, |m| m.len()), total);
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
 }
 
 /// Runs a dialog future as a task and hands back its answer as an ask. The dialog opens without blocking the event loop
@@ -104,6 +156,40 @@ fn folder_chooser(title: &str) -> AsyncFileDialog {
         Some(dir) => d.set_directory(dir),
         None => d,
     }
+}
+
+/// The Mac chooser for files. It lets folders be picked too, because a chooser for files only leaves tagged folders out
+/// when a Finder tag is clicked in its sidebar. A picked folder is never the answer: the chooser opens again inside it.
+#[cfg(target_os = "macos")]
+async fn pick_entering_folders(title: &'static str, extensions: &[&str], multiple: bool) -> Vec<PathBuf> {
+    let mut start: Option<PathBuf> = None;
+    loop {
+        let mut d = AsyncFileDialog::new().set_title(title);
+        if !extensions.is_empty() {
+            d = d.add_filter("Project", extensions);
+        }
+        if let Some(dir) = &start {
+            d = d.set_directory(dir);
+        }
+        let picked: Vec<PathBuf> = if multiple {
+            d.pick_files_or_folders().await.unwrap_or_default().iter().map(|h| h.path().to_path_buf()).collect()
+        } else {
+            d.pick_file_or_folder().await.iter().map(|h| h.path().to_path_buf()).collect()
+        };
+        let (folders, files): (Vec<_>, Vec<_>) = picked.into_iter().partition(|p| is_plain_folder(p));
+        match folders.into_iter().next() {
+            Some(dir) if files.is_empty() => start = Some(dir),
+            _ => return files,
+        }
+    }
+}
+
+/// A folder that is neither a project package nor inside one.
+#[cfg(target_os = "macos")]
+fn is_plain_folder(picked: &Path) -> bool {
+    picked.is_dir()
+        && sq_core_edit::project_open_routing::project_folder(picked, |dir| dir.join("project.json").is_file())
+            .is_none()
 }
 
 /// `Name.sqproj/project.json` stands for the package folder `Name.sqproj`; any other path stays as picked.
@@ -150,6 +236,10 @@ impl ShellFilePicker for DesktopFiles {
                     Some(project)
                 })
             }
+            #[cfg(target_os = "macos")]
+            OpenPicker::File { with_project_json: false } => ask_from(async move {
+                pick_entering_folders("Open Project", &OPEN_EXTENSIONS, false).await.pop().map(|p| opened_project(&p))
+            }),
             OpenPicker::File { with_project_json } => {
                 let d = AsyncFileDialog::new().set_title("Open Project");
                 let d = d.add_filter("Project", &OPEN_EXTENSIONS);
@@ -163,7 +253,11 @@ impl ShellFilePicker for DesktopFiles {
     }
     fn choose_media(&mut self) -> ModalAsk<Vec<PathBuf>> {
         // The Mac chooser takes every file ("Import", no type filter); `import_mixed` reports what it cannot route.
+        #[cfg(target_os = "macos")]
+        return ask_from(pick_entering_folders("Import", &[], true));
+        #[cfg(not(target_os = "macos"))]
         let d = AsyncFileDialog::new().set_title("Import");
+        #[cfg(not(target_os = "macos"))]
         ask_from(async move {
             d.pick_files().await.unwrap_or_default().into_iter().map(|h| h.path().to_path_buf()).collect()
         })
@@ -217,6 +311,13 @@ impl ShellFilePicker for DesktopFiles {
             }
         })
     }
+    fn download(&mut self, url: &str, file: &Path, progress: std::sync::Arc<sq_editor_session::DownloadProgress>) {
+        let (url, file) = (url.to_string(), file.to_path_buf());
+        std::thread::spawn(move || {
+            let result = curl_download(&url, &file, &progress);
+            progress.finish(result);
+        });
+    }
     fn choose_export_location(
         &mut self,
         suggested_name: &str,
@@ -253,12 +354,10 @@ impl PanelFileChooser for DesktopFiles {
 
 /// Routes the drawn text fields' copy and paste to the system clipboard.
 pub fn connect_clipboard(ui: &mut sq_draw::UiCx) {
-    ui.clipboard.read_system = Some(Box::new(|| arboard::Clipboard::new().ok()?.get_text().ok()));
+    ui.clipboard.read_system = Some(Box::new(sq_platform::clipboard::read_text));
     ui.clipboard.write_system = Some(Box::new(|text| {
         // A failed write leaves the field's own copy in place (`TextClipboard::local`).
-        if let Ok(mut c) = arboard::Clipboard::new() {
-            let _ = c.set_text(text);
-        }
+        let _ = sq_platform::clipboard::write_text(text.to_string());
     }));
 }
 
@@ -292,6 +391,22 @@ mod tests {
         std::fs::create_dir_all(&renamed).expect("renamed");
         std::fs::write(renamed.join("project.json"), "{}").expect("json");
         assert_eq!(opened_project(&renamed), renamed, "a folder with project.json opens itself");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_picked_folder_is_entered_and_a_package_or_file_is_the_answer() {
+        let dir = std::env::temp_dir().join(format!("sq-enter-{}", std::process::id()));
+        let (package, plain, clip) = (dir.join("Oppo.sqproj"), dir.join("iOS 26.2"), dir.join("C2096.MP4"));
+        std::fs::create_dir_all(&package).expect("package");
+        std::fs::create_dir_all(&plain).expect("plain");
+        std::fs::write(&clip, "x").expect("clip");
+        assert!(is_plain_folder(&plain), "a folder whose name holds a dot is still a folder");
+        assert!(!is_plain_folder(&package), "a project package is the answer");
+        assert!(!is_plain_folder(&clip), "a file is the answer");
+        std::fs::write(plain.join("project.json"), "{}").expect("json");
+        assert!(!is_plain_folder(&plain), "a renamed project opens itself");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -379,5 +494,20 @@ mod tests {
         rt.run_until_stalled();
         rt.run_until_stalled();
         assert_eq!(*got.borrow(), Some(PathBuf::from("/a.sqproj")));
+    }
+}
+
+#[cfg(test)]
+mod update_address_tests {
+    use super::curl_protocol_args;
+
+    #[test]
+    fn curl_is_pinned_to_the_allowed_protocol() {
+        let https = curl_protocol_args("https://example.org/a").expect("https");
+        assert!(https.contains(&"=https") && !https.contains(&"=http"));
+        assert_eq!(curl_protocol_args("http://example.org/a"), None);
+        assert_eq!(curl_protocol_args("file:///etc/passwd"), None);
+        // The local test feed needs the switch, which the test run does not set.
+        assert_eq!(curl_protocol_args("http://127.0.0.1:8000/f.json"), None);
     }
 }

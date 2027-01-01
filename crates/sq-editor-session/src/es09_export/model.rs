@@ -12,7 +12,9 @@ use sq_export::core::audio_delivery::{
     AudioAnalysis, AudioDeliveryTarget, AudioFinding, AudioPreflight, AudioSeverity,
 };
 use sq_export::core::delivery::{DeliveryAdvice, DeliveryCheck, DeliveryIssue, SourceTraits};
-use sq_export::core::encoder_support::{EncoderSupport, no_encoder_message};
+use sq_export::core::encoder_support::{
+    EncoderSupport, no_encoder_message, preset_here, settle_encoder, software_encoder_missing,
+};
 use sq_export::core::error::{ExportDecodeError, ExportError};
 use sq_export::core::hdr::{HdrDelivery, HdrTransfer};
 use sq_export::core::loudness::LoudnessReport;
@@ -496,10 +498,20 @@ impl ExportDialogModel {
         self.bump();
     }
 
-    /// Every preset of the menu.
+    /// The preset `id` names on this computer (see `preset_here`); `None` for "Custom" and unknown ids.
+    pub fn preset_here(&self, id: &str) -> Option<ExportPreset> {
+        preset_by_id(id).map(|p| preset_here(p, self.probe_state))
+    }
+
+    /// Whether the selected output can be written with or without hardware (else the sheet has nothing to ask).
+    pub fn offers_hardware_choice(&self) -> bool {
+        !software_encoder_missing(self.settings(), self.probe_state)
+    }
+
+    /// Every preset of the menu this computer can make.
     // Swift: Export/ExportDialogModel.swift:127
     pub fn presets(&self) -> Vec<ExportPreset> {
-        ExportPreset::all()
+        ExportPreset::all().into_iter().filter(|p| preset_here(*p, self.probe_state) == *p).collect()
     }
 
     /// Whether a sequence is ticked.
@@ -570,13 +582,10 @@ impl ExportDialogModel {
     // Swift: Export/ExportDialogModel.swift:161
     pub fn add_format(&mut self, preset_id: Option<&str>) {
         let used: BTreeSet<String> = self.formats(self.selected_id).iter().map(|f| f.preset_id.clone()).collect();
-        let all = ExportPreset::all();
-        let Some(p) = all
-            .iter()
-            .find(|p| Some(p.id()) == preset_id.map(str::to_string))
-            .or_else(|| all.iter().find(|p| !used.contains(&p.id())))
-            .or_else(|| all.first())
-            .copied()
+        let all = self.presets();
+        let asked = preset_id.and_then(|id| self.preset_here(id));
+        let Some(p) =
+            asked.as_ref().or_else(|| all.iter().find(|p| !used.contains(&p.id()))).or_else(|| all.first()).copied()
         else {
             return;
         };
@@ -670,7 +679,7 @@ impl ExportDialogModel {
     /// Which preset a format came from, by name ("Custom" once edited by hand).
     // Swift: Export/ExportDialogModel.swift:210
     pub fn preset_name(&self, entry: &FormatEntry) -> String {
-        preset_by_id(&entry.preset_id).map_or_else(|| SQL10n::string("Custom"), |p| SQL10n::localized(&p.name()))
+        self.preset_here(&entry.preset_id).map_or_else(|| SQL10n::string("Custom"), |p| SQL10n::localized(&p.name()))
     }
 
     /// Short label of a format row: "1080×1920 · H.264".
@@ -735,12 +744,12 @@ impl ExportDialogModel {
     /// The preset the sheet names: `preset_id`, unless the output's size is not the size that preset gives this
     /// sequence (YouTube 1080p on a vertical sequence keeps 1080 x 1920), then `CUSTOM_PRESET_ID`. The label never
     /// names a size the file will not have.
-    pub fn shown_preset_id(&self) -> &str {
+    pub fn shown_preset_id(&self) -> String {
         let id = self.preset_id();
-        let Some(p) = preset_by_id(id) else { return id };
+        let Some(p) = self.preset_here(id) else { return id.to_string() };
         let want = p.settings_matching(self.selected_item().format.as_ref()).video;
         let have = &self.settings().video;
-        if (want.width, want.height) == (have.width, have.height) { id } else { Self::CUSTOM_PRESET_ID }
+        if (want.width, want.height) == (have.width, have.height) { p.id() } else { Self::CUSTOM_PRESET_ID.to_string() }
     }
 
     /// Applies a preset the user picked to the selected output: the preset's own size (an unknown id changes nothing).
@@ -755,7 +764,7 @@ impl ExportDialogModel {
     }
 
     fn apply_preset_id(&mut self, id: &str, keep_sequence_shape: bool) {
-        let Some(p) = preset_by_id(id) else { return };
+        let Some(p) = self.preset_here(id) else { return };
         let item = self.selected_item();
         let fresh = if keep_sequence_shape {
             p.settings_matching_target(item.format.as_ref(), item.delivery_target.as_ref())
@@ -1635,7 +1644,9 @@ impl ExportDialogModel {
                 out.push(w);
             }
         }
-        if let Some(e) = DeliveryCheck::encoder(self.settings()) {
+        let mut settled = self.settings().clone();
+        settle_encoder(&mut settled, self.probe_state);
+        if let Some(e) = DeliveryCheck::encoder(&settled) {
             // Once this computer's encoder was probed, the note names it and what it cannot do.
             out.push(match self.encoder_support() {
                 Some(support) if e.is_hardware && !support.hardware => {
@@ -1733,6 +1744,11 @@ impl ExportDialogModel {
     // Swift: Export/ExportDialogModel.swift:768
     pub fn apply_preferences(&mut self, p: &ExportPreferences) {
         self.export_all_formats = p.export_all_formats && self.has_variants();
+        let mut p = p.clone();
+        if let Some(here) = self.preset_here(&p.preset_id) {
+            p.preset_id = here.id();
+        }
+        let p = &p;
         let items = self.sequences.clone();
         for item in &items {
             if self.formats_by_sequence.get(&item.id).is_none_or(Vec::is_empty) {

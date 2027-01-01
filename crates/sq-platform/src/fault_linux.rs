@@ -201,7 +201,9 @@ mod tests {
     /// Runs in a child process only: installs the handler and dereferences null.
     #[test]
     fn child_faults_on_purpose() {
-        let Ok(dir) = std::env::var(CHILD) else { return };
+        let Ok(dir) = std::env::var(CHILD) else {
+            return;
+        }; // skip-ok: child half of a crash test
         let dir = std::path::PathBuf::from(dir);
         let log = dir.join("sq.log");
         let _ = std::fs::write(&log, "1 INFO start\n2 INFO opened /Users/zoe/film.sqproj\n");
@@ -219,7 +221,7 @@ mod tests {
     #[test]
     fn a_segfault_leaves_a_report() {
         if std::env::var(CHILD).is_ok() {
-            return;
+            return; // skip-ok: child half of a crash test
         }
         let dir = std::env::temp_dir().join(format!("sq-fault-linux-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

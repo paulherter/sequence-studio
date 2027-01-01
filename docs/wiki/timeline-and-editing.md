@@ -86,7 +86,7 @@ The playhead is the line that marks "now". The Program monitor shows the frame u
 | Faster | press J or L again | press J or L again |
 | Change the speed by a quarter step (from a stop: 1.25x forward or backward) | Shift+J / Shift+L | Shift+J / Shift+L |
 | One frame back / forward | Left / Right | Left / Right |
-| 10 frames back / forward | Shift+Left / Shift+Right | Shift+Left / Shift+Right |
+| 5 frames back / forward | Shift+Left / Shift+Right | Shift+Left / Shift+Right |
 | Previous / next edit | Up / Down (timeline) | Up / Down (timeline) |
 | Previous / next edit on any track | Shift+Up / Shift+Down | Shift+Up / Shift+Down |
 | Go to start / end | Home / End | Home / End |
@@ -244,22 +244,13 @@ These keys work in the timeline. Q, E and W follow Sequence Studio's own key set
 | Action | Mac | Windows and Linux |
 |---|---|---|
 | Trim Backward / Forward 1 frame | Option+Left / Option+Right | Alt+Left / Alt+Right |
-| Trim Backward / Forward 10 frames | Option+Shift+Left / Right | Alt+Shift+Left / Right |
+| Trim Backward / Forward 5 frames | Option+Shift+Left / Right | Alt+Shift+Left / Right |
 | Nudge selected clips 1 frame | Cmd+Left / Cmd+Right | Ctrl+Left / Ctrl+Right |
-| Nudge selected clips 10 frames | Shift+Cmd+Left / Right | Ctrl+Shift+Left / Right |
+| Nudge selected clips 5 frames | Shift+Cmd+Left / Right | Ctrl+Shift+Left / Right |
 | Slip selected clips 1 frame | Option+Cmd+Left / Right | Ctrl+Alt+Left / Right |
-| Slip selected clips 10 frames | Option+Shift+Cmd+Left / Right | Ctrl+Alt+Shift+Left / Right |
+| Slip selected clips 5 frames | Option+Shift+Cmd+Left / Right | Ctrl+Alt+Shift+Left / Right |
 | Slide selected clips 1 frame | Option+`,` / Option+`.` | Alt+`,` / Alt+`.` |
-| Slide selected clips 10 frames | Option+Shift+`,` / `.` | Alt+Shift+`,` / `.` |
-
-#### Trim mode
-
-Trim mode shows the two sides of a cut side by side so you can fine-tune it.
-
-1. Double-click near the edge of a clip that is long enough on screen, with the Select Tool. Trim mode opens at that edit.
-2. Or choose **Sequence > Edit > Trim Selected Edit > Trim Mode**.
-3. Use **Toggle Trim Type** to switch which side moves: **Before**, **After** or **Both**.
-4. In Trim mode Shift+arrows move 10 frames.
+| Slide selected clips 5 frames | Option+Shift+`,` / `.` | Alt+Shift+`,` / `.` |
 
 ### Linked clips and groups
 
@@ -328,7 +319,7 @@ Combine turns several clips into one clip that holds them. Inside it is a sequen
 #### How to combine clips
 
 1. Select the clips.
-2. Right-click one of them and choose **Combine…**.
+2. Right-click one of them and choose **Combine…** (with two or more clips selected it is the first entry), or press Option-G (Windows and Linux: Alt+G).
 3. Type a name for the new sequence. The default is "Combined 01".
 4. Click OK. The clips are now one clip.
 
@@ -411,7 +402,7 @@ Other Fast Cut commands:
 A proxy is a lighter copy of a heavy clip that plays smoothly. Sequence Studio makes them for you.
 
 - Proxies are made in the background, one at a time, while you edit. Turn this off in **Settings > Playback > Background Work** ("Make proxies while you edit"). The work also pauses by itself when the Mac is hot or memory runs low.
-- Scrubbing uses a ready proxy. Playback uses it on a weak Mac. A proxy shows the same colors as its original, so a scrubbed frame and the frame you stop on look alike.
+- Scrubbing uses a ready proxy. Playback uses it on a weak Mac, and on any Mac for a clip it can only decode in software. A proxy shows the same colors as its original, so a scrubbed frame and the frame you stop on look alike.
 - Paused frames and export use your original files, unless you turn on **Settings > Media > Export > Use proxies when exporting**. That is only for drafts, because the quality is lower. It is off by default.
 - **Settings > Media > Cache Size** limits the disk space for proxies (the least recently used go first). **Cache Folder** moves them. **Delete Cache** clears them; they are rebuilt when needed.
 

@@ -756,8 +756,10 @@ mod start {
                             && r.min_y() >= outer.min_y() - 0.5
                             && r.max_y() <= outer.max_y() + 0.5
                     };
-                    let tiles: Vec<CGRect> =
-                        els.iter().filter_map(|e| if let Element::Section(_, r) = e { Some(*r) } else { None }).collect();
+                    let tiles: Vec<CGRect> = els
+                        .iter()
+                        .filter_map(|e| if let Element::Section(_, r) = e { Some(*r) } else { None })
+                        .collect();
                     for e in &els {
                         let Some(r) = bounds_of(e) else { continue };
                         checked += 1;
@@ -1025,7 +1027,7 @@ mod start {
         screen(&rig, |s, env| {
             s.set_tab(StartTab::WhatsNew);
             let want = s.whats_new.date_text();
-            assert_eq!(want, "12 Nov 2026");
+            assert_eq!(want, "1 Jan 2027");
             let sub = s.pane_subtitle(env);
             assert!(sub.starts_with("Sequence Studio ") && sub.ends_with(&format!(" \u{b7} {want}")), "{sub}");
             // The date is not repeated in the Changes card.
@@ -1043,7 +1045,7 @@ mod start {
             let tries = els.iter().filter(|e| matches!(e, Element::Button(_, StartHit::Try(_), ..))).count();
             assert_eq!(tries, s.whats_new.help_rows().len());
             let dots = els.iter().filter(|e| matches!(e, Element::Dot(_))).count();
-            assert_eq!(dots, 11, "4 new, 4 improved, 3 fixed");
+            assert_eq!(dots, 12, "4 new, 5 improved, 3 fixed");
             let github = els.iter().any(|e| matches!(e, Element::Button(_, StartHit::ReportIssue, ..)));
             let discord =
                 els.iter().any(|e| matches!(e, Element::Button(_, StartHit::Support(SupportEntry::Discord), ..)));
@@ -1146,7 +1148,9 @@ mod start {
         screen(&rig, |s, env| {
             s.set_tab(StartTab::Home);
             let els = s.pane_layout(env).0;
-            assert!(els.iter().any(|e| matches!(e, Element::Lane(r) if r.width == s.content_rect().width - 48.0 && r.height == 186.0)));
+            assert!(els.iter().any(
+                |e| matches!(e, Element::Lane(r) if r.width == s.content_rect().width - 48.0 && r.height == 186.0)
+            ));
             let quick: Vec<CGRect> =
                 els.iter().filter_map(|e| if let Element::Quick(_, r) = e { Some(*r) } else { None }).collect();
             assert_eq!(quick.len(), 4);

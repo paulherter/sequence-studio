@@ -31,7 +31,7 @@ pub(super) fn said_not_available(rig: &crate::test_rig::Rig) -> bool {
     rig.events.iter().any(|e| matches!(e, AppEvent::Status(l) if TEXTS.contains(&l.as_str())))
 }
 
-fn root_in(tag: &str) -> (AppRoot, std::path::PathBuf) {
+pub(super) fn root_in(tag: &str) -> (AppRoot, std::path::PathBuf) {
     let dir = crate::test_rig::unique_dir(tag);
     std::fs::create_dir_all(&dir).expect("dir");
     let root = crate::standard_root_with_source(

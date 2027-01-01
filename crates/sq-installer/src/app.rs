@@ -73,6 +73,7 @@ pub fn run(
         exit: None,
         failed: None,
     };
+    sq_platform::clipboard::use_system();
     el.run_app(&mut handler).map_err(|e| format!("event loop: {e}"))?;
     match handler.failed {
         Some(why) => Err(why),

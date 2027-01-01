@@ -1,5 +1,6 @@
 //! Transcription service seam, transcript model, captions and subtitle readers.
 
+pub mod caption_lines;
 pub mod caption_preset;
 pub mod caption_segmenter;
 pub mod onnx_whisper;

@@ -78,7 +78,7 @@ impl FileDefaults {
         let Some(path) = &self.path else { return };
         let bytes = serde_json::to_vec_pretty(&self.to_json()).unwrap_or_default();
         if let Err(e) = write_atomic(path, &bytes) {
-            eprintln!("sq: the preferences could not be saved: {e}");
+            sq_os::errln!("sq: the preferences could not be saved: {e}");
         }
     }
 
@@ -365,7 +365,7 @@ pub struct Persist {
     candidate: Option<RecoveryCandidate>,
     /// A project was recovered in this run.
     recovered: bool,
-    answer: Rc<RefCell<Option<bool>>>,
+    answer: Rc<RefCell<Option<SQDialogResponse>>>,
     /// The extra recovery snapshot after each edit (Swift `startRecoveryTimer`), between the timed versions.
     snapshots: RecoverySnapshotState,
 }
@@ -433,8 +433,8 @@ impl Persist {
             let _ = state.save(&self.floating_path); // a failed write only loses window positions (a convenience, like the layout)
         }
         let answered = self.answer.borrow_mut().take();
-        if let Some(yes) = answered {
-            self.finish_recovery(cx, yes);
+        if let Some(answer) = answered {
+            self.finish_recovery(cx, answer);
         }
         // A timed version wins the round: a snapshot in the same millisecond would share its file name.
         if !cx.session.tick_autosave() {
@@ -457,7 +457,7 @@ impl Persist {
         let was_dirty = self.defaults.borrow().dirty;
         if was_dirty && let Err(e) = self.defaults.borrow_mut().save(&self.prefs_path) {
             // Swift `ShellPreferences` says only this; the reason goes to the app log.
-            eprintln!("sq: the preferences could not be saved: {e}");
+            sq_os::errln!("sq: the preferences could not be saved: {e}");
             cx.emit(AppEvent::Status("Your defaults could not be saved.".to_string()));
         }
         if !first && !was_dirty {
@@ -488,22 +488,26 @@ impl Persist {
         let date = sq_draw_shell::absolute_time(found.autosave.date);
         let mut d = sq_draw_shell::ShellHost::recovery_dialog(&found.display_name(), &date);
         let answer = Rc::clone(&self.answer);
-        d.completion =
-            Some(Box::new(move |r: SQDialogResponse| *answer.borrow_mut() = Some(r == SQDialogResponse::FIRST)));
+        d.completion = Some(Box::new(move |r: SQDialogResponse| *answer.borrow_mut() = Some(r)));
         self.candidate = Some(found);
         Some(d)
     }
 
-    fn finish_recovery(&mut self, cx: &mut HostCx, yes: bool) {
+    /// Recover, Discard, or Esc: that one leaves everything as it is and the next start asks again.
+    fn finish_recovery(&mut self, cx: &mut HostCx, answer: SQDialogResponse) {
         let Some(candidate) = self.candidate.take() else { return };
         let scanner = RecoveryScanner::new(&self.store, &self.alive, |_| None);
-        if yes {
-            if cx.session.recover(&candidate, &scanner).is_ok() {
+        if answer == SQDialogResponse::FIRST {
+            let name = candidate.display_name();
+            let text = if cx.session.recover(&candidate, &scanner).is_ok() {
                 self.recovered = true;
-                cx.emit(AppEvent::Status(format!("Recovered “{}”.", candidate.display_name())));
-            }
-        } else {
-            scanner.dismiss(&candidate);
+                format!("Recovered “{name}”.")
+            } else {
+                format!("“{name}” could not be recovered. The backups are kept.")
+            };
+            cx.emit(AppEvent::Status(text));
+        } else if answer == SQDialogResponse::SECOND {
+            scanner.dismiss(&candidate); // Esc is neither: asked again at the next start
         }
     }
 }
@@ -808,6 +812,25 @@ mod tests {
         assert!(last.pump(&mut rig.cx(), &mut dock()).is_none(), "discarded once, not asked again");
     }
 
+    #[test]
+    fn esc_on_the_recovery_question_keeps_the_offer() {
+        let dir = scratch("esc-keeps");
+        let mut rig = Rig::new(session(&dir, 7, "Trip"));
+        rig.session.perform("Rename", None, |p| p.name = "Edited".to_string());
+        Persist::open(&dir).pump(&mut rig.cx(), &mut dock());
+        for start in 0..2 {
+            let mut rig = Rig::new(session(&dir, 8, "Untitled"));
+            let mut next = Persist::open(&dir);
+            next.alive = Box::new(|_| false);
+            let mut dialog =
+                next.pump(&mut rig.cx(), &mut dock()).unwrap_or_else(|| panic!("offered at start {start}"));
+            let esc = dialog.escape_response.expect("Esc answers");
+            (dialog.completion.take().expect("hook"))(esc);
+            next.pump(&mut rig.cx(), &mut dock());
+            assert_ne!(rig.session.project().name, "Edited", "Esc recovers nothing");
+        }
+    }
+
     /// A window over `support` (the real root with its storage), showing a project that is not empty.
     fn window(support: &Path) -> sq_app_shell::Headless {
         use sq_app_shell::{AppDeps, Headless};
@@ -891,14 +914,46 @@ mod tests {
             })
             .expect("window")
         };
-        // Esc answers the prompt with its cancel button, Discard (the same answer a click on it gives).
-        h.input(&InputEvent::KeyDown { key: sq_draw::InputKey::Escape, modifiers: InputModifiers::NONE });
+        // Tab goes from Recover to Discard, Space presses it (the same answer a click on it gives).
+        for key in [sq_draw::InputKey::Character('\t'), sq_draw::InputKey::Space] {
+            h.input(&InputEvent::KeyDown { key, modifiers: InputModifiers::NONE });
+        }
         for _ in 0..6 {
             h.turn();
         }
         assert_eq!(state(&h), (true, false, true), "Discard: the start window, no dialog, no project opened");
         let name = h.with(|a| a.session().project().name.clone()).expect("window");
         assert_eq!(name, "Untitled");
+    }
+
+    /// F19: Esc puts the question off and loses nothing, the next start asks again; Discard ends it.
+    #[test]
+    fn esc_keeps_the_recovery_offer_for_the_next_start_and_discard_ends_it() {
+        use sq_draw::{InputEvent, InputKey, InputModifiers};
+        let dir = scratch("esc-later");
+        let mut rig = Rig::new(session(&dir, 7, "Trip"));
+        rig.session.perform("Rename", None, |p| p.name = "Trip edited".to_string());
+        let mut run = Persist::open(&dir);
+        run.pump(&mut rig.cx(), &mut dock());
+        kill_markers(&dir);
+        let start = |id: u128, keys: &[InputKey]| {
+            let mut rig = Rig::new(session(&dir, id, "Untitled"));
+            let mut p = Persist::open(&dir);
+            let Some(mut d) = p.pump(&mut rig.cx(), &mut dock()) else { return false };
+            for key in keys {
+                let e = InputEvent::KeyDown { key: *key, modifiers: InputModifiers::NONE };
+                let cx = rig.cx();
+                let tm = cx.measure();
+                d.handle(&e, 1.0, &tm, cx.ui);
+            }
+            assert!(d.finished(), "{keys:?} answers");
+            p.pump(&mut rig.cx(), &mut dock());
+            assert_eq!(rig.session.project().name, "Untitled", "{keys:?} never recovers");
+            true
+        };
+        assert!(start(8, &[InputKey::Escape]), "the first start asks");
+        assert!(start(9, &[InputKey::Character('\t'), InputKey::Space]), "asked again after Esc");
+        assert!(!start(10, &[]), "Discard ended it");
     }
 
     #[test]

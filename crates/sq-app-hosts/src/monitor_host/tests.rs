@@ -8,8 +8,10 @@ use sq_draw::InputModifiers;
 use sq_draw::monitor::monitor_modes::MonitorMode;
 use sq_draw_monitor::monitor_panel_model::MonitorPanelModel;
 use sq_editor_session::SessionDeps;
+use sq_inspector_ui::graphics::editor::GraphicsEditor;
 use sq_runtime::FakeClock;
 use sq_uikit::sqmenu_model::SQMenuItem;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 fn session() -> EditorSession {
